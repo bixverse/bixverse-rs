@@ -396,7 +396,14 @@ fn main() {
             groups[i % n_groups].push(c);
         }
         groups.iter_mut().for_each(|g| g.sort_unstable());
-        eprintln!("one-vs-rest: {n_groups} groups over {n_cells} cells");
+        let mut gene_nnz = genes.get_all_gene_nnz().expect("gene nnz");
+        gene_nnz.sort_unstable_by(|a, b| b.cmp(a));
+        eprintln!(
+            "one-vs-rest: {n_groups} groups over {n_cells} cells; gene nnz max {}, 100th {}, 1000th {}",
+            gene_nnz[0],
+            gene_nnz[99.min(gene_nnz.len() - 1)],
+            gene_nnz[999.min(gene_nnz.len() - 1)]
+        );
         let res = profiled("rest", || {
             calculate_dge_one_vs_rest_mann_whitney(&genes, &groups, 0.05, "twosided", 1)
                 .expect("rest")
