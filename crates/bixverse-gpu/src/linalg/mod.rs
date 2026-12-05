@@ -9,5 +9,6 @@ pub mod gram;
 pub mod skinny_gemm;
 pub mod sparse_gpu;
 pub mod sparse_lanczos_gpu;
+pub(crate) mod sparse_operator_gpu;
 pub mod sparse_rand_svd_gpu;
 pub mod spmm;

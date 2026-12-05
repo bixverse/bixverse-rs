@@ -76,6 +76,18 @@ pub enum SparseErrors {
         nnz: u64,
     },
 
+    /// One major run stores more values than a block may hold, so the matrix
+    /// cannot be split into blocks of that size.
+    #[error("Major run {run} stores {nnz} values, more than the block limit of {max_nnz}")]
+    MajorRunExceedsBlock {
+        /// Index of the offending run
+        run: usize,
+        /// Values stored in it
+        nnz: u64,
+        /// The block limit
+        max_nnz: u64,
+    },
+
     /// Error if there is a dimension mismatch in terms of the two matrices
     #[error("The shape of the two sparse matrices must be the same.")]
     ShapeMismatchSparse,

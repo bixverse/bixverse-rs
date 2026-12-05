@@ -7,10 +7,11 @@
 //!
 //! ### Pipeline
 //!
-//! 1. Upload the CSC of A, plus `mu` and `sigma`.
-//! 2. Build the CSR from it on the device (`csc_to_csr_gpu`), so only one
-//!    layout crosses the bus. Generate `Omega` on the host pre-scaled by
-//!    `1/sigma`, upload.
+//! 1. Upload A in row blocks of both orientations through
+//!    [`SparseOperatorGpu`], plus `mu` and `sigma`. Past the device's
+//!    per-binding limit the matrix spans several blocks; otherwise the CSR is
+//!    built on the device from the one uploaded CSC.
+//! 2. Generate `Omega` on the host pre-scaled by `1/sigma`, upload.
 //! 3. `Y = A * Omega_scaled - 1 * c^T`, with `c = mu^T * Omega_scaled`
 //!    precomputed.
 //! 4. CholeskyQR2 -> `Q` orthonormal.
@@ -37,6 +38,7 @@
 //! discrete GPUs and on Apple Silicon with unified memory.
 
 use cubecl::Device;
+use cubecl::prelude::Client;
 use cubecl_utils_rs::prelude::*;
 use cubek::matmul::definition::MatmulPrecision;
 use faer::Mat;
@@ -46,10 +48,8 @@ use rand_distr::{Distribution, Normal};
 use std::time::Instant;
 
 use crate::linalg::cholesky_gpu::{cholesky_qr2, dense_gemm};
-use crate::linalg::sparse_gpu::{GpuCompressedSparseData, csc_to_csr_gpu};
-use crate::linalg::spmm::{
-    launch_dense_column_sum, launch_dense_column_weighted_sum, launch_spmm_csc_transpose,
-    launch_spmm_csr_forward,
+use crate::linalg::sparse_operator_gpu::{
+    SparseOperatorGpu, binding_block_nnz, check_dense_binding,
 };
 use crate::prelude::*;
 use bixverse_core::core::math::pca_svd::SvdResults;
@@ -128,9 +128,10 @@ impl Default for RandSvdGpuParams {
 ///
 /// ### Errors
 ///
-/// * `CubeclUtils` if a dispatch grid is over the device limit or one of the
-///   workspace buffers busts the per-binding size limit. The `[n, s]` sketch
-///   and CholeskyQR2 scratch are the ones that reach it first.
+/// * `GpuBindingTooLarge` if the dense `[n, s]` sketch busts the per-binding
+///   size limit, checked before anything is uploaded. The sparse matrix is
+///   split into blocks under that limit instead.
+/// * `CubeclUtils` if a dispatch grid is over the device limit.
 /// * `FaerCholeskyError` if a CholeskyQR2 pass hits a non-SPD Gram matrix.
 ///
 /// ### Notes
@@ -147,6 +148,58 @@ pub fn randomised_sparse_svd_gpu<T, MP>(
     params: Option<RandSvdGpuParams>,
     seed: u64,
     device: Device,
+    verbose: usize,
+) -> Result<SvdResults<T>, GpuErrors>
+where
+    T: cubecl::prelude::Float + cubecl::CubeElement + BixverseFloat,
+    MP: MatmulPrecision,
+{
+    let client = device.client();
+    let block_nnz = binding_block_nnz::<T>(&client);
+    rand_svd_blocked::<T, MP>(
+        data,
+        col_means,
+        col_stds,
+        row_offsets,
+        n_components,
+        params,
+        seed,
+        &client,
+        block_nnz,
+        verbose,
+    )
+}
+
+/// [`randomised_sparse_svd_gpu`] with an explicit block size, so the tests can
+/// force several blocks on small inputs.
+///
+/// ### Params
+///
+/// * `data` - CSC of A `(n, m)` with `data_2` populated
+/// * `col_means` - Column means `[m]`
+/// * `col_stds` - Column standard deviations `[m]`, floored > 0
+/// * `row_offsets` - Optional per-row offsets `[n]` (CLR)
+/// * `n_components` - Number of leading singular triples to return
+/// * `params` - Optional [`RandSvdGpuParams`]
+/// * `seed` - Seed for the random projection
+/// * `client` - CubeCL compute client
+/// * `block_nnz` - Most non-zeros per sparse block
+/// * `verbose` - Verbosity level, as [`randomised_sparse_svd_gpu`]
+///
+/// ### Returns
+///
+/// As [`randomised_sparse_svd_gpu`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rand_svd_blocked<T, MP>(
+    data: CompressedSparseData2<T, T>,
+    col_means: &[T],
+    col_stds: &[T],
+    row_offsets: Option<&[T]>,
+    n_components: usize,
+    params: Option<RandSvdGpuParams>,
+    seed: u64,
+    client: &Client,
+    block_nnz: usize,
     verbose: usize,
 ) -> Result<SvdResults<T>, GpuErrors>
 where
@@ -182,17 +235,13 @@ where
         .into());
     }
 
-    let use_clr = row_offsets.is_some();
     let s = n_components + params.oversampling;
+    check_dense_binding::<T>("randomised SVD sketch [n, s]", n, s, client)?;
 
     // -- GPU upload --
-    // Only the CSC crosses the bus; the CSR is built from it on the device.
-    let client = device.client();
-    let csc_gpu =
-        GpuCompressedSparseData::<T>::from_compressed_sparse_data_2(&data, true, &client)?;
-    let csr_gpu = csc_to_csr_gpu(&csc_gpu, &data.indptr, &data.indices, &client)?;
-    let mu_gpu = GpuTensor::<T>::from_slice(col_means, vec![m], &client)?;
-    let sigma_gpu = GpuTensor::<T>::from_slice(col_stds, vec![m], &client)?;
+    let op = SparseOperatorGpu::new(&data, col_means, row_offsets, block_nnz, client)?;
+    drop(data);
+    let sigma_gpu = GpuTensor::<T>::from_slice(col_stds, vec![m], client)?;
 
     // Nasty bug:
     // The forward SpMM applies A - 1 mu^T with no scaling, so its dense operand
@@ -201,15 +250,7 @@ where
     // the next forward product D^-1 X^T Q. With plain sigma the loop iterates
     // X D X^T rather than X X^T and drifts off the leading subspace.
     let sigma_sq: Vec<T> = col_stds.iter().map(|&x| x * x).collect();
-    let sigma_sq_gpu = GpuTensor::<T>::from_slice(&sigma_sq, vec![m], &client)?;
-
-    let zero_n = vec![T::from(0.0).unwrap(); n];
-    let row_offsets_gpu = match row_offsets {
-        Some(off) => GpuTensor::<T>::from_slice(off, vec![n], &client)?,
-        None => GpuTensor::<T>::from_slice(&zero_n, vec![n], &client)?,
-    };
-
-    drop(data);
+    let sigma_sq_gpu = GpuTensor::<T>::from_slice(&sigma_sq, vec![m], client)?;
 
     // Standard normal, matching the CPU randomised SVDs in `core::math::
     // pca_svd`. A uniform sketch on [0, 1) is not zero-mean, so Omega carries
@@ -224,85 +265,30 @@ where
             T::from(normal.sample(&mut rng)).unwrap() / col_stds[j]
         })
         .collect();
-    let omega_gpu = GpuTensor::<T>::from_slice(&omega_scaled, vec![m, s], &client)?;
+    let omega_gpu = GpuTensor::<T>::from_slice(&omega_scaled, vec![m, s], client)?;
+    drop(omega_scaled);
 
-    // Workspace buffers. x_sum and m_dot_q are zero-initialised so they
-    // contribute no correction when CLR is off.
-    let y_buf = GpuTensor::<T>::empty(vec![n, s], &client)?;
-    let q_buf = GpuTensor::<T>::empty(vec![n, s], &client)?;
-    let z_buf = GpuTensor::<T>::empty(vec![m, s], &client)?;
-    let c_buf = GpuTensor::<T>::empty(vec![s], &client)?;
-    let q_sum_buf = GpuTensor::<T>::empty(vec![s], &client)?;
-    let zero_s = vec![T::from(0.0).unwrap(); s];
-    let x_sum_buf = GpuTensor::<T>::from_slice(&zero_s, vec![s], &client)?;
-    let m_dot_q_buf = GpuTensor::<T>::from_slice(&zero_s, vec![s], &client)?;
+    let y_buf = GpuTensor::<T>::empty(vec![n, s], client)?;
+    let q_buf = GpuTensor::<T>::empty(vec![n, s], client)?;
+    let z_buf = GpuTensor::<T>::empty(vec![m, s], client)?;
 
     // CholeskyQR2 scratch, allocated once and reused across all
     // `n_power_iters + 1` calls. The `[n, s]` buffer is ~520 MB at the
     // production shape and its first kernel write faults its pages in, so
     // letting `cholesky_qr2` allocate it per call pays that repeatedly.
-    let q1_scratch = GpuTensor::<T>::empty(vec![n, s], &client)?;
-    let g_scratch = GpuTensor::<T>::empty(vec![s, s], &client)?;
+    let q1_scratch = GpuTensor::<T>::empty(vec![n, s], client)?;
+    let g_scratch = GpuTensor::<T>::empty(vec![s, s], client)?;
 
     // -- Initial sketch --
-    launch_dense_column_weighted_sum::<T>(&mu_gpu, &omega_gpu, &c_buf, m, s, &client)?;
-    if use_clr {
-        launch_dense_column_sum::<T>(&omega_gpu, &x_sum_buf, m, s, &client)?;
-    }
-    launch_spmm_csr_forward::<T, T>(
-        &csr_gpu,
-        &omega_gpu,
-        &c_buf,
-        &row_offsets_gpu,
-        &x_sum_buf,
-        &y_buf,
-        s,
-        &client,
-    )?;
-
-    cholesky_qr2::<T, MP>(&client, &y_buf, &q_buf, &q1_scratch, &g_scratch, n, s)?;
+    op.forward_into(&omega_gpu, &y_buf, s, client)?;
+    drop(omega_gpu);
+    cholesky_qr2::<T, MP>(client, &y_buf, &q_buf, &q1_scratch, &g_scratch, n, s)?;
 
     // -- Power iters --
     for iter in 0..params.n_power_iters {
-        launch_dense_column_sum::<T>(&q_buf, &q_sum_buf, n, s, &client)?;
-        if use_clr {
-            launch_dense_column_weighted_sum::<T>(
-                &row_offsets_gpu,
-                &q_buf,
-                &m_dot_q_buf,
-                n,
-                s,
-                &client,
-            )?;
-        }
-        launch_spmm_csc_transpose::<T, T>(
-            &csc_gpu,
-            &q_buf,
-            &q_sum_buf,
-            &mu_gpu,
-            &sigma_sq_gpu,
-            &m_dot_q_buf,
-            &z_buf,
-            s,
-            &client,
-        )?;
-
-        launch_dense_column_weighted_sum::<T>(&mu_gpu, &z_buf, &c_buf, m, s, &client)?;
-        if use_clr {
-            launch_dense_column_sum::<T>(&z_buf, &x_sum_buf, m, s, &client)?;
-        }
-        launch_spmm_csr_forward::<T, T>(
-            &csr_gpu,
-            &z_buf,
-            &c_buf,
-            &row_offsets_gpu,
-            &x_sum_buf,
-            &y_buf,
-            s,
-            &client,
-        )?;
-
-        cholesky_qr2::<T, MP>(&client, &y_buf, &q_buf, &q1_scratch, &g_scratch, n, s)?;
+        op.transpose_into(&q_buf, &sigma_sq_gpu, &z_buf, s, client)?;
+        op.forward_into(&z_buf, &y_buf, s, client)?;
+        cholesky_qr2::<T, MP>(client, &y_buf, &q_buf, &q1_scratch, &g_scratch, n, s)?;
 
         if verbosity.detailed_verbosity() {
             println!(
@@ -315,34 +301,16 @@ where
     }
 
     // -- Final Z --
-    launch_dense_column_sum::<T>(&q_buf, &q_sum_buf, n, s, &client)?;
-    if use_clr {
-        launch_dense_column_weighted_sum::<T>(
-            &row_offsets_gpu,
-            &q_buf,
-            &m_dot_q_buf,
-            n,
-            s,
-            &client,
-        )?;
-    }
-    launch_spmm_csc_transpose::<T, T>(
-        &csc_gpu,
-        &q_buf,
-        &q_sum_buf,
-        &mu_gpu,
-        &sigma_gpu,
-        &m_dot_q_buf,
-        &z_buf,
-        s,
-        &client,
-    )?;
+    op.transpose_into(&q_buf, &sigma_gpu, &z_buf, s, client)?;
+    drop(op);
+    drop(y_buf);
+    drop(q1_scratch);
 
     // -- final svd --
 
     // size is tiny, so this shoud work nicely in faer
 
-    let z_host = z_buf.read(&client)?;
+    let z_host = z_buf.read(client)?;
     let z_mat = Mat::<T>::from_fn(m, s, |i, j| z_host[i * s + j]);
     let svd = z_mat
         .thin_svd()
@@ -352,9 +320,9 @@ where
     let v_z_trunc: Vec<T> = (0..s)
         .flat_map(|i| (0..n_components).map(move |j| v_z[(i, j)]))
         .collect();
-    let v_z_gpu = GpuTensor::<T>::from_slice(&v_z_trunc, vec![s, n_components], &client)?;
+    let v_z_gpu = GpuTensor::<T>::from_slice(&v_z_trunc, vec![s, n_components], client)?;
 
-    let u_gpu = GpuTensor::<T>::empty(vec![n, n_components], &client)?;
+    let u_gpu = GpuTensor::<T>::empty(vec![n, n_components], client)?;
     dense_gemm::<MP>(
         q_buf.handle(),
         [n, s],
@@ -365,9 +333,9 @@ where
         u_gpu.handle(),
         [n, n_components],
         None,
-        &client,
+        client,
     )?;
-    let u_host = u_gpu.read(&client)?;
+    let u_host = u_gpu.read(client)?;
 
     if verbosity.detailed_verbosity() {
         println!(

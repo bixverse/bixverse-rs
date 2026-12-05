@@ -24,146 +24,16 @@ use cubecl_utils_rs::prelude::*;
 use faer::{Mat, MatRef};
 use std::time::Instant;
 
-use crate::linalg::sparse_gpu::{GpuCompressedSparseData, csc_to_csr_gpu};
-use crate::linalg::spmm::{
-    launch_dense_column_sum, launch_dense_column_weighted_sum, launch_spmm_csc_transpose,
-    launch_spmm_csr_forward,
+use crate::linalg::sparse_operator_gpu::{
+    SparseOperatorGpu, binding_block_nnz, check_dense_binding,
 };
 use crate::prelude::*;
 use bixverse_core::core::math::pca_svd::SvdResults;
 use bixverse_core::core::math::sparse::{BlockLanczosParams, block_lanczos_thick_restart};
 
-//////////////
-// Operator //
-//////////////
-
-/// Device-resident pieces of the centred, scaled operator.
-struct GramOperator<T: cubecl::prelude::Float + cubecl::CubeElement> {
-    /// CSR of A, for the forward SpMM.
-    csr: GpuCompressedSparseData<T>,
-    /// CSC of A, for the transpose SpMM.
-    csc: GpuCompressedSparseData<T>,
-    /// Column means `[m]`.
-    mu: GpuTensor<T>,
-    /// Column standard deviations `[m]`.
-    sigma: GpuTensor<T>,
-    /// Row offsets `[n]`, zeros without CLR.
-    offsets: GpuTensor<T>,
-    /// Whether the row offsets are in play.
-    use_clr: bool,
-    /// Rows of A.
-    n: usize,
-}
-
-impl<T> GramOperator<T>
-where
-    T: cubecl::prelude::Float + cubecl::CubeElement + BixverseFloat,
-{
-    /// Forward product `Y = A X - 1 (mu^T X) - r (1^T X)`.
-    ///
-    /// ### Params
-    ///
-    /// * `x` - Dense `[m, width]`, already divided by sigma
-    /// * `width` - Columns of `x`
-    /// * `client` - CubeCL compute client
-    ///
-    /// ### Returns
-    ///
-    /// `Y`, `[n, width]` on the device.
-    fn forward(
-        &self,
-        x: &GpuTensor<T>,
-        width: usize,
-        client: &Client,
-    ) -> Result<GpuTensor<T>, GpuErrors> {
-        let m = self.csr.shape.1;
-        let c = GpuTensor::<T>::empty(vec![width], client)?;
-        let x_sum = zeros::<T>(width, client)?;
-        launch_dense_column_weighted_sum::<T>(&self.mu, x, &c, m, width, client)?;
-        if self.use_clr {
-            launch_dense_column_sum::<T>(x, &x_sum, m, width, client)?;
-        }
-        let y = GpuTensor::<T>::empty(vec![self.n, width], client)?;
-        launch_spmm_csr_forward::<T, T>(
-            &self.csr,
-            x,
-            &c,
-            &self.offsets,
-            &x_sum,
-            &y,
-            width,
-            client,
-        )?;
-        Ok(y)
-    }
-
-    /// Transpose product `Z = (A^T Y - mu (1^T Y) - 1 (r^T Y)) / sigma`.
-    ///
-    /// ### Params
-    ///
-    /// * `y` - Dense `[n, width]`
-    /// * `width` - Columns of `y`
-    /// * `client` - CubeCL compute client
-    ///
-    /// ### Returns
-    ///
-    /// `Z`, `[m, width]` on the device.
-    fn transpose(
-        &self,
-        y: &GpuTensor<T>,
-        width: usize,
-        client: &Client,
-    ) -> Result<GpuTensor<T>, GpuErrors> {
-        let m = self.csc.shape.1;
-        let y_sum = GpuTensor::<T>::empty(vec![width], client)?;
-        let r_dot_y = zeros::<T>(width, client)?;
-        launch_dense_column_sum::<T>(y, &y_sum, self.n, width, client)?;
-        if self.use_clr {
-            launch_dense_column_weighted_sum::<T>(
-                &self.offsets,
-                y,
-                &r_dot_y,
-                self.n,
-                width,
-                client,
-            )?;
-        }
-        let z = GpuTensor::<T>::empty(vec![m, width], client)?;
-        launch_spmm_csc_transpose::<T, T>(
-            &self.csc,
-            y,
-            &y_sum,
-            &self.mu,
-            &self.sigma,
-            &r_dot_y,
-            &z,
-            width,
-            client,
-        )?;
-        Ok(z)
-    }
-}
-
-/// Zero-filled device vector.
-///
-/// ### Params
-///
-/// * `len` - Length
-/// * `client` - CubeCL compute client
-///
-/// ### Returns
-///
-/// The tensor, `[len]`.
-fn zeros<T>(len: usize, client: &Client) -> Result<GpuTensor<T>, GpuErrors>
-where
-    T: cubecl::prelude::Float + cubecl::CubeElement + BixverseFloat,
-{
-    Ok(GpuTensor::<T>::from_slice(
-        &vec![T::zero(); len],
-        vec![len],
-        client,
-    )?)
-}
+/////////////
+// Helpers //
+/////////////
 
 /// Upload `V / sigma` row-major.
 ///
@@ -229,6 +99,9 @@ where
 ///
 /// * `SparseLayoutMismatch` if `data` is not CSC.
 /// * `DimensionMisMatchSparse` if a vector has the wrong length.
+/// * `GpuBindingTooLarge` if a dense `[n, width]` block busts the per-binding
+///   size limit, checked before anything is uploaded. The sparse matrix is
+///   split into blocks under that limit instead.
 /// * `CubeclUtils` if a dispatch grid or a buffer busts a device limit.
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_svd_lanczos_gpu<T>(
@@ -240,6 +113,57 @@ pub fn sparse_svd_lanczos_gpu<T>(
     params: Option<BlockLanczosParams>,
     seed: u64,
     device: Device,
+    verbose: usize,
+) -> Result<SvdResults<T>, GpuErrors>
+where
+    T: cubecl::prelude::Float + cubecl::CubeElement + BixverseFloat,
+{
+    let client = device.client();
+    let block_nnz = binding_block_nnz::<T>(&client);
+    lanczos_blocked(
+        data,
+        col_means,
+        col_stds,
+        row_offsets,
+        n_components,
+        params,
+        seed,
+        &client,
+        block_nnz,
+        verbose,
+    )
+}
+
+/// [`sparse_svd_lanczos_gpu`] with an explicit block size, so the tests can
+/// force several blocks on small inputs.
+///
+/// ### Params
+///
+/// * `data` - CSC of A `(n, m)` with `data_2` populated
+/// * `col_means` - Column means `[m]`
+/// * `col_stds` - Column standard deviations `[m]`, floored > 0
+/// * `row_offsets` - Optional per-row offsets `[n]` (CLR)
+/// * `n_components` - Number of leading singular triples to return
+/// * `params` - Optional [`BlockLanczosParams`]
+/// * `seed` - Seed for the starting block
+/// * `client` - CubeCL compute client
+/// * `block_nnz` - Most non-zeros per sparse block
+/// * `verbose` - Verbosity level, as [`sparse_svd_lanczos_gpu`]
+///
+/// ### Returns
+///
+/// As [`sparse_svd_lanczos_gpu`].
+#[allow(clippy::too_many_arguments)]
+fn lanczos_blocked<T>(
+    data: CompressedSparseData2<T, T>,
+    col_means: &[T],
+    col_stds: &[T],
+    row_offsets: Option<&[T]>,
+    n_components: usize,
+    params: Option<BlockLanczosParams>,
+    seed: u64,
+    client: &Client,
+    block_nnz: usize,
     verbose: usize,
 ) -> Result<SvdResults<T>, GpuErrors>
 where
@@ -274,22 +198,16 @@ where
         .into());
     }
 
-    let client = device.client();
-    let csc = GpuCompressedSparseData::<T>::from_compressed_sparse_data_2(&data, true, &client)?;
-    let csr = csc_to_csr_gpu(&csc, &data.indptr, &data.indices, &client)?;
-    drop(data);
-    let op = GramOperator {
-        csr,
-        csc,
-        mu: GpuTensor::<T>::from_slice(col_means, vec![m], &client)?,
-        sigma: GpuTensor::<T>::from_slice(col_stds, vec![m], &client)?,
-        offsets: match row_offsets {
-            Some(off) => GpuTensor::<T>::from_slice(off, vec![n], &client)?,
-            None => zeros::<T>(n, &client)?,
-        },
-        use_clr: row_offsets.is_some(),
+    // widest operator call: a Lanczos block or the finishing product
+    check_dense_binding::<T>(
+        "Lanczos block [n, width]",
         n,
-    };
+        params.block_size.max(n_components),
+        client,
+    )?;
+    let op = SparseOperatorGpu::new(&data, col_means, row_offsets, block_nnz, client)?;
+    drop(data);
+    let sigma_gpu = GpuTensor::<T>::from_slice(col_stds, vec![m], client)?;
     let sigma: Vec<f64> = col_stds
         .iter()
         .map(|x| x.to_f64().expect("float casts to f64"))
@@ -299,9 +217,12 @@ where
     let ritz = block_lanczos_thick_restart::<GpuErrors, _>(m, n_components, seed, params, |v| {
         n_calls += 1;
         let width = v.ncols();
-        let x = upload_scaled::<T>(v, &sigma, &client)?;
-        let y = op.forward(&x, width, &client)?;
-        let z = op.transpose(&y, width, &client)?.read(&client)?;
+        let x = upload_scaled::<T>(v, &sigma, client)?;
+        let y = GpuTensor::<T>::empty(vec![n, width], client)?;
+        op.forward_into(&x, &y, width, client)?;
+        let z = GpuTensor::<T>::empty(vec![m, width], client)?;
+        op.transpose_into(&y, &sigma_gpu, &z, width, client)?;
+        let z = z.read(client)?;
         Ok(Mat::from_fn(m, width, |j, c| {
             z[j * width + c].to_f64().expect("float casts to f64")
         }))
@@ -325,8 +246,10 @@ where
     let s: Vec<f64> = ritz.values[..k].iter().map(|x| x.sqrt()).collect();
     let v = MatRef::from_column_major_slice(&ritz.vectors[..k * m], m, k);
 
-    let x = upload_scaled::<T>(v, &sigma, &client)?;
-    let u_host = op.forward(&x, k, &client)?.read(&client)?;
+    let x = upload_scaled::<T>(v, &sigma, client)?;
+    let u = GpuTensor::<T>::empty(vec![n, k], client)?;
+    op.forward_into(&x, &u, k, client)?;
+    let u_host = u.read(client)?;
 
     let from = |x: f64| T::from_f64(x).expect("f64 casts to the device float");
     let mut res = SvdResults {
@@ -355,6 +278,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::sparse_operator_gpu::SparseOperatorGpu;
     use bixverse_core::core::math::sparse::sparse_svd_lanczos;
     use cubecl::wgpu::WgpuDevice;
 
@@ -521,5 +445,121 @@ mod tests {
             res,
             Err(GpuErrors::Core(CoreErrors::SparseLayoutMismatch { .. }))
         ));
+    }
+
+    /// Bit patterns of every value of an SVD.
+    fn svd_bits(r: &SvdResults<f32>) -> Vec<u32> {
+        let mat = |m: &Mat<f32>| {
+            (0..m.ncols())
+                .flat_map(|c| (0..m.nrows()).map(move |i| m[(i, c)].to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let mut bits = mat(&r.u);
+        bits.extend(r.s.iter().map(|x| x.to_bits()));
+        bits.extend(mat(&r.v));
+        bits
+    }
+
+    /// Block budgets forcing several uneven blocks per orientation: a third of
+    /// the matrix, and the densest gene, which puts some genes in blocks of
+    /// their own.
+    fn small_budgets(csc: &CompressedSparseData2<f32, f32>) -> [usize; 2] {
+        let densest = csc
+            .indptr
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap();
+        [csc.get_nnz() / 3 + 1, densest]
+    }
+
+    /// The operator splits both orientations under a small budget (a third of
+    /// the non-zeros packs greedily into three or four blocks), keeps one
+    /// block each under a large one, and refuses a gene over the budget.
+    #[test]
+    fn test_sparse_operator_gpu_block_counts() {
+        let Some(device) = try_device() else {
+            return;
+        };
+        let client = cubecl::Device::from(device).client();
+        let csc = build_csc(200, 30);
+        let (mu, _) = col_stats(&csc);
+        let [third, densest] = small_budgets(&csc);
+
+        let whole = SparseOperatorGpu::new(&csc, &mu, None, csc.get_nnz(), &client).unwrap();
+        assert_eq!(whole.n_blocks(), (1, 1));
+        let split = SparseOperatorGpu::new(&csc, &mu, None, third, &client).unwrap();
+        let (r, c) = split.n_blocks();
+        assert!(
+            (3..=4).contains(&r) && (3..=4).contains(&c),
+            "{r} x {c} blocks"
+        );
+        let fine = SparseOperatorGpu::new(&csc, &mu, None, densest, &client).unwrap();
+        assert!(fine.n_blocks().0 > 3 && fine.n_blocks().1 > 3);
+
+        assert!(matches!(
+            SparseOperatorGpu::new(&csc, &mu, None, densest - 1, &client),
+            Err(GpuErrors::Core(CoreErrors::MajorRunExceedsBlock { .. }))
+        ));
+    }
+
+    /// Both solvers give bit-identical results whether A is uploaded in one
+    /// block per orientation or several, with and without row offsets.
+    #[test]
+    fn test_sparse_svd_gpu_blocked_matches_unblocked() {
+        let Some(device) = try_device() else {
+            return;
+        };
+        let client = cubecl::Device::from(device).client();
+        let (n, m, k) = (600usize, 80usize, 5usize);
+        let csc = build_csc(n, m);
+        let (mu, sd) = col_stats(&csc);
+        let offsets: Vec<f32> = (0..n).map(|i| 0.1 * (i % 7) as f32).collect();
+
+        for off in [None, Some(offsets.as_slice())] {
+            let lanczos = |block_nnz| {
+                lanczos_blocked::<f32>(
+                    csc.clone(),
+                    &mu,
+                    &sd,
+                    off,
+                    k,
+                    None,
+                    7,
+                    &client,
+                    block_nnz,
+                    0,
+                )
+                .unwrap()
+            };
+            let rand = |block_nnz| {
+                crate::linalg::sparse_rand_svd_gpu::rand_svd_blocked::<f32, f32>(
+                    csc.clone(),
+                    &mu,
+                    &sd,
+                    off,
+                    k,
+                    None,
+                    7,
+                    &client,
+                    block_nnz,
+                    0,
+                )
+                .unwrap()
+            };
+            let (want_l, want_r) = (svd_bits(&lanczos(usize::MAX)), svd_bits(&rand(usize::MAX)));
+            for budget in small_budgets(&csc) {
+                assert!(
+                    svd_bits(&lanczos(budget)) == want_l,
+                    "Lanczos, budget {budget}, offsets {}",
+                    off.is_some()
+                );
+                assert!(
+                    svd_bits(&rand(budget)) == want_r,
+                    "randomised, budget {budget}, offsets {}",
+                    off.is_some()
+                );
+            }
+        }
     }
 }

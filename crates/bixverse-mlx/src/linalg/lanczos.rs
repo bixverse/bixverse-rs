@@ -11,8 +11,7 @@ use std::time::Instant;
 use faer::{Mat, MatRef};
 
 use crate::ffi::{Array, Stream, clear_cache, eval_all, install_error_handler};
-use crate::linalg::rand_svd::Operator;
-use crate::linalg::spmm::{MlxCsr, spmm_kernel};
+use crate::linalg::rand_svd::{MLX_BLOCK_NNZ, Operator};
 use crate::prelude::*;
 use bixverse_core::core::math::pca_svd::SvdResults;
 use bixverse_core::core::math::sparse::{BlockLanczosParams, block_lanczos_thick_restart};
@@ -81,6 +80,49 @@ pub fn sparse_svd_lanczos_mlx<T: BixverseFloat>(
     seed: u64,
     verbose: usize,
 ) -> Result<SvdResults<T>, MlxErrors> {
+    lanczos_impl(
+        data,
+        col_means,
+        col_stds,
+        row_offsets,
+        n_components,
+        params,
+        seed,
+        verbose,
+        MLX_BLOCK_NNZ,
+    )
+}
+
+/// [`sparse_svd_lanczos_mlx`] with an explicit block size, so the tests can
+/// force several blocks on small inputs.
+///
+/// ### Params
+///
+/// * `data` - CSC of A `(n, m)`, with `data_2` populated
+/// * `col_means` - Column means `[m]`
+/// * `col_stds` - Column standard deviations `[m]`, floored > 0
+/// * `row_offsets` - Optional per-row offsets `[n]` (CLR)
+/// * `n_components` - Number of leading singular triples to return
+/// * `params` - Optional [`BlockLanczosParams`]
+/// * `seed` - Seed for the starting block
+/// * `verbose` - Verbosity level, as [`sparse_svd_lanczos_mlx`]
+/// * `block_nnz` - Most non-zeros per sparse block
+///
+/// ### Returns
+///
+/// As [`sparse_svd_lanczos_mlx`].
+#[allow(clippy::too_many_arguments)]
+fn lanczos_impl<T: BixverseFloat>(
+    data: CompressedSparseData2<T, T>,
+    col_means: &[T],
+    col_stds: &[T],
+    row_offsets: Option<&[T]>,
+    n_components: usize,
+    params: Option<BlockLanczosParams>,
+    seed: u64,
+    verbose: usize,
+    block_nnz: usize,
+) -> Result<SvdResults<T>, MlxErrors> {
     let verbosity = parse_verbosity_level(verbose);
     let start = Instant::now();
     let params = params.unwrap_or(BlockLanczosParams {
@@ -133,7 +175,6 @@ pub fn sparse_svd_lanczos_mlx<T: BixverseFloat>(
         CompressedSparseFormat::Csc,
         (n, m),
     );
-    let csr = csc.transform_single_layer(true)?;
     let mu: Vec<f32> = col_means.iter().map(to_f32).collect();
     let sigma: Vec<f64> = col_stds.iter().map(to_f64).collect();
     let sigma_f32: Vec<f32> = col_stds.iter().map(to_f32).collect();
@@ -142,15 +183,8 @@ pub fn sparse_svd_lanczos_mlx<T: BixverseFloat>(
         None => vec![0.0; n],
     };
 
-    let op = Operator {
-        kernel: spmm_kernel(),
-        csr: MlxCsr::from_vecs(csr.indptr, csr.indices, csr.data_2.unwrap_or_default(), n)?,
-        csc: MlxCsr::from_vecs(csc.indptr, csc.indices, csc.data_2.unwrap_or_default(), m)?,
-        mu: Array::from_f32(&mu, &[m as i32, 1]),
-        offsets: Array::from_f32(&offsets, &[n as i32, 1]),
-        ones_n: Array::from_f32(&vec![1.0; n], &[n as i32]),
-        use_clr: row_offsets.is_some(),
-    };
+    let op = Operator::new(csc, &mu, &offsets, row_offsets.is_some(), block_nnz)?;
+    drop(offsets);
     let sigma_dev = Array::from_f32(&sigma_f32, &[m as i32]);
 
     let mut n_calls = 0usize;
@@ -324,5 +358,102 @@ mod tests {
             res,
             Err(MlxErrors::Core(CoreErrors::SparseLayoutMismatch { .. }))
         ));
+    }
+
+    /// Bit patterns of every value of an SVD.
+    fn svd_bits(r: &SvdResults<f32>) -> Vec<u32> {
+        let mat = |m: &Mat<f32>| {
+            (0..m.ncols())
+                .flat_map(|c| (0..m.nrows()).map(move |i| m[(i, c)].to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let mut bits = mat(&r.u);
+        bits.extend(r.s.iter().map(|x| x.to_bits()));
+        bits.extend(mat(&r.v));
+        bits
+    }
+
+    /// Block budgets forcing several uneven blocks per orientation: a third of
+    /// the matrix, and the densest gene, which puts some genes in blocks of
+    /// their own.
+    fn small_budgets(csc: &CompressedSparseData2<f32, f32>) -> [usize; 2] {
+        let densest = csc
+            .indptr
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap();
+        [csc.get_nnz() / 3 + 1, densest]
+    }
+
+    /// The operator splits both orientations under a small budget, keeps one
+    /// block each under a large one, and refuses a gene over the budget.
+    #[test]
+    fn test_mlx_operator_block_counts() {
+        let csc = build_csc(200, 30);
+        let (mu, _) = col_stats(&csc);
+        let zeros = vec![0.0f32; 200];
+        let [third, densest] = small_budgets(&csc);
+        let op = |budget| Operator::new(csc.clone(), &mu, &zeros, false, budget);
+
+        assert_eq!(op(csc.get_nnz()).unwrap().n_blocks(), (1, 1));
+        let (r, c) = op(third).unwrap().n_blocks();
+        assert!(
+            (3..=4).contains(&r) && (3..=4).contains(&c),
+            "{r} x {c} blocks"
+        );
+        let (r, c) = op(densest).unwrap().n_blocks();
+        assert!(r > 3 && c > 3, "{r} x {c} blocks");
+        assert!(matches!(
+            op(densest - 1),
+            Err(MlxErrors::Core(CoreErrors::MajorRunExceedsBlock { .. }))
+        ));
+    }
+
+    /// Both solvers give bit-identical results whether A is held in one block
+    /// per orientation or several, with and without row offsets.
+    #[test]
+    fn test_mlx_sparse_svd_blocked_matches_unblocked() {
+        let (n, m, k) = (600usize, 80usize, 5usize);
+        let csc = build_csc(n, m);
+        let (mu, sd) = col_stats(&csc);
+        let offsets: Vec<f32> = (0..n).map(|i| 0.1 * (i % 7) as f32).collect();
+
+        for off in [None, Some(offsets.as_slice())] {
+            let lanczos = |budget| {
+                lanczos_impl::<f32>(csc.clone(), &mu, &sd, off, k, None, 7, 0, budget).unwrap()
+            };
+            let rand = |budget| {
+                crate::linalg::rand_svd::rand_svd_impl::<f32>(
+                    csc.clone(),
+                    &mu,
+                    &sd,
+                    off,
+                    k,
+                    None,
+                    7,
+                    false,
+                    budget,
+                )
+                .unwrap()
+                .0
+            };
+            let (want_l, want_r) = (
+                svd_bits(&lanczos(MLX_BLOCK_NNZ)),
+                svd_bits(&rand(MLX_BLOCK_NNZ)),
+            );
+            for budget in small_budgets(&csc) {
+                assert!(
+                    svd_bits(&lanczos(budget)) == want_l,
+                    "Lanczos, budget {budget}, offsets {}",
+                    off.is_some()
+                );
+                assert!(
+                    svd_bits(&rand(budget)) == want_r,
+                    "randomised, budget {budget}, offsets {}",
+                    off.is_some()
+                );
+            }
+        }
     }
 }
