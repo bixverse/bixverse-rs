@@ -47,6 +47,31 @@ fn require_pre_v5(reader: &ParallelSparseReader) -> Result<(), ScDataErrors> {
     }
 }
 
+/// The target size a conversion writes and snaps the norm against.
+///
+/// ### Params
+///
+/// * `reader` - The opened input
+/// * `target_size` - Target to write in place of the header's, `None` keeps
+///   the header's
+///
+/// ### Returns
+///
+/// The target, `0.0` when neither gives one, or
+/// [`ScDataErrors::InvalidArgument`] when the header holds another target.
+fn conversion_target(
+    reader: &ParallelSparseReader,
+    target_size: Option<f32>,
+) -> Result<f32, ScDataErrors> {
+    match (reader.target_size(), target_size) {
+        (header, None) => Ok(header.unwrap_or(0.0)),
+        (Some(header), Some(t)) if header != t => Err(ScDataErrors::InvalidArgument(format!(
+            "the header holds target size {header}, not {t}"
+        ))),
+        (_, Some(t)) => Ok(t),
+    }
+}
+
 /// Convert a v3 or v4 cell-based file to v5.
 ///
 /// Streams in batches of [`CONVERT_CELL_BATCH`] chunks, in file order, so the
@@ -71,6 +96,29 @@ pub fn convert_cell_file_to_v5(
     codec: ChunkCodec,
     verbose: bool,
 ) -> Result<Vec<u64>, ScDataErrors> {
+    convert_cell_file_impl(cell_in, cell_out, codec, None, verbose)
+}
+
+/// Body of [`convert_cell_file_to_v5`].
+///
+/// ### Params
+///
+/// * `cell_in` - Path to the v3 or v4 cell-based file
+/// * `cell_out` - Path of the v5 file to write
+/// * `codec` - Body codec of the output
+/// * `target_size` - See [`conversion_target`]
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// Library sizes indexed by original cell index.
+fn convert_cell_file_impl(
+    cell_in: &str,
+    cell_out: &str,
+    codec: ChunkCodec,
+    target_size: Option<f32>,
+    verbose: bool,
+) -> Result<Vec<u64>, ScDataErrors> {
     let start = Instant::now();
     let reader = ParallelSparseReader::open_any(cell_in)?;
     require_pre_v5(&reader)?;
@@ -81,7 +129,7 @@ pub fn convert_cell_file_to_v5(
         });
     }
     let dims = reader.dims();
-    let target_size = reader.target_size().unwrap_or(0.0);
+    let target_size = conversion_target(&reader, target_size)?;
     let order = reader.chunk_order()?;
 
     let writer = CellGeneSparseWriter::new(
@@ -164,6 +212,31 @@ pub fn convert_gene_file_to_v5(
     codec: ChunkCodec,
     verbose: bool,
 ) -> Result<(), ScDataErrors> {
+    convert_gene_file_impl(gene_in, gene_out, cell_lib, codec, None, verbose)
+}
+
+/// Body of [`convert_gene_file_to_v5`].
+///
+/// ### Params
+///
+/// * `gene_in` - Path to the v3 or v4 gene-based file
+/// * `gene_out` - Path of the v5 file to write
+/// * `cell_lib` - Library sizes indexed by original cell index
+/// * `codec` - Body codec of the output
+/// * `target_size` - See [`conversion_target`]
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// `Ok(())` once the output is finalised.
+fn convert_gene_file_impl(
+    gene_in: &str,
+    gene_out: &str,
+    cell_lib: &[u64],
+    codec: ChunkCodec,
+    target_size: Option<f32>,
+    verbose: bool,
+) -> Result<(), ScDataErrors> {
     let start = Instant::now();
     let reader = ParallelSparseReader::open_any(gene_in)?;
     require_pre_v5(&reader)?;
@@ -174,7 +247,7 @@ pub fn convert_gene_file_to_v5(
         });
     }
     let dims = reader.dims();
-    let target_size = reader.target_size().unwrap_or(0.0);
+    let target_size = conversion_target(&reader, target_size)?;
     let order = reader.chunk_order()?;
     let lib_f32: Vec<f32> = cell_lib.iter().map(|&l| l as f32).collect();
 
@@ -361,6 +434,71 @@ pub fn upgrade_store_to_v5(
     keep_backup: bool,
     verbose: bool,
 ) -> Result<(), ScDataErrors> {
+    upgrade_store_impl(cell_path, gene_path, codec, keep_backup, None, verbose)
+}
+
+/// [`upgrade_store_to_v5`] for a store whose header lacks its target size.
+///
+/// Files written before the target entered the header record none, so no
+/// norm can be recomputed and every chunk keeps its f16 norm, which v5 would
+/// widen to f32. With the target the store was normalised to, the v3 and v4
+/// files are converted as if their headers held it: a norm that is the f16
+/// rounding of its recompute is dropped, any other is kept, so a wrong target
+/// costs size, never data. Files already at v5 are left as they are.
+///
+/// ### Params
+///
+/// * `cell_path` - Path to the cell-based file
+/// * `gene_path` - Path to the gene-based file, if any
+/// * `codec` - Body codec of the converted files
+/// * `keep_backup` - Keep the originals as `<path>.v<n>.bak`
+/// * `target_size` - Log-CPM target the store was normalised to
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// `Ok(())` once the converted files are in place, or
+/// [`ScDataErrors::InvalidArgument`] when a header holds another target.
+pub fn upgrade_store_to_v5_with_target(
+    cell_path: &str,
+    gene_path: Option<&str>,
+    codec: ChunkCodec,
+    keep_backup: bool,
+    target_size: f32,
+    verbose: bool,
+) -> Result<(), ScDataErrors> {
+    upgrade_store_impl(
+        cell_path,
+        gene_path,
+        codec,
+        keep_backup,
+        Some(target_size),
+        verbose,
+    )
+}
+
+/// Body of [`upgrade_store_to_v5`] and [`upgrade_store_to_v5_with_target`].
+///
+/// ### Params
+///
+/// * `cell_path` - Path to the cell-based file
+/// * `gene_path` - Path to the gene-based file, if any
+/// * `codec` - Body codec of the converted files
+/// * `keep_backup` - Keep the originals as `<path>.v<n>.bak`
+/// * `target_size` - See [`conversion_target`]
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// `Ok(())` once the converted files are in place.
+fn upgrade_store_impl(
+    cell_path: &str,
+    gene_path: Option<&str>,
+    codec: ChunkCodec,
+    keep_backup: bool,
+    target_size: Option<f32>,
+    verbose: bool,
+) -> Result<(), ScDataErrors> {
     let tmp = |p: &str| format!("{p}.v5.tmp");
     let files: Vec<&str> = std::iter::once(cell_path).chain(gene_path).collect();
     for p in &files {
@@ -374,13 +512,14 @@ pub fn upgrade_store_to_v5(
     let mut staged: Vec<(&str, u32)> = Vec::new();
     let result = (|| {
         if cell_version != SC_FILE_VERSION {
-            let lib = convert_cell_file_to_v5(cell_path, &tmp(cell_path), codec, verbose)?;
+            let lib =
+                convert_cell_file_impl(cell_path, &tmp(cell_path), codec, target_size, verbose)?;
             verify_conversion(cell_path, &tmp(cell_path))?;
             staged.push((cell_path, cell_version));
             if let (Some(g), Some(v)) = (gene_path, gene_version)
                 && v != SC_FILE_VERSION
             {
-                convert_gene_file_to_v5(g, &tmp(g), &lib, codec, verbose)?;
+                convert_gene_file_impl(g, &tmp(g), &lib, codec, target_size, verbose)?;
                 verify_conversion(g, &tmp(g))?;
                 staged.push((g, v));
             }
@@ -686,6 +825,46 @@ mod tests {
                 assert_cells_equal(a, b, version == SC_FILE_VERSION_V4);
             }
         }
+    }
+
+    #[test]
+    fn test_upgrade_with_target_matches_a_header_with_it() {
+        // a v4 store without a header target stores every norm; given the
+        // target it upgrades to the same bytes as one that always had it
+        let (_dir, s) = scratch(4);
+        write_legacy_store(SC_FILE_VERSION_V4, &s[0], &s[1], 0.0);
+        write_legacy_store(SC_FILE_VERSION_V4, &s[2], &s[3], TARGET);
+        let stored = |p: &str| {
+            ParallelSparseReader::new(p)
+                .unwrap()
+                .count_norm_stored_chunks()
+                .unwrap()
+        };
+        assert_eq!(stored(&s[0]), N_CELLS);
+
+        upgrade_store_to_v5_with_target(&s[0], Some(&s[1]), ChunkCodec::Lz4, false, TARGET, false)
+            .unwrap();
+        upgrade_store_to_v5(&s[2], Some(&s[3]), ChunkCodec::Lz4, false, false).unwrap();
+        assert!(stored(&s[0]) < N_CELLS);
+        assert_eq!(
+            ParallelSparseReader::new(&s[0]).unwrap().target_size(),
+            Some(TARGET)
+        );
+        for (a, b) in [(&s[0], &s[2]), (&s[1], &s[3])] {
+            assert_eq!(std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_upgrade_with_target_refuses_another_header_target() {
+        let (_dir, s) = scratch(2);
+        write_legacy_store(SC_FILE_VERSION_V4, &s[0], &s[1], TARGET);
+        let before = std::fs::read(&s[0]).unwrap();
+        let err =
+            upgrade_store_to_v5_with_target(&s[0], Some(&s[1]), ChunkCodec::Lz4, false, 5e3, false);
+        assert!(matches!(err, Err(ScDataErrors::InvalidArgument(_))));
+        assert_eq!(std::fs::read(&s[0]).unwrap(), before);
+        assert!(!std::path::Path::new(&format!("{}.v5.tmp", s[0])).exists());
     }
 
     #[test]
