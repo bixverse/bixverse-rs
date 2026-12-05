@@ -7,6 +7,8 @@
 //!   CSC next to the CSR.
 //! * `mlx_lanczos` / `mlx_randomised` (feature `mlx`) - the whole
 //!   `pca_on_sc_sparse_mlx` with that solver, for its host-side peak.
+//! * `gpu_lanczos` / `gpu_randomised` (feature `sc-gpu`) - the same through
+//!   the wgpu `pca_on_sc_sparse_gpu`.
 //!
 //! Memory is the macOS physical footprint (anonymous plus compressed, no clean
 //! mmap pages) or the Linux `RssAnon`, sampled every [`SAMPLE_MS`] ms by a
@@ -23,8 +25,8 @@
 //! Environment:
 //!
 //! * `PCA_INPUT_BENCH_GENES` - the gene-major store
-//! * `PCA_INPUT_BENCH_VARIANT` - `transpose`, `csr`, `mlx_lanczos` or
-//!   `mlx_randomised`
+//! * `PCA_INPUT_BENCH_VARIANT` - `transpose`, `csr`, `mlx_lanczos`,
+//!   `mlx_randomised`, `gpu_lanczos` or `gpu_randomised`
 //! * `PCA_INPUT_BENCH_HVG` - number of HVGs, default 2000. Selected once by
 //!   VST and cached next to the store
 //! * `RAYON_NUM_THREADS` - thread count
@@ -47,9 +49,9 @@ use bixverse_rs::single_cell::sc_processing::hvg::get_hvg_vst;
 /// Sampling interval of the footprint thread.
 const SAMPLE_MS: u64 = 10;
 
-/// Components computed by the MLX variants.
-#[cfg(feature = "mlx")]
-const MLX_PCS: usize = 30;
+/// Components computed by the MLX and GPU variants.
+#[cfg(any(feature = "mlx", feature = "sc-gpu"))]
+const ACCEL_PCS: usize = 30;
 
 /// Highest footprint seen since the current stage started.
 static PEAK: AtomicU64 = AtomicU64::new(0);
@@ -228,8 +230,40 @@ fn main() {
                 ..SingleCellPcaParams::default()
             };
             let (scores, _, s) = stage("mlx_pca", || {
-                pca_on_sc_sparse_mlx(&genes, &cells, &hvg, MLX_PCS, None, &params, 42, 0)
+                pca_on_sc_sparse_mlx(&genes, &cells, &hvg, ACCEL_PCS, None, &params, 42, 0)
                     .expect("mlx pca")
+            });
+            println!("scores {:?}, s[0] {:.6e}", scores.shape(), s[0]);
+            return;
+        }
+        #[cfg(feature = "sc-gpu")]
+        "gpu_lanczos" | "gpu_randomised" => {
+            use bixverse_rs::gpu::sc_gpu::pca_gpu::pca_on_sc_sparse_gpu;
+            use bixverse_rs::single_cell::sc_processing::pca::{PcaSolver, SingleCellPcaParams};
+
+            let solver = if variant == "gpu_lanczos" {
+                PcaSolver::Exact
+            } else {
+                PcaSolver::Randomised
+            };
+            let params = SingleCellPcaParams {
+                svd_solver: solver,
+                ..SingleCellPcaParams::default()
+            };
+            let device = cubecl::wgpu::WgpuDevice::default();
+            let (scores, _, s) = stage("gpu_pca", || {
+                pca_on_sc_sparse_gpu(
+                    &genes,
+                    &cells,
+                    &hvg,
+                    ACCEL_PCS,
+                    None,
+                    &params,
+                    42,
+                    device.into(),
+                    0,
+                )
+                .expect("gpu pca")
             });
             println!("scores {:?}, s[0] {:.6e}", scores.shape(), s[0]);
             return;
