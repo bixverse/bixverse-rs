@@ -280,6 +280,8 @@ mod tests {
     use super::*;
     use crate::linalg::sparse_operator_gpu::SparseOperatorGpu;
     use bixverse_core::core::math::sparse::sparse_svd_lanczos;
+    #[cfg(feature = "large-test")]
+    use cubecl::prelude::*;
     use cubecl::wgpu::WgpuDevice;
 
     fn try_device() -> Option<WgpuDevice> {
@@ -561,5 +563,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The block budget is a whole number of allocation units, so cubecl's
+    /// round-up never takes a block past the page limit.
+    #[test]
+    fn test_binding_block_nnz_respects_alignment() {
+        let Some(device) = try_device() else {
+            return;
+        };
+        let client = cubecl::Device::from(device).client();
+        let memory = client.properties().memory.clone();
+        let bytes = binding_block_nnz::<f32>(&client) * std::mem::size_of::<f32>();
+        assert_eq!(bytes as u64 % memory.alignment.max(1), 0);
+        assert!(bytes as u64 <= memory.max_page_size);
+        assert!(bytes as u64 + memory.alignment > memory.max_page_size);
+    }
+
+    /// Write each element's index, for the round-trip test below.
+    ///
+    /// ### Params
+    ///
+    /// * `out` - Output `[len]`
+    /// * `len` - Elements to write
+    #[cfg(feature = "large-test")]
+    #[cube(launch_unchecked)]
+    fn fill_index(out: &mut Tensor<u32>, len: u32) {
+        let t = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X;
+        if t < len {
+            out[t as usize] = t;
+        }
+    }
+
+    /// A buffer of exactly the block budget allocates, takes a write to every
+    /// element and reads back.
+    #[test]
+    #[cfg(feature = "large-test")] // one ~4 GiB u32 buffer
+    fn test_binding_block_nnz_buffer_round_trips() {
+        let Some(device) = try_device() else {
+            return;
+        };
+        let client = cubecl::Device::from(device).client();
+        let limits = GpuLimits::from_client(&client);
+        let len = binding_block_nnz::<u32>(&client);
+        let out = GpuTensor::<u32>::empty(vec![len], &client).unwrap();
+        let (gx, gy) = grid_2d((len as u32).div_ceil(256), &limits).unwrap();
+        unsafe {
+            fill_index::launch_unchecked(
+                &client,
+                CubeCount::Static(gx, gy, 1),
+                CubeDim::new_1d(256),
+                out.clone().into_tensor_arg(),
+                len as u32,
+            );
+        }
+        let host = out.read(&client).unwrap();
+        assert!(host.iter().enumerate().all(|(i, &v)| v == i as u32));
     }
 }

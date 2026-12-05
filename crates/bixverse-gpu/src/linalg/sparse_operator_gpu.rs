@@ -24,8 +24,29 @@ use crate::linalg::spmm::{
 };
 use crate::prelude::*;
 
+/// Largest buffer one binding can actually be allocated at: the device's page
+/// limit floored to the allocation alignment.
+///
+/// cubecl rounds every allocation up to the alignment, so a buffer of exactly
+/// `max_page_size` bytes (4 GiB - 4 on wgpu) becomes 4 GiB and is never
+/// allocated. The failure surfaces only on a later readback; a kernel that
+/// writes the buffer in between leaves it unwritten and nothing errors.
+///
+/// ### Params
+///
+/// * `client` - CubeCL compute client
+///
+/// ### Returns
+///
+/// The usable bytes per binding.
+fn usable_binding_bytes(client: &Client) -> usize {
+    let memory = &client.properties().memory;
+    let align = memory.alignment.max(1);
+    (memory.max_page_size / align * align) as usize
+}
+
 /// Most non-zeros one block may hold: the largest value or index array that
-/// fits the device's per-binding limit.
+/// fits one binding.
 ///
 /// ### Params
 ///
@@ -35,9 +56,8 @@ use crate::prelude::*;
 ///
 /// The non-zeros per block.
 pub(crate) fn binding_block_nnz<T>(client: &Client) -> usize {
-    let limits = GpuLimits::from_client(client);
     let elem = std::mem::size_of::<T>().max(std::mem::size_of::<u32>());
-    (limits.max_binding_bytes as usize) / elem
+    usable_binding_bytes(client) / elem
 }
 
 /// Fail before any upload if a dense `[rows, width]` buffer of `T` will not
@@ -59,7 +79,7 @@ pub(crate) fn check_dense_binding<T>(
     width: usize,
     client: &Client,
 ) -> Result<(), GpuErrors> {
-    let limit = GpuLimits::from_client(client).max_binding_bytes as usize;
+    let limit = usable_binding_bytes(client);
     let bytes = rows * width * std::mem::size_of::<T>();
     if bytes > limit {
         return Err(GpuErrors::GpuBindingTooLarge {
