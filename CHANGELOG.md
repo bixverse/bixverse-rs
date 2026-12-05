@@ -1,5 +1,13 @@
 # News
 
+## 0.14.1
+
+### Features
+
+- `store::convert::upgrade_store_to_v5_with_target` upgrades a v3 or v4 store
+  whose header lacks the target size (written before the field existed), so
+  its verbatim norms drop instead of widening to f32. Reads are unchanged.
+
 ## 0.14.0
 
 scSLIDE sample trajectories, the PiPNN kNN index and copy number inference
