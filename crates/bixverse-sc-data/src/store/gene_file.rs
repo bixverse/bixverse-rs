@@ -118,41 +118,6 @@ fn count_gene_nnz(
     Ok(counts)
 }
 
-/// Cut the genes (or cells) into contiguous phases that each fit the budget.
-///
-/// A gene larger than the budget on its own gets a phase to itself.
-///
-/// ### Params
-///
-/// * `gene_nnz` - Non-zeros per gene
-/// * `max_nnz` - Budget per phase, `None` for a single phase
-///
-/// ### Returns
-///
-/// Half-open gene ranges covering `0..gene_nnz.len()`.
-pub(crate) fn plan_phases(gene_nnz: &[usize], max_nnz: Option<usize>) -> Vec<(usize, usize)> {
-    let n_genes = gene_nnz.len();
-    let Some(max_nnz) = max_nnz else {
-        return vec![(0, n_genes)];
-    };
-
-    let mut phases = Vec::new();
-    let mut start = 0;
-    let mut acc = 0usize;
-    for (gene, &nnz) in gene_nnz.iter().enumerate() {
-        if gene > start && acc + nnz > max_nnz {
-            phases.push((start, gene));
-            start = gene;
-            acc = 0;
-        }
-        acc += nnz;
-    }
-    if start < n_genes || phases.is_empty() {
-        phases.push((start, n_genes));
-    }
-    phases
-}
-
 /////////////////
 // Gene writer //
 /////////////////
@@ -280,7 +245,7 @@ fn write_gene_file_impl(
         max_nnz_in_memory
             .map(|m| (m * GENE_FILE_BYTES_PER_NNZ / GENE_FILE_BYTES_PER_NNZ_WITH_NORM).max(1))
     };
-    let phases = plan_phases(&gene_nnz, budget);
+    let phases = plan_nnz_ranges(&gene_nnz, budget);
     let max_phase_nnz = phases
         .iter()
         .map(|&(g0, g1)| gene_nnz[g0..g1].iter().sum::<usize>())
@@ -734,10 +699,10 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_phases() {
-        assert_eq!(plan_phases(&[3, 3, 3], None), vec![(0, 3)]);
-        assert_eq!(plan_phases(&[3, 3, 3], Some(6)), vec![(0, 2), (2, 3)]);
-        assert_eq!(plan_phases(&[10, 1, 1], Some(5)), vec![(0, 1), (1, 3)]);
-        assert_eq!(plan_phases(&[], Some(5)), vec![(0, 0)]);
+    fn test_plan_nnz_ranges() {
+        assert_eq!(plan_nnz_ranges(&[3, 3, 3], None), vec![(0, 3)]);
+        assert_eq!(plan_nnz_ranges(&[3, 3, 3], Some(6)), vec![(0, 2), (2, 3)]);
+        assert_eq!(plan_nnz_ranges(&[10, 1, 1], Some(5)), vec![(0, 1), (1, 3)]);
+        assert_eq!(plan_nnz_ranges(&[], Some(5)), vec![(0, 0)]);
     }
 }
