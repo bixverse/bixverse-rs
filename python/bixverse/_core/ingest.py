@@ -1045,6 +1045,7 @@ def upgrade_sc_store(
     *,
     codec: Literal["lz4", "zstd", "none"] = "lz4",
     keep_backup: bool = True,
+    target_size: float | None = None,
     verbose: Verbose = True,
 ) -> SingleCells | None:
     """Convert a v3 or v4 store to the v5 format in place.
@@ -1058,12 +1059,20 @@ def upgrade_sc_store(
         sc: The experiment, or the directory holding the store.
         codec: Chunk codec of the new files.
         keep_backup: Keep the originals as `<path>.v<n>.bak`, `n` their version.
+        target_size: Log-CPM target the store was normalised to, for a store
+            whose header lacks it (written before the field existed). Its
+            norms then drop instead of widening to f32. `None` keeps the
+            header's.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
     Returns:
         The experiment, reading the converted store, or `None` when a
         directory was passed.
+
+    Raises:
+        ValueError: If `target_size` is not positive or a header holds
+            another target.
 
     Examples:
         >>> sc = bv.io.upgrade_sc_store(sc, codec="zstd")
@@ -1074,12 +1083,14 @@ def upgrade_sc_store(
     else:
         directory = Path(sc).expanduser()
         cells, genes = directory / CELLS_BIN, directory / GENES_BIN
+    if target_size is not None and not target_size > 0:
+        raise ValueError(f"target_size must be positive, got {target_size}")
     versions = [_bixverse.file_version(p) for p in (cells, genes)]
     if min(versions) >= 5:
         if verbose:
             logger.info("The store is already in the v5 format. Nothing to do.")
     else:
-        _bixverse.upgrade_to_v5(cells, genes, codec, keep_backup, verbose)
+        _bixverse.upgrade_to_v5(cells, genes, codec, keep_backup, verbose, target_size)
     if not isinstance(sc, SingleCells):
         return None
     sc.reader = _bixverse.CellReader(str(cells))

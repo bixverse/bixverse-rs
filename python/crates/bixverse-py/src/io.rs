@@ -27,7 +27,7 @@ use bixverse_sc_data::obs_var::{
 use bixverse_sc_data::prelude::CompressedSparseData2;
 use bixverse_sc_data::r_obj::write_r_counts;
 use bixverse_sc_data::store::archive::{archive_cell_file, restore_archive};
-use bixverse_sc_data::store::convert::upgrade_store_to_v5;
+use bixverse_sc_data::store::convert::{upgrade_store_to_v5, upgrade_store_to_v5_with_target};
 use bixverse_sc_data::store::gene_file::write_gene_file;
 use bixverse_sc_data::store::merge::{BinMergeTask, merge_sc_bin_files};
 use bixverse_sc_data::store::v4::parse_chunk_codec;
@@ -1055,12 +1055,14 @@ pub fn check_store_pair(f_path_cells: PathBuf, f_path_genes: PathBuf) -> PyResul
 /// * `codec` - `"lz4"`, `"zstd"` or `"none"`
 /// * `keep_backup` - Keep the originals as `<path>.v<n>.bak`, `n` their version
 /// * `verbose` - Controls verbosity
+/// * `target_size` - Log-CPM target the store was normalised to, for a header
+///   that lacks it; `None` keeps the header's
 ///
 /// ### Returns
 ///
 /// `None`; raises on failure, leaving the store untouched.
 #[pyfunction]
-#[pyo3(signature = (f_path_cells, f_path_genes, codec = "lz4", keep_backup = true, verbose = 1))]
+#[pyo3(signature = (f_path_cells, f_path_genes, codec = "lz4", keep_backup = true, verbose = 1, target_size = None))]
 pub fn upgrade_to_v5(
     py: Python<'_>,
     f_path_cells: PathBuf,
@@ -1068,6 +1070,7 @@ pub fn upgrade_to_v5(
     codec: &str,
     keep_backup: bool,
     verbose: usize,
+    target_size: Option<f32>,
 ) -> PyResult<()> {
     let codec = parse_chunk_codec(codec).ok_or_else(|| {
         PyValueError::new_err(format!(
@@ -1076,8 +1079,13 @@ pub fn upgrade_to_v5(
     })?;
     let cells = path_str(&f_path_cells)?;
     let genes = path_str(&f_path_genes)?;
-    py.detach(|| upgrade_store_to_v5(cells, Some(genes), codec, keep_backup, verbose > 0))
-        .map_err(BvErr::from)?;
+    py.detach(|| match target_size {
+        Some(t) => {
+            upgrade_store_to_v5_with_target(cells, Some(genes), codec, keep_backup, t, verbose > 0)
+        }
+        None => upgrade_store_to_v5(cells, Some(genes), codec, keep_backup, verbose > 0),
+    })
+    .map_err(BvErr::from)?;
     Ok(())
 }
 
