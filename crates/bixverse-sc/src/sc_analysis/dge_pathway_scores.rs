@@ -787,10 +787,20 @@ pub(crate) const GENE_CHUNK_SIZE: usize = 1_000;
 /// Non-zeros decoded per batch in the Mann-Whitney gene-wise scans.
 ///
 /// A batch is read norm-only (8 bytes per non-zero) and cut by
-/// [plan_nnz_ranges] from the per-gene non-zeros, so its memory stays flat
-/// whatever the cell count, where a fixed gene count would scale with it on
-/// the dense genes.
+/// [plan_nnz_ranges] from the per-gene non-zeros, so on its own it does not
+/// grow with the cell count, where a fixed gene count would on the dense
+/// genes. [SCAN_GENES_PER_THREAD] can raise it.
 const SCAN_GENE_BATCH_NNZ: usize = 1 << 24;
+
+/// Genes per rayon thread every scan batch must be able to hold.
+///
+/// A gene is ranked and swept on one thread, so a batch of a handful of dense
+/// genes leaves most threads idle; on a large store the nnz budget alone fits
+/// only one or two of them. The budget is therefore raised to the summed nnz
+/// of the `threads * SCAN_GENES_PER_THREAD` densest genes, which guarantees
+/// that many genes per batch. That part of the batch does scale with the cell
+/// count. Two per thread leaves enough slack for uneven gene sizes.
+const SCAN_GENES_PER_THREAD: usize = 2;
 
 /// Cell-to-group assignment for the gene-wise scans
 pub(crate) struct GroupLayout {
@@ -857,7 +867,8 @@ pub(crate) fn build_group_layout(
 
 /// Stream the gene store once and hand every kept gene's statistics on
 ///
-/// Reads genes in batches of about [SCAN_GENE_BATCH_NNZ] non-zeros, norm
+/// Reads genes in batches of about [SCAN_GENE_BATCH_NNZ] non-zeros, or the
+/// nnz of the [SCAN_GENES_PER_THREAD] densest genes per thread if larger, norm
 /// layer only. Within a batch, every gene is
 /// gathered, filtered via `keep`, swept and reduced via `per_gene` in
 /// parallel, each thread reusing one [GeneGroupStats] as scratch. The reduced
@@ -899,7 +910,14 @@ where
     let start = Instant::now();
     let mut done = 0;
 
-    for (g0, g1) in plan_nnz_ranges(&gene_nnz, Some(SCAN_GENE_BATCH_NNZ)) {
+    // any window of `width` consecutive genes fits the budget, so every batch
+    // but the last holds at least that many genes
+    let width = rayon::current_num_threads() * SCAN_GENES_PER_THREAD;
+    let mut densest = gene_nnz.clone();
+    densest.sort_unstable_by(|a, b| b.cmp(a));
+    let budget = SCAN_GENE_BATCH_NNZ.max(densest.iter().take(width).sum());
+
+    for (g0, g1) in plan_nnz_ranges(&gene_nnz, Some(budget)) {
         if g0 == g1 {
             continue;
         }
@@ -954,8 +972,8 @@ type RestRow = (f32, f32, f32, f32, f64);
 /// cells pooled, in one pass over the gene store. U is additive over disjoint
 /// groups, so every one-vs-rest statistic falls out of the pairwise sweep of
 /// [GeneGroupStats], against the pooled tie structure of all grouped cells.
-/// Peak memory is bounded by [SCAN_GENE_BATCH_NNZ] non-zeros, whatever the cell
-/// count.
+/// Peak memory is one gene batch, see [SCAN_GENE_BATCH_NNZ] and
+/// [SCAN_GENES_PER_THREAD].
 ///
 /// Each arm filters on its own: a gene is tested for group `g` if it clears
 /// `min_proportion` in `g` or in the rest, and the FDR is over that arm's
@@ -1087,7 +1105,8 @@ pub fn calculate_dge_one_vs_rest_mann_whitney<S: SingleCellReading>(
 ///
 /// Every reference arm comes out of one pass over the gene store: one sort per
 /// gene gives all pairwise U statistics and tie terms, see [GeneGroupStats].
-/// Peak memory is bounded by [SCAN_GENE_BATCH_NNZ] non-zeros plus the results.
+/// Peak memory is one gene batch (see [SCAN_GENE_BATCH_NNZ] and
+/// [SCAN_GENES_PER_THREAD]) plus the results.
 ///
 /// Genes are filtered once, globally: a gene is kept if it clears
 /// `min_proportion` in any group. Since the rivals of every reference are all
