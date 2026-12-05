@@ -176,6 +176,11 @@ harness = false
 required-features = ["single-cell"]
 
 [[bench]]
+name = "dge_memory_bench"
+harness = false
+required-features = ["h5"]
+
+[[bench]]
 name = "pairwise_cor_bench"
 harness = false
 required-features = ["single-cell"]
