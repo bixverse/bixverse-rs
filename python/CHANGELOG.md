@@ -10,7 +10,8 @@ Builds against the `bixverse-rs` workspace at 0.14.1.
 **Features**
 
 - `bv.io.upgrade_sc_store` takes `target_size` for a store whose header lacks
-  it, so its norms drop instead of widening to f32. Reads are unchanged.
+  it, so its norms drop instead of widening to f32. A norm one f16 step off
+  its recompute drops too, so such entries move by that step.
 
 ## 0.5.1
 

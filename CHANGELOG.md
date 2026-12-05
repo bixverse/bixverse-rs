@@ -6,7 +6,8 @@
 
 - `store::convert::upgrade_store_to_v5_with_target` upgrades a v3 or v4 store
   whose header lacks the target size (written before the field existed), so
-  its verbatim norms drop instead of widening to f32. Reads are unchanged.
+  its verbatim norms drop instead of widening to f32. A norm one f16 step
+  off its recompute drops too, so such entries move by that step.
 
 ## 0.14.0
 

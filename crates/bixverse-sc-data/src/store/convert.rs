@@ -106,7 +106,8 @@ pub fn convert_cell_file_to_v5(
 /// * `cell_in` - Path to the v3 or v4 cell-based file
 /// * `cell_out` - Path of the v5 file to write
 /// * `codec` - Body codec of the output
-/// * `target_size` - See [`conversion_target`]
+/// * `target_size` - See [`conversion_target`]; given, a norm one f16 step off
+///   its recompute still snaps
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
@@ -129,6 +130,7 @@ fn convert_cell_file_impl(
         });
     }
     let dims = reader.dims();
+    let f16_steps = u16::from(target_size.is_some());
     let target_size = conversion_target(&reader, target_size)?;
     let order = reader.chunk_order()?;
 
@@ -157,9 +159,11 @@ fn convert_cell_file_impl(
                 if !cell.data_norm.is_empty() {
                     let lib = cell.library_size as f32;
                     let raw: Vec<u32> = cell.data_raw.iter().collect();
-                    snap_v3_norm(&mut cell.data_norm, |k| {
-                        norm_value(raw[k] as f32, lib, target_size)
-                    });
+                    snap_v3_norm(
+                        &mut cell.data_norm,
+                        |k| norm_value(raw[k] as f32, lib, target_size),
+                        f16_steps,
+                    );
                 }
                 Ok(CellPayload {
                     original_index: cell.original_index,
@@ -223,7 +227,8 @@ pub fn convert_gene_file_to_v5(
 /// * `gene_out` - Path of the v5 file to write
 /// * `cell_lib` - Library sizes indexed by original cell index
 /// * `codec` - Body codec of the output
-/// * `target_size` - See [`conversion_target`]
+/// * `target_size` - See [`conversion_target`]; given, a norm one f16 step off
+///   its recompute still snaps
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
@@ -247,6 +252,7 @@ fn convert_gene_file_impl(
         });
     }
     let dims = reader.dims();
+    let f16_steps = u16::from(target_size.is_some());
     let target_size = conversion_target(&reader, target_size)?;
     let order = reader.chunk_order()?;
     let lib_f32: Vec<f32> = cell_lib.iter().map(|&l| l as f32).collect();
@@ -271,10 +277,14 @@ fn convert_gene_file_impl(
                     let raw: Vec<u32> = gene.data_raw.iter().collect();
                     // a cell outside the table yields NaN, which never matches,
                     // and `to_v4_bytes` stores the layer
-                    snap_v3_norm(&mut gene.data_norm, |k| {
-                        let lib = lib_f32.get(gene.indices[k] as usize).copied();
-                        lib.map_or(f32::NAN, |l| norm_value(raw[k] as f32, l, target_size))
-                    });
+                    snap_v3_norm(
+                        &mut gene.data_norm,
+                        |k| {
+                            let lib = lib_f32.get(gene.indices[k] as usize).copied();
+                            lib.map_or(f32::NAN, |l| norm_value(raw[k] as f32, l, target_size))
+                        },
+                        f16_steps,
+                    );
                 }
                 Ok((gene.original_index, gene.to_v4_bytes(&lib_f32, &format)?))
             })
@@ -442,9 +452,12 @@ pub fn upgrade_store_to_v5(
 /// Files written before the target entered the header record none, so no
 /// norm can be recomputed and every chunk keeps its f16 norm, which v5 would
 /// widen to f32. With the target the store was normalised to, the v3 and v4
-/// files are converted as if their headers held it: a norm that is the f16
-/// rounding of its recompute is dropped, any other is kept, so a wrong target
-/// costs size, never data. Files already at v5 are left as they are.
+/// files are converted as if their headers held it: a norm within one f16
+/// step of the rounding of its recompute is replaced by the recompute and
+/// dropped, any other is kept, so a wrong target costs size, never data. The
+/// step covers writers whose log1p rounded the other way at an f16 midpoint;
+/// such an entry moves by at most one f16 step. Files already at v5 are left
+/// as they are.
 ///
 /// ### Params
 ///

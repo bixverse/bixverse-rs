@@ -441,9 +441,17 @@ impl V4Header {
 ///
 /// * `norm` - The layer, as read from v3
 /// * `recompute` - [`norm_value`] of entry `k`
-pub(crate) fn snap_v3_norm(norm: &mut [f32], recompute: impl Fn(usize) -> f32) {
-    let same =
-        |k: usize, v: f32| F16::from_f32(recompute(k)).to_bits() == F16::from_f32(v).to_bits();
+/// * `f16_steps` - f16 steps an entry may lie from the rounding of its
+///   recompute. Writers whose log1p differed from [`norm_value`] in the last
+///   f32 bits round the other way at an f16 midpoint, one step off
+pub(crate) fn snap_v3_norm(norm: &mut [f32], recompute: impl Fn(usize) -> f32, f16_steps: u16) {
+    // the norm is never negative, so f16 bits order like the values
+    let same = |k: usize, v: f32| {
+        F16::from_f32(recompute(k))
+            .to_bits()
+            .abs_diff(F16::from_f32(v).to_bits())
+            <= f16_steps
+    };
     if norm.iter().enumerate().all(|(k, &v)| same(k, v)) {
         norm.iter_mut()
             .enumerate()
@@ -1385,6 +1393,29 @@ pub(crate) mod tests {
     use crate::store::reader::peek_file_version;
     use crate::store::writer::CellGeneSparseWriter;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_snap_v3_norm_f16_steps() {
+        let recompute = |k: usize| 1.0 + k as f32;
+        // entry 1 one f16 step above the rounding of its recompute
+        let stored = [
+            1.0,
+            F16::from_bits(F16::from_f32(2.0).to_bits() + 1).to_f32(),
+        ];
+        let mut exact = stored;
+        snap_v3_norm(&mut exact, recompute, 0);
+        assert_eq!(exact, stored);
+        let mut stepped = stored;
+        snap_v3_norm(&mut stepped, recompute, 1);
+        assert_eq!(stepped, [1.0, 2.0]);
+        let mut far = [
+            1.0,
+            F16::from_bits(F16::from_f32(2.0).to_bits() + 2).to_f32(),
+        ];
+        let before = far;
+        snap_v3_norm(&mut far, recompute, 1);
+        assert_eq!(far, before);
+    }
 
     #[test]
     fn test_pack_unpack_round_trip_widths() {
