@@ -13,6 +13,8 @@
 //! `min_mean` you want, since `filterByExpr` is a gene-expression heuristic and
 //! means nothing for a neighbourhood.
 
+#![doc = include_str!("milo_r/workflow.md")]
+
 use ann_search_rs::cpu::{
     annoy::AnnoyIndex, exhaustive::ExhaustiveIndex, hnsw::HnswIndex, nndescent::NNDescent,
 };
@@ -25,6 +27,20 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 
 use crate::prelude::*;
 use bixverse_core::core::math::vector_helpers::median;
+
+mod construction;
+pub use construction::{NhoodOrder, build_milo_nhoods, filter_redundant_nhoods};
+
+mod grouping;
+pub use grouping::{
+    MiloNhoodGraph, MiloNhoodGroup, MiloNhoodGroups, build_nhood_graph, group_nhoods,
+};
+
+mod group_dge;
+pub use group_dge::{MiloGroupDgeRes, nhood_group_dge, nhood_group_markers};
+
+mod local_de;
+pub use local_de::{MiloDeGene, MiloDeNhood, MiloDeParams, MiloDeStatus, de_nhoods};
 
 /////////////
 // Helpers //
@@ -130,7 +146,7 @@ impl Default for MiloRParams {
 /// neighbourhood's entries are contiguous.
 #[derive(Clone, Debug)]
 pub struct MiloRNhoods {
-    /// The cells the neighbourhoods are centred on, ascending
+    /// The anchor cell in each neighbourhood column. Sampled anchors are ascending.
     pub index_cells: Vec<usize>,
     /// Cell per non-zero of the membership matrix, the index cell included
     pub nhoods_i: Vec<usize>,
@@ -563,38 +579,7 @@ pub fn build_nhood_matrix(
     knn_indices: &[Vec<usize>],
     index_cells: &[usize],
 ) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
-    let n_cells = knn_indices.len();
-
-    let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); n_cells];
-    for (cell, neighbours) in knn_indices.iter().enumerate() {
-        for &nb in neighbours {
-            incoming[nb].push(cell);
-        }
-    }
-
-    let mut row_indices = Vec::new();
-    let mut col_indices = Vec::new();
-    // mutual neighbours sit in both lists, so dedup per neighbourhood
-    let mut seen = vec![usize::MAX; n_cells];
-
-    for (nh_idx, &cell_idx) in index_cells.iter().enumerate() {
-        let members = std::iter::once(&cell_idx)
-            .chain(&knn_indices[cell_idx])
-            .chain(&incoming[cell_idx]);
-
-        for &member in members {
-            if seen[member] == nh_idx {
-                continue;
-            }
-            seen[member] = nh_idx;
-            row_indices.push(member);
-            col_indices.push(nh_idx);
-        }
-    }
-
-    let values = vec![1.0; row_indices.len()];
-
-    (row_indices, col_indices, values)
+    construction::build_membership(knn_indices, index_cells, NhoodOrder::First)
 }
 
 /// Sample, refine and count the Milo neighbourhoods
@@ -1139,3 +1124,9 @@ mod tests {
         assert!(spatial_fdr(&[0.1, 0.2], &[1.0]).is_err());
     }
 }
+
+#[cfg(test)]
+mod tests_grouped;
+
+#[cfg(test)]
+mod tests_de;

@@ -13,6 +13,9 @@ use rand::prelude::*;
 
 use bixverse_rs::methods::dge_bulk::{EdgeRQlParams, run_edger_ql};
 use bixverse_rs::prelude::*;
+use bixverse_rs::single_cell::sc_analysis::milo_r::{
+    MiloRNhoods, build_nhood_graph, group_nhoods, nhood_group_dge, nhood_group_markers,
+};
 use bixverse_rs::single_cell::sc_analysis::pseudobulk_dge::pseudobulk_dge;
 use bixverse_rs::single_cell::sc_data::store::in_memory::InMemoryCounts;
 
@@ -61,11 +64,12 @@ struct Fixture {
 /// ### Params
 ///
 /// * `seed` - Seed for reproducibility
+/// * `planted` - Whether to simulate a condition effect
 ///
 /// ### Returns
 ///
 /// The [Fixture].
-fn build(seed: u64) -> Fixture {
+fn build(seed: u64, planted: bool) -> Fixture {
     let mut rng = StdRng::seed_from_u64(seed);
 
     let mut order: Vec<usize> = (0..N_CELLS).collect();
@@ -97,7 +101,7 @@ fn build(seed: u64) -> Fixture {
         let base = 2 + (gene % 9);
         for cell in 0..N_CELLS {
             let group = sample_of[cell] / (N_SAMPLES / 2);
-            let ceiling = if gene % PLANTED_STRIDE == 0 && group == 1 {
+            let ceiling = if planted && gene % PLANTED_STRIDE == 0 && group == 1 {
                 base * 5
             } else {
                 base
@@ -168,7 +172,7 @@ fn build(seed: u64) -> Fixture {
 /// The join is the aggregation and nothing else.
 #[test]
 fn test_pseudobulk_dge_matches_the_hand_aggregate() {
-    let f = build(SEED);
+    let f = build(SEED, true);
     let in_memory = InMemoryCounts::from_sparse(&f.matrix, None).expect("reader failed");
     let reader = in_memory.genes();
     let genes: Vec<usize> = (0..N_GENES).collect();
@@ -212,7 +216,7 @@ fn test_pseudobulk_dge_matches_the_hand_aggregate() {
 /// applied to the wrong axis would find nothing at all.
 #[test]
 fn test_pseudobulk_dge_finds_the_planted_genes() {
-    let f = build(SEED);
+    let f = build(SEED, true);
     let in_memory = InMemoryCounts::from_sparse(&f.matrix, None).expect("reader failed");
     let reader = in_memory.genes();
     let genes: Vec<usize> = (0..N_GENES).collect();
@@ -261,7 +265,7 @@ fn test_pseudobulk_dge_finds_the_planted_genes() {
 /// A design that does not match the samples has to say so.
 #[test]
 fn test_pseudobulk_dge_rejects_a_mismatched_design() {
-    let f = build(SEED);
+    let f = build(SEED, true);
     let in_memory = InMemoryCounts::from_sparse(&f.matrix, None).expect("reader failed");
     let reader = in_memory.genes();
     let genes: Vec<usize> = (0..N_GENES).collect();
@@ -282,4 +286,155 @@ fn test_pseudobulk_dge_rejects_a_mismatched_design() {
             ..
         }))
     ));
+}
+
+/// Tests donor pairing and count sums against independently constructed inputs.
+#[test]
+fn milo_group_de_matches_hand_aggregated_counts() {
+    check_milo_group_de(true);
+}
+
+/// Checks that the same paired and within-group designs yield no hits under a seeded null.
+#[test]
+fn milo_group_de_null() {
+    check_milo_group_de(false);
+}
+
+/// Checks both grouping-to-edgeR joins on the synthetic fixture.
+fn check_milo_group_de(planted: bool) {
+    let f = build(SEED, planted);
+    let half = N_SAMPLES / 2;
+    let mut sample_of = vec![0; N_CELLS];
+    let mut paired_ids = vec![0; N_CELLS];
+    let mut nhoods_i = Vec::new();
+    let mut nhoods_j = Vec::new();
+    for (sample, cells) in f.sample_cells.iter().enumerate() {
+        for &cell in cells {
+            sample_of[cell] = sample;
+            paired_ids[cell] = sample % half;
+            // Each cell is found twice in its group of adjacent neighbourhoods.
+            for hood in [2 * (sample / half), 2 * (sample / half) + 1] {
+                nhoods_i.push(cell);
+                nhoods_j.push(hood);
+            }
+        }
+    }
+    let nhoods = MiloRNhoods {
+        index_cells: (0..4).collect(),
+        nhoods_x: vec![1.0; nhoods_i.len()],
+        nhoods_i,
+        nhoods_j,
+        n_cells: N_CELLS,
+        kth_distances: vec![],
+        sample_counts: vec![],
+        nhood_overlap: vec![],
+    };
+    let graph = build_nhood_graph(&nhoods).unwrap();
+    let groups = group_nhoods(
+        &graph,
+        &[-1., -1., 1., 1.],
+        &[0.01; 4],
+        0.1,
+        1,
+        None,
+        SEED as usize,
+    )
+    .unwrap();
+    let in_memory = InMemoryCounts::from_sparse(&f.matrix, None).unwrap();
+    let reader = in_memory.genes();
+    let genes: Vec<_> = (0..N_GENES).collect();
+    let params = EdgeRQlParams::default();
+
+    let got = nhood_group_markers(
+        &reader,
+        &genes,
+        &groups,
+        1,
+        Some(0),
+        &paired_ids,
+        &params,
+        0,
+    )
+    .unwrap();
+    assert_eq!(got.sample_ids, (0..half).collect::<Vec<_>>());
+    assert_eq!(got.cell_counts, vec![CELLS_PER_SAMPLE; N_SAMPLES]);
+
+    let n_coef = half + 1;
+    let mut design = vec![0.0; N_SAMPLES * n_coef];
+    for row in 0..N_SAMPLES {
+        design[row * n_coef + row % half] = 1.0;
+        design[row * n_coef + half] = (row / half) as f64;
+    }
+    let want = run_edger_ql(
+        &f.aggregate,
+        N_GENES,
+        N_SAMPLES,
+        &design,
+        n_coef,
+        &Tested::Coef(vec![half]),
+        &params,
+    )
+    .unwrap();
+    assert_eq!(got.dge.genes_to_keep, want.genes_to_keep);
+    for (got, want) in got.dge.log_fc.iter().zip(want.log_fc) {
+        assert!((got - want).abs() < 1e-8);
+    }
+    for (got, want) in got.dge.p_val.iter().zip(want.p_val) {
+        assert!((got - want).abs() < 1e-8);
+    }
+    for (i, gene) in (0..N_GENES)
+        .filter(|&g| got.dge.genes_to_keep[g])
+        .enumerate()
+    {
+        if planted && gene % PLANTED_STRIDE == 0 {
+            assert!(got.dge.log_fc[i] > 1.0 && got.dge.fdr[i] < FDR_CUTOFF);
+        }
+    }
+    assert!(
+        nhood_group_markers(
+            &reader,
+            &genes,
+            &groups,
+            1,
+            Some(0),
+            &vec![0; N_CELLS],
+            &params,
+            0
+        )
+        .is_err()
+    );
+
+    if !planted {
+        assert!(got.dge.fdr.iter().all(|&fdr| fdr >= FDR_CUTOFF));
+    }
+
+    // Combine all neighbourhoods into a single connected group for within-group DE.
+    let mut whole = nhoods.clone();
+    whole.index_cells = vec![0];
+    whole.nhoods_j.fill(0);
+    let graph = build_nhood_graph(&whole).unwrap();
+    let groups = group_nhoods(&graph, &[1.0], &[0.01], 0.1, 1, None, SEED as usize).unwrap();
+    let got = nhood_group_dge(
+        &reader,
+        &genes,
+        &groups,
+        0,
+        &sample_of,
+        &f.design,
+        N_COEF,
+        &Tested::Contrast {
+            values: vec![0.0, 1.0],
+            n_contrasts: 1,
+        },
+        &params,
+        0,
+    )
+    .unwrap();
+    assert_eq!(got.sample_ids.len(), N_SAMPLES);
+    assert_eq!(got.cell_counts, vec![CELLS_PER_SAMPLE; N_SAMPLES]);
+    if planted {
+        assert!(got.dge.log_fc[0] > 1.0 && got.dge.fdr[0] < FDR_CUTOFF);
+    } else {
+        assert!(got.dge.fdr.iter().all(|&fdr| fdr >= FDR_CUTOFF));
+    }
 }

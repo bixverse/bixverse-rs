@@ -143,6 +143,10 @@ crates share one enum). Each crate has its own error enum (`CoreErrors`,
 `MethodsErrors`, `ScDataErrors`, `ScErrors`, ...), and each wraps the ones
 below it, so `?` converts upwards.
 
+The [Rust Milo workflow](crates/bixverse-sc/src/sc_analysis/milo_r/workflow.md)
+covers differential abundance, neighbourhood grouping and donor-level
+differential expression.
+
 ## How it plugs into R
 
 The R side is a thin wrapper, and deliberately so. `bixverse` depends on this

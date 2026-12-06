@@ -30,7 +30,7 @@
 
 use edge_rs::core::dgelist::DgeList;
 use edge_rs::core::expression::{ave_log_cpm, cpm};
-use edge_rs::core::filtering::filter_by_expr;
+use edge_rs::core::filtering::{FilterParams, filter_by_expr};
 use edge_rs::core::normalisation::{NormMethod, calc_norm_factors, parse_norm_method};
 use edge_rs::dispersion::estimate::estimate_disp;
 use edge_rs::glm::ql_fit::{QlFitParams, glm_ql_fit};
@@ -97,16 +97,18 @@ fn keep_mask(
     n_coef: usize,
     filter: bool,
     min_mean: f64,
+    sample_filter: Option<(&[usize], FilterParams)>,
 ) -> Result<Vec<bool>, MethodsErrors> {
     let mut keep = if filter {
+        let (groups, options) = sample_filter.unzip();
         filter_by_expr(
             counts,
             n_genes,
             n_samples,
             lib_size,
-            None,
+            groups,
             Some((design, n_coef)),
-            None,
+            options,
         )?
     } else {
         vec![true; n_genes]
@@ -249,6 +251,27 @@ pub fn run_edger_ql(
     tested: &Tested,
     params: &EdgeRQlParams,
 ) -> Result<EdgeRDgeRes, MethodsErrors> {
+    run_edger_ql_with_filter(
+        counts, n_genes, n_samples, design, n_coef, tested, params, None,
+    )
+}
+
+/// Runs [run_edger_ql] with optional grouping and parameters for `filterByExpr`.
+///
+/// The supplied groups replace the design when calculating the filter's minimum
+/// sample requirement. The fit itself always uses the supplied design. When
+/// `params.filter` is false, this option has no effect.
+#[allow(clippy::too_many_arguments)]
+pub fn run_edger_ql_with_filter(
+    counts: &[f64],
+    n_genes: usize,
+    n_samples: usize,
+    design: &[f64],
+    n_coef: usize,
+    tested: &Tested,
+    params: &EdgeRQlParams,
+    sample_filter: Option<(&[usize], FilterParams)>,
+) -> Result<EdgeRDgeRes, MethodsErrors> {
     let dge = DgeList::new(counts.to_vec(), n_genes, n_samples, None)?;
 
     let keep = keep_mask(
@@ -260,6 +283,7 @@ pub fn run_edger_ql(
         n_coef,
         params.filter,
         params.min_mean,
+        sample_filter,
     )?;
 
     let mut dge = dge.subset_genes(&keep)?;
@@ -569,6 +593,7 @@ pub fn run_limma_dge(
         n_coef,
         params.filter,
         params.min_mean,
+        None,
     )?;
 
     let mut dge = dge.subset_genes(&keep)?;
