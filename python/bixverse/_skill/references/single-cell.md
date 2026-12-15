@@ -163,7 +163,9 @@ batches above `bv.qc.N_CELLS_STREAMING_THRESHOLD` (100,000 kept cells);
 - `load_existing()` warns on a v4 store and refuses a v3 one.
   `bv.io.upgrade_sc_store(sc)` converts a v4 store in place, and
   `bv.io.upgrade_sc_store("dir")` a v3 one (`keep_backup=True` leaves
-  `<file>.v<n>.bak`).
+  `<file>.v<n>.bak`). A store from before the header recorded its target
+  size keeps every norm and grows; pass `target_size=` (the target it was
+  normalised to) so they drop.
 - The DuckDB `obs.to_keep` column is the source of truth for the cell filter.
   If it disagrees with `memory_py.npz`, `load_existing()` warns, uses
   `to_keep`, and the cached artefacts load as stale.
