@@ -147,7 +147,7 @@ pub(crate) struct MlxCsr {
     /// Values `[nnz]`
     values: Array,
     /// Number of rows
-    n_rows: usize,
+    pub(crate) n_rows: usize,
 }
 
 impl MlxCsr {

@@ -8,7 +8,9 @@ pub use bixverse_core::prelude::*;
 
 pub use crate::errors::*;
 pub use crate::sc_traits::*;
-pub use crate::store::{CELL_BATCH_SIZE, SC_FILE_VERSION, SC_FILE_VERSION_V3, SC_FILE_VERSION_V4};
+pub use crate::store::{
+    CELL_BATCH_SIZE, SC_FILE_VERSION, SC_FILE_VERSION_V3, SC_FILE_VERSION_V4, plan_nnz_ranges,
+};
 pub use crate::store::{
     chunk::{
         CscGeneChunk, CsrCellChunk, DataLayerReturn, RawCounts, from_cell_chunks, from_gene_chunks,

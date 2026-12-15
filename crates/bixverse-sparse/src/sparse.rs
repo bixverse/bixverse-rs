@@ -320,6 +320,98 @@ where
         transpose_sparse_single_layer(self, use_second_layer)
     }
 
+    /// Split the minor axis into contiguous blocks of at most `max_nnz` stored
+    /// values each, as [plan_major_blocks] does for the major axis.
+    ///
+    /// The per-index counts are one shared atomic histogram rather than one
+    /// histogram per worker, which would cost a minor-axis-sized buffer per
+    /// thread.
+    ///
+    /// ### Params
+    ///
+    /// * `max_nnz` - Most stored values one block may hold
+    ///
+    /// ### Returns
+    ///
+    /// The blocks as half-open minor-index ranges, or
+    /// [SparseErrors::MajorRunExceedsBlock] (naming the minor index) if one
+    /// index alone is over `max_nnz`.
+    pub fn plan_minor_blocks(
+        &self,
+        max_nnz: u64,
+    ) -> Result<Vec<std::ops::Range<usize>>, SparseErrors> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let counts: Vec<AtomicU32> = (0..self.minor_dim()).map(|_| AtomicU32::new(0)).collect();
+        self.indices.par_iter().for_each(|&i| {
+            counts[i as usize].fetch_add(1, Ordering::Relaxed);
+        });
+        let mut indptr = Vec::with_capacity(counts.len() + 1);
+        indptr.push(0u64);
+        let mut acc = 0u64;
+        for c in counts {
+            acc += c.into_inner() as u64;
+            indptr.push(acc);
+        }
+        plan_major_blocks(&indptr, max_nnz)
+    }
+
+    /// The band of the minor axis `band`, keeping one data layer.
+    ///
+    /// Same format as `self`; the minor axis shrinks to `band.len()` and its
+    /// indices are rebased to start at 0. On a CSC this cuts out a block of
+    /// rows without a transpose, so the rows can be handed out in blocks
+    /// while only the band is held twice.
+    ///
+    /// ### Params
+    ///
+    /// * `band` - The minor indices to keep
+    /// * `use_second_layer` - If `true`, the output keeps `data_2` and `data`
+    ///   is empty. If `false`, the output keeps `data` and `data_2` is `None`.
+    ///
+    /// ### Returns
+    ///
+    /// The band, [SparseErrors::SliceIndexOutOfBounds] if `band` runs past the
+    /// minor axis, or [SparseErrors::Data2NotAvailable] if the second layer is
+    /// asked for and missing.
+    pub fn minor_band(
+        &self,
+        band: std::ops::Range<usize>,
+        use_second_layer: bool,
+    ) -> Result<Self, SparseErrors> {
+        let minor = self.minor_dim();
+        if band.start > band.end || band.end > minor {
+            return Err(SparseErrors::SliceIndexOutOfBounds {
+                index: band.end,
+                len: minor,
+            });
+        }
+        let (lo, hi) = (band.start as u32, band.end as u32);
+        let (indptr, indices, data, data_2) = if use_second_layer {
+            let layer = self
+                .data_2
+                .as_ref()
+                .ok_or(SparseErrors::Data2NotAvailable)?;
+            let (p, i, v) = minor_band_parts(&self.indptr, &self.indices, layer, lo, hi);
+            (p, i, Vec::new(), Some(v))
+        } else {
+            let (p, i, v) = minor_band_parts(&self.indptr, &self.indices, &self.data, lo, hi);
+            (p, i, v, None)
+        };
+        let shape = match self.cs_type {
+            CompressedSparseFormat::Csr => (self.shape.0, band.len()),
+            CompressedSparseFormat::Csc => (band.len(), self.shape.1),
+        };
+        Ok(Self {
+            data,
+            indices,
+            indptr,
+            cs_type: self.cs_type,
+            data_2,
+            shape,
+        })
+    }
+
     /// Transpose and convert
     ///
     /// ### Returns
@@ -949,6 +1041,124 @@ pub fn indptr_to_u32(indptr: &[u64]) -> Result<Vec<u32>, SparseErrors> {
         return Err(SparseErrors::IndptrExceedsU32 { nnz });
     }
     Ok(indptr.iter().map(|&p| p as u32).collect())
+}
+
+/// Split the major axis into contiguous blocks of at most `max_nnz` stored
+/// values each.
+///
+/// Greedy: every block takes as many runs as fit, so the blocks are as few as
+/// a contiguous split allows. Empty runs never start a block of their own.
+///
+/// ### Params
+///
+/// * `indptr` - The major-axis offsets, non-decreasing
+/// * `max_nnz` - Most stored values one block may hold
+///
+/// ### Returns
+///
+/// The blocks as half-open run ranges covering the major axis in order, or
+/// [SparseErrors::MajorRunExceedsBlock] if one run alone is over `max_nnz`.
+/// Empty for an empty major axis.
+pub fn plan_major_blocks(
+    indptr: &[u64],
+    max_nnz: u64,
+) -> Result<Vec<std::ops::Range<usize>>, SparseErrors> {
+    let n = indptr.len().saturating_sub(1);
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let limit = indptr[start].saturating_add(max_nnz);
+        // `indptr[start] <= limit`, so the partition point is past `start`
+        let end = indptr.partition_point(|&p| p <= limit) - 1;
+        if end == start {
+            return Err(SparseErrors::MajorRunExceedsBlock {
+                run: start,
+                nnz: indptr[start + 1] - indptr[start],
+                max_nnz,
+            });
+        }
+        blocks.push(start..end);
+        start = end;
+    }
+    Ok(blocks)
+}
+
+/// Keep the values of each major run whose minor index falls in `lo..hi`,
+/// rebased to start at 0.
+///
+/// Runs are processed in parallel in one contiguous range per worker, each
+/// writing its own slice of the output. Order within a run is kept, so a run
+/// whose indices were sorted stays sorted.
+///
+/// ### Params
+///
+/// * `indptr` - Major-axis offsets `[major + 1]`
+/// * `indices` - Minor indices `[nnz]`
+/// * `values` - Values `[nnz]`
+/// * `lo` - First minor index kept
+/// * `hi` - One past the last minor index kept
+///
+/// ### Returns
+///
+/// `(indptr, indices, values)` of the band.
+fn minor_band_parts<V>(
+    indptr: &[u64],
+    indices: &[u32],
+    values: &[V],
+    lo: u32,
+    hi: u32,
+) -> (Vec<u64>, Vec<u32>, Vec<V>)
+where
+    V: Copy + Default + Send + Sync,
+{
+    let major = indptr.len() - 1;
+    let run = |r: usize| indptr[r] as usize..indptr[r + 1] as usize;
+    let counts: Vec<u64> = (0..major)
+        .into_par_iter()
+        .map(|r| {
+            indices[run(r)]
+                .iter()
+                .filter(|&&i| i >= lo && i < hi)
+                .count() as u64
+        })
+        .collect();
+    let mut new_indptr = Vec::with_capacity(major + 1);
+    new_indptr.push(0u64);
+    let mut acc = 0u64;
+    for c in counts {
+        acc += c;
+        new_indptr.push(acc);
+    }
+
+    let nnz = acc as usize;
+    let mut new_indices = vec![0u32; nnz];
+    let mut new_values = vec![V::default(); nnz];
+
+    // one disjoint output slice per chunk of runs
+    let chunks = thread_chunks(major);
+    let mut parts = Vec::with_capacity(chunks.len());
+    let (mut idx_rest, mut val_rest) = (new_indices.as_mut_slice(), new_values.as_mut_slice());
+    for &(s, e) in &chunks {
+        let len = (new_indptr[e] - new_indptr[s]) as usize;
+        let (idx_head, idx_tail) = idx_rest.split_at_mut(len);
+        let (val_head, val_tail) = val_rest.split_at_mut(len);
+        parts.push((s, e, idx_head, val_head));
+        idx_rest = idx_tail;
+        val_rest = val_tail;
+    }
+    parts.into_par_iter().for_each(|(s, e, out_idx, out_val)| {
+        let mut k = 0;
+        for p in indptr[s] as usize..indptr[e] as usize {
+            let i = indices[p];
+            if i >= lo && i < hi {
+                out_idx[k] = i - lo;
+                out_val[k] = values[p];
+                k += 1;
+            }
+        }
+    });
+
+    (new_indptr, new_indices, new_values)
 }
 
 /// Helper function to parse compressed sparse format
@@ -2951,6 +3161,104 @@ mod tests {
         assert!(matches!(
             indptr_to_u32(&past),
             Err(SparseErrors::IndptrExceedsU32 { nnz }) if nnz == u32::MAX as u64 + 1
+        ));
+    }
+
+    ///////////////////////
+    // Blocks and bands  //
+    ///////////////////////
+
+    #[test]
+    fn test_plan_major_blocks_greedy() {
+        // runs of 3, 0, 2, 4, 1 values
+        let indptr = [0u64, 3, 3, 5, 9, 10];
+        assert_eq!(plan_major_blocks(&indptr, 5).unwrap(), vec![0..3, 3..5]);
+        assert_eq!(
+            plan_major_blocks(&indptr, 4).unwrap(),
+            vec![0..2, 2..3, 3..4, 4..5]
+        );
+        assert_eq!(plan_major_blocks(&indptr, 100).unwrap(), vec![0..5]);
+    }
+
+    #[test]
+    fn test_plan_major_blocks_trailing_empty_runs() {
+        let indptr = [0u64, 2, 2, 2];
+        assert_eq!(plan_major_blocks(&indptr, 2).unwrap(), vec![0..3]);
+        assert!(plan_major_blocks(&[0u64], 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_plan_major_blocks_run_too_large() {
+        let indptr = [0u64, 1, 6, 7];
+        assert!(matches!(
+            plan_major_blocks(&indptr, 4),
+            Err(SparseErrors::MajorRunExceedsBlock {
+                run: 1,
+                nnz: 5,
+                max_nnz: 4
+            })
+        ));
+    }
+
+    /// A 5 x 3 CSC, rows unsorted in column 1, raw and norm layers.
+    fn band_csc() -> CompressedSparseData2<f32, f32> {
+        CompressedSparseData2 {
+            data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            indices: vec![0, 4, 3, 1, 2, 4],
+            indptr: vec![0, 2, 5, 6],
+            cs_type: CompressedSparseFormat::Csc,
+            data_2: Some(vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+            shape: (5, 3),
+        }
+    }
+
+    #[test]
+    fn test_minor_band_csc_rows() {
+        let band = band_csc().minor_band(1..4, true).unwrap();
+        assert_eq!(band.shape, (3, 3));
+        assert_eq!(band.indptr, vec![0, 0, 3, 3]);
+        // order within the run is kept, not sorted
+        assert_eq!(band.indices, vec![2, 0, 1]);
+        assert_eq!(band.data_2.unwrap(), vec![30.0, 40.0, 50.0]);
+        assert!(band.data.is_empty());
+    }
+
+    #[test]
+    fn test_minor_band_bands_tile_the_matrix() {
+        let csc = band_csc();
+        let dense = |m: &CompressedSparseData2<f32, f32>, row_lo: usize| {
+            let mut d = vec![0.0f32; 15];
+            for c in 0..3 {
+                for p in m.indptr[c] as usize..m.indptr[c + 1] as usize {
+                    d[(m.indices[p] as usize + row_lo) * 3 + c] = m.data[p];
+                }
+            }
+            d
+        };
+        let mut tiled = vec![0.0f32; 15];
+        for band in [0..2, 2..2, 2..5] {
+            let lo = band.start;
+            let part = dense(&csc.minor_band(band, false).unwrap(), lo);
+            tiled.iter_mut().zip(part).for_each(|(a, b)| *a += b);
+        }
+        assert_eq!(tiled, dense(&csc, 0));
+    }
+
+    #[test]
+    fn test_plan_minor_blocks_matches_row_counts() {
+        // rows hold 1, 1, 1, 1, 2 values
+        assert_eq!(
+            band_csc().plan_minor_blocks(2).unwrap(),
+            vec![0..2, 2..4, 4..5]
+        );
+        assert_eq!(band_csc().plan_minor_blocks(6).unwrap(), vec![0..5]);
+    }
+
+    #[test]
+    fn test_minor_band_out_of_range() {
+        assert!(matches!(
+            band_csc().minor_band(2..6, false),
+            Err(SparseErrors::SliceIndexOutOfBounds { index: 6, len: 5 })
         ));
     }
 }

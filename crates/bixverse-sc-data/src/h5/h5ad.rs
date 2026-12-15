@@ -17,7 +17,7 @@ use crate::h5::filters::{check_h5_filters, check_h5ad_filters};
 use crate::h5::{H5_GENE_CHUNK, H5_SCAN_CHUNK, H5_SLICE_SIZE};
 use crate::prelude::*;
 use crate::store::chunk::{dense_index_map, remap};
-use crate::store::gene_file::plan_phases;
+use crate::store::plan_nnz_ranges;
 use crate::store::writer::{
     compress_cell_row, write_cell_chunks_built, write_cell_rows, write_cell_rows_flat,
 };
@@ -977,7 +977,7 @@ pub fn write_h5_csc_to_csr_streaming<P: AsRef<Path>>(
     let indptr_raw = file.indptr(raw_slot.get_indptr())?;
 
     let cell_map = dense_index_map(&quality.cells_to_keep);
-    let phases = plan_phases(&quality.cell_nnz, max_nnz_in_memory);
+    let phases = plan_nnz_ranges(&quality.cell_nnz, max_nnz_in_memory);
 
     let total_genes = quality.genes_to_keep.len();
 
@@ -2971,7 +2971,7 @@ mod tests {
         let quality = quality.unwrap();
         assert!(quality.cells_to_keep.len() < CSC_TEST_CELLS);
         assert!(quality.genes_to_keep.len() < CSC_TEST_GENES);
-        assert!(plan_phases(&quality.cell_nnz, Some(budget)).len() >= 3);
+        assert!(plan_nnz_ranges(&quality.cell_nnz, Some(budget)).len() >= 3);
 
         let single = ingest_bytes(true, None);
         let phased = ingest_bytes(true, Some(budget));

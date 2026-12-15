@@ -212,26 +212,176 @@ fn lap(
     Ok(())
 }
 
+/// Most non-zeros one MLX array may hold: mlx-c shapes are `int`.
+pub(crate) const MLX_BLOCK_NNZ: usize = i32::MAX as usize;
+
+/// Queue the affine SpMM over row blocks and stack their outputs.
+///
+/// One block is the unblocked call. Every block reads its rows of the per-row
+/// vectors and writes its own rows, so the stacked result equals the
+/// unblocked one.
+///
+/// ### Params
+///
+/// * `kernel` - The SpMM kernel
+/// * `blocks` - CSR blocks, each with its first row
+/// * `x` - Dense right operand
+/// * `col_a` - Per-column subtrahend `[s]`
+/// * `row_w` - Per-row weight of the whole matrix `[rows, 1]`
+/// * `col_b` - Per-column vector scaled by `row_w` `[s]`
+/// * `row_div` - Per-row divisor of the whole matrix `[rows]`
+/// * `s_width` - Output width
+/// * `st` - Stream to run on
+///
+/// ### Returns
+///
+/// The (lazy) output `[rows, s_width]`
+#[allow(clippy::too_many_arguments)]
+fn spmm_blocks(
+    kernel: &MetalKernel,
+    blocks: &[(usize, MlxCsr)],
+    x: &Array,
+    col_a: &Array,
+    row_w: &Array,
+    col_b: &Array,
+    row_div: &Array,
+    s_width: usize,
+    st: &Stream,
+) -> Result<Array, MlxErrors> {
+    if let [(_, csr)] = blocks {
+        return spmm_affine(kernel, csr, x, col_a, row_w, col_b, row_div, s_width, st);
+    }
+    let outs = blocks
+        .iter()
+        .map(|(lo, csr)| {
+            let (lo, hi) = (*lo as i32, (*lo + csr.n_rows) as i32);
+            let w = row_w.slice(&[lo, 0], &[hi, 1], st)?;
+            let d = row_div.slice(&[lo], &[hi], st)?;
+            spmm_affine(kernel, csr, x, col_a, &w, col_b, &d, s_width, st)
+        })
+        .collect::<Result<Vec<_>, MlxErrors>>()?;
+    Array::concatenate(&outs.iter().collect::<Vec<_>>(), 0, st)
+}
+
 /// Device state shared by the SpMM calls of one run. Also drives the block
 /// Lanczos in [`super::lanczos`].
 pub(crate) struct Operator {
     /// The SpMM kernel
-    pub(crate) kernel: MetalKernel,
-    /// CSR of A `[n, m]`
-    pub(crate) csr: MlxCsr,
-    /// CSC of A, i.e. the CSR of `A^T` `[m, n]`
-    pub(crate) csc: MlxCsr,
+    kernel: MetalKernel,
+    /// CSR blocks of A, each with the first cell it holds
+    csr: Vec<(usize, MlxCsr)>,
+    /// CSC blocks of A (CSR blocks of `A^T`), each with the first gene it
+    /// holds
+    csc: Vec<(usize, MlxCsr)>,
     /// Column means `[m, 1]`
-    pub(crate) mu: Array,
+    mu: Array,
     /// Row offsets `[n, 1]`, zeros without CLR
-    pub(crate) offsets: Array,
+    offsets: Array,
     /// Ones `[n]`, the forward divisor
-    pub(crate) ones_n: Array,
+    ones_n: Array,
     /// Whether row offsets are in play
-    pub(crate) use_clr: bool,
+    use_clr: bool,
 }
 
 impl Operator {
+    /// Upload A in blocks of at most `block_nnz` non-zeros per orientation.
+    ///
+    /// With one block the CSR is the host transpose of the whole CSC and both
+    /// are handed to MLX without a copy. With several, every block of cells is
+    /// cut out of the CSC as a band of rows and transposed on its own, so the
+    /// whole CSR is never built; the gene blocks are copied out of the CSC.
+    ///
+    /// ### Params
+    ///
+    /// * `csc` - CSC of A `(n, m)` with `data_2` populated, consumed
+    /// * `mu` - Column means `[m]`
+    /// * `offsets` - Row offsets `[n]`, zeros without CLR
+    /// * `use_clr` - Whether the row offsets are in play
+    /// * `block_nnz` - Most non-zeros per block, at most [`MLX_BLOCK_NNZ`]
+    ///
+    /// ### Returns
+    ///
+    /// The operator, `MajorRunExceedsBlock` if one gene or cell alone is over
+    /// `block_nnz`, or `InvalidArgument` if a block exceeds what MLX can index.
+    pub(crate) fn new(
+        csc: CompressedSparseData2<f32, f32>,
+        mu: &[f32],
+        offsets: &[f32],
+        use_clr: bool,
+        block_nnz: usize,
+    ) -> Result<Self, MlxErrors> {
+        let (n, m) = csc.shape;
+        let gene_blocks =
+            plan_major_blocks(&csc.indptr, block_nnz as u64).map_err(CoreErrors::from)?;
+        let (csr, csc) = if gene_blocks.len() == 1 {
+            let csr = csc.transform_single_layer(true)?;
+            (
+                vec![(
+                    0,
+                    MlxCsr::from_vecs(csr.indptr, csr.indices, csr.data_2.unwrap_or_default(), n)?,
+                )],
+                vec![(
+                    0,
+                    MlxCsr::from_vecs(csc.indptr, csc.indices, csc.data_2.unwrap_or_default(), m)?,
+                )],
+            )
+        } else {
+            let csr = csc
+                .plan_minor_blocks(block_nnz as u64)
+                .map_err(CoreErrors::from)?
+                .into_iter()
+                .map(|c| {
+                    let band = csc
+                        .minor_band(c.clone(), true)
+                        .and_then(|b| b.transform_single_layer(true))
+                        .map_err(CoreErrors::from)?;
+                    let block = MlxCsr::from_vecs(
+                        band.indptr,
+                        band.indices,
+                        band.data_2.unwrap_or_default(),
+                        c.len(),
+                    )?;
+                    Ok((c.start, block))
+                })
+                .collect::<Result<Vec<_>, MlxErrors>>()?;
+            let values = csc.data_2.as_deref().ok_or(CoreErrors::Data2NotAvailable)?;
+            let csc_blocks = gene_blocks
+                .into_iter()
+                .map(|g| {
+                    let base = csc.indptr[g.start];
+                    let (lo, hi) = (base as usize, csc.indptr[g.end] as usize);
+                    let indptr: Vec<u64> = csc.indptr[g.start..=g.end]
+                        .iter()
+                        .map(|&p| p - base)
+                        .collect();
+                    let block =
+                        MlxCsr::new(&indptr, &csc.indices[lo..hi], &values[lo..hi], g.len())?;
+                    Ok((g.start, block))
+                })
+                .collect::<Result<Vec<_>, MlxErrors>>()?;
+            (csr, csc_blocks)
+        };
+        Ok(Self {
+            kernel: spmm_kernel(),
+            csr,
+            csc,
+            mu: Array::from_f32(mu, &[m as i32, 1]),
+            offsets: Array::from_f32(offsets, &[n as i32, 1]),
+            ones_n: Array::from_f32(&vec![1.0; n], &[n as i32]),
+            use_clr,
+        })
+    }
+
+    /// Number of CSR and CSC blocks.
+    ///
+    /// ### Returns
+    ///
+    /// `(csr_blocks, csc_blocks)`.
+    #[cfg(test)]
+    pub(crate) fn n_blocks(&self) -> (usize, usize) {
+        (self.csr.len(), self.csc.len())
+    }
+
     /// `Y = A X - 1 (mu^T X) - r (1^T X)^T`.
     ///
     /// ### Params
@@ -255,7 +405,7 @@ impl Operator {
         } else {
             Array::from_f32(&vec![0.0; s_width], &[s_width as i32])
         };
-        spmm_affine(
+        spmm_blocks(
             &self.kernel,
             &self.csr,
             x,
@@ -293,7 +443,7 @@ impl Operator {
         } else {
             Array::from_f32(&vec![0.0; s_width], &[s_width as i32])
         };
-        spmm_affine(
+        spmm_blocks(
             &self.kernel,
             &self.csc,
             q,
@@ -324,12 +474,14 @@ impl Operator {
 /// * `params` - Optional [`RandSvdMlxParams`]
 /// * `seed` - Seed for the random projection
 /// * `staged` - Block at every stage boundary for the stage split
+/// * `block_nnz` - Most non-zeros per sparse block, [`MLX_BLOCK_NNZ`] outside
+///   the tests
 ///
 /// ### Returns
 ///
 /// The SVD and the stage timings (only meaningful with `staged`)
 #[allow(clippy::too_many_arguments)]
-fn rand_svd_impl<T: BixverseFloat>(
+pub(crate) fn rand_svd_impl<T: BixverseFloat>(
     data: CompressedSparseData2<T, T>,
     col_means: &[T],
     col_stds: &[T],
@@ -338,6 +490,7 @@ fn rand_svd_impl<T: BixverseFloat>(
     params: Option<RandSvdMlxParams>,
     seed: u64,
     staged: bool,
+    block_nnz: usize,
 ) -> Result<(SvdResults<T>, MlxRandSvdStages), MlxErrors> {
     let params = params.unwrap_or_default();
     if !data.cs_type.is_csc() {
@@ -398,7 +551,6 @@ fn rand_svd_impl<T: BixverseFloat>(
         CompressedSparseFormat::Csc,
         (n, m),
     );
-    let csr = csc.transform_single_layer(true)?;
     let mu: Vec<f32> = col_means.iter().map(to_f32).collect();
     let sigma: Vec<f32> = col_stds.iter().map(to_f32).collect();
     // The loop divides by sigma^2, not sigma: the forward SpMM wants its
@@ -416,19 +568,12 @@ fn rand_svd_impl<T: BixverseFloat>(
     lap(&[], false, &mut clock, &mut st_times.prep)?;
 
     // -- upload --
-    let (n_i, m_i, s_i) = (n as i32, m as i32, s_width as i32);
-    let op = Operator {
-        kernel: spmm_kernel(),
-        csr: MlxCsr::from_vecs(csr.indptr, csr.indices, csr.data_2.unwrap_or_default(), n)?,
-        csc: MlxCsr::from_vecs(csc.indptr, csc.indices, csc.data_2.unwrap_or_default(), m)?,
-        mu: Array::from_f32(&mu, &[m_i, 1]),
-        offsets: Array::from_f32(&offsets, &[n_i, 1]),
-        ones_n: Array::from_f32(&vec![1.0; n], &[n_i]),
-        use_clr,
-    };
+    let (m_i, s_i) = (m as i32, s_width as i32);
+    let op = Operator::new(csc, &mu, &offsets, use_clr, block_nnz)?;
+    drop(offsets);
     let sigma_dev = Array::from_f32(&sigma, &[m_i]);
     let sigma_sq_dev = Array::from_f32(&sigma_sq, &[m_i]);
-    let omega_dev = Array::from_f32(&omega, &[m_i, s_i]);
+    let omega_dev = Array::from_vec_f32(omega, &[m_i, s_i]);
     lap(&[], false, &mut clock, &mut st_times.upload)?;
 
     // -- initial sketch --
@@ -540,6 +685,7 @@ pub fn randomised_sparse_svd_mlx<T: BixverseFloat>(
         params,
         seed,
         false,
+        MLX_BLOCK_NNZ,
     )?;
     if parse_verbosity_level(verbose).normal_verbosity() {
         println!(
@@ -590,6 +736,7 @@ pub fn randomised_sparse_svd_mlx_staged<T: BixverseFloat>(
         params,
         seed,
         true,
+        MLX_BLOCK_NNZ,
     )
 }
 

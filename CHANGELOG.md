@@ -3,7 +3,8 @@
 ## 0.14.1
 
 Native MiloDE per-neighbourhood differential expression, neighbourhood grouping
-and the sc_analysis::milo module layout.
+and the sc_analysis::milo module layout. Outside MiloDE, results are unchanged
+at the same seed.
 
 ### Changed
 
@@ -17,6 +18,9 @@ and the sc_analysis::milo module layout.
 - MiloRNhoods::kth_distances can now be empty: build_milo_nhoods() consumes
   adjacency only, so the k-distance weighting is unavailable unless distances
   are supplied separately.
+- `SparseErrors` and `CoreErrors` gain `MajorRunExceedsBlock`.
+- The GPU kernels `spmm_csr_forward` and `spmm_csc_transpose_reduce` take a
+  `row_lo` argument, the first row of the block they work on.
 
 ### Features
 
@@ -27,6 +31,18 @@ and the sc_analysis::milo module layout.
   whose header lacks the target size (written before the field existed), so
   its verbatim norms drop instead of widening to f32. A norm one f16 step
   off its recompute drops too, so such entries move by that step.
+- The sparse PCA on wgpu and MLX (Lanczos and randomised SVD) holds the
+  matrix in row blocks, so it runs past the per-array limit (about a billion
+  non-zeros on wgpu, `i32::MAX` on MLX) instead of refusing.
+- `plan_major_blocks`, `CompressedSparseData2::plan_minor_blocks` and
+  `CompressedSparseData2::minor_band` split a compressed matrix into blocks
+  of bounded non-zeros. `store::plan_nnz_ranges` does the same for rows of a
+  store.
+
+### Fixes
+
+- The two-group Wilcoxon DGE and the one-vs-rest marker scan use much less
+  memory on large stores.
 
 ## 0.14.0
 

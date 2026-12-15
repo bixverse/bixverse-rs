@@ -3,8 +3,6 @@
 
 use rayon::prelude::*;
 
-use crate::prelude::*;
-
 ////////////
 // Consts //
 ////////////
@@ -174,7 +172,7 @@ fn bucket_by_column<V: Copy + Default>(
 /// ### Returns
 ///
 /// One mutable slice per column.
-fn split_by_offsets<'a, V>(flat: &'a mut [V], offsets: &[usize]) -> Vec<&'a mut [V]> {
+pub(crate) fn split_by_offsets<'a, V>(flat: &'a mut [V], offsets: &[usize]) -> Vec<&'a mut [V]> {
     let mut rest = flat;
     let mut out = Vec::with_capacity(offsets.len() - 1);
     for w in offsets.windows(2) {
@@ -306,15 +304,86 @@ fn tie_contribution(t: usize) -> f64 {
     t * t * t - t
 }
 
+/// Flag bit of a packed two-group entry, set for group 1.
+///
+/// The entry is the `f32` bits of a normalised value with this bit on top.
+/// Normalised values are non-negative, so the sign bit is free and one `u32`
+/// carries both the sort key and the group, half the `(bits, row)` pair.
+pub(crate) const GRP1_BIT: u32 = 1 << 31;
+
+/// Pack a non-negative normalised value and its group into one `u32`.
+///
+/// ### Params
+///
+/// * `value` - The normalised value, non-negative
+/// * `grp1` - Whether the cell is in group 1
+///
+/// ### Returns
+///
+/// The packed entry, see [GRP1_BIT].
+#[inline(always)]
+pub(crate) fn pack_two_group(value: f32, grp1: bool) -> u32 {
+    debug_assert!(value.to_bits() & GRP1_BIT == 0, "negative normalised value");
+    value.to_bits() | if grp1 { GRP1_BIT } else { 0 }
+}
+
+/// Rank sum of group 1 and the tie term of one gene from its packed entries.
+///
+/// Same midranks as [fast_csr_ranking] with `rank_within_rows = false`,
+/// reduced on the fly. The order of `entries` on input does not matter.
+///
+/// ### Params
+///
+/// * `entries` - The gene's stored values of both groups, packed by
+///   [pack_two_group]. Sorted in place.
+/// * `n_grp1` - Cells in group 1
+/// * `nrow` - Cells in both groups
+///
+/// ### Returns
+///
+/// `(rank_sum_grp1, tie_term)`, where `tie_term` is `sum(t^3 - t)` over the
+/// gene's tie groups, including the block of implicit zeros.
+pub(crate) fn rank_sum_two_groups(entries: &mut [u32], n_grp1: usize, nrow: usize) -> (f64, f64) {
+    let num_nonzeros = entries.len();
+    let num_zeros = nrow - num_nonzeros;
+
+    let mut rank_sum = 0.0_f64;
+    let mut tie_term = tie_contribution(num_zeros);
+    let mut nonzeros_grp1 = 0_usize;
+
+    // f32 bits are monotonic in value for non-negative finite values
+    entries.sort_unstable_by_key(|&e| e & !GRP1_BIT);
+
+    let mut i = 0;
+    while i < num_nonzeros {
+        let start_idx = i;
+        let current_value = entries[i] & !GRP1_BIT;
+        let mut in_grp1 = 0_usize;
+        while i < num_nonzeros && entries[i] & !GRP1_BIT == current_value {
+            in_grp1 += (entries[i] >> 31) as usize;
+            i += 1;
+        }
+        let midrank = (start_idx + i + 1 + 2 * num_zeros) as f64 / 2.0;
+        rank_sum += in_grp1 as f64 * midrank;
+        tie_term += tie_contribution(i - start_idx);
+        nonzeros_grp1 += in_grp1;
+    }
+
+    // Whatever is left of group 1 sits in the shared zero block
+    let zeros_grp1 = n_grp1 - nonzeros_grp1;
+    rank_sum += zeros_grp1 as f64 * (1.0 + num_zeros as f64) / 2.0;
+
+    (rank_sum, tie_term)
+}
+
 /// Per-gene rank-sum statistics for two groups of cells, fused into the scan
 ///
 /// Group 1 occupies rows `0..n_grp1` of the CSR data and group 2 the remainder,
 /// so the caller concatenates the two groups in that order. Computes the same
 /// midranks as [fast_csr_ranking] with `rank_within_rows = false`, but reduces
-/// them to a rank sum and a tie term inside the block walk instead of
-/// materialising the `n_genes x n_cells` rank matrix. Peak memory is therefore
-/// `O(nnz)` rather than `O(ncol * nrow)`, which is the difference between a
-/// few hundred MB and several GB on a realistic comparison.
+/// them to a rank sum and a tie term per gene (see [rank_sum_two_groups])
+/// instead of materialising the `n_genes x n_cells` rank matrix. The transient
+/// is one packed `u32` per stored value next to the CSR.
 ///
 /// Both accumulators are `f64`. The rank sum reaches ~2.5e9 at 50k cells,
 /// well past what `f32` can accumulate without swamping the test statistic.
@@ -323,7 +392,7 @@ fn tie_contribution(t: usize) -> f64 {
 ///
 /// * `row_ptr` - The row pointer in the given CSR data.
 /// * `col_indices` - The col indices of the data.
-/// * `data` - The normalised count data.
+/// * `data` - The normalised count data, non-negative.
 /// * `n_grp1` - Number of leading rows belonging to group 1.
 /// * `nrow` - Number of rows (cells) across both groups.
 /// * `ncol` - Number of columns (genes).
@@ -340,49 +409,13 @@ pub fn csr_rank_sum_stats_two_groups(
     nrow: usize,
     ncol: usize,
 ) -> Vec<(f64, f64)> {
-    // (u32, u32) is 8 bytes against 16 for (u32, usize) after alignment
-    // padding, and this buffer is the dominant transient allocation.
     let (mut flat, offsets) = bucket_by_column(row_ptr, col_indices, nrow, ncol, |i, row| {
-        (data[i].to_bits(), row as u32)
+        pack_two_group(data[i], row < n_grp1)
     });
 
     split_by_offsets(&mut flat, &offsets)
         .into_par_iter()
-        .map(|values| {
-            let num_nonzeros = values.len();
-            let num_zeros = nrow - num_nonzeros;
-
-            let mut rank_sum = 0.0_f64;
-            let mut tie_term = tie_contribution(num_zeros);
-            let mut nonzeros_grp1 = 0_usize;
-
-            if num_nonzeros > 0 {
-                values.sort_unstable_by_key(|&(bits, _)| bits);
-
-                let mut i = 0;
-                while i < num_nonzeros {
-                    let start_idx = i;
-                    let current_value = values[i].0;
-                    let mut in_grp1 = 0_usize;
-                    while i < num_nonzeros && values[i].0 == current_value {
-                        if (values[i].1 as usize) < n_grp1 {
-                            in_grp1 += 1;
-                        }
-                        i += 1;
-                    }
-                    let midrank = (start_idx + i + 1 + 2 * num_zeros) as f64 / 2.0;
-                    rank_sum += in_grp1 as f64 * midrank;
-                    tie_term += tie_contribution(i - start_idx);
-                    nonzeros_grp1 += in_grp1;
-                }
-            }
-
-            // Whatever is left of group 1 sits in the shared zero block
-            let zeros_grp1 = n_grp1 - nonzeros_grp1;
-            rank_sum += zeros_grp1 as f64 * (1.0 + num_zeros as f64) / 2.0;
-
-            (rank_sum, tie_term)
-        })
+        .map(|entries| rank_sum_two_groups(entries, n_grp1, nrow))
         .collect()
 }
 
@@ -629,34 +662,6 @@ impl GeneGroupStats {
     #[inline]
     pub fn tie_pooled(&self) -> f64 {
         self.tie_pooled as f64
-    }
-}
-
-/// Append a group of cells to flat CSR buffers
-///
-/// Lets a caller build the CSR of one group once and then swap the second
-/// group in via `truncate` plus another append, rather than re-flattening both
-/// groups for every comparison.
-///
-/// ### Params
-///
-/// * `chunks` - The cells to append, one CSR row each.
-/// * `indptr` - Row pointer, which the caller seeds with a single `0`.
-/// * `indices` - Column indices, appended to.
-/// * `data` - Normalised counts, appended to.
-pub(crate) fn append_cell_chunks(
-    chunks: &[CsrCellChunk],
-    indptr: &mut Vec<usize>,
-    indices: &mut Vec<u32>,
-    data: &mut Vec<f32>,
-) {
-    let mut current = *indptr.last().unwrap_or(&0);
-
-    for chunk in chunks {
-        data.extend_from_slice(&chunk.data_norm);
-        indices.extend_from_slice(&chunk.indices);
-        current += chunk.data_norm.len();
-        indptr.push(current);
     }
 }
 
@@ -1022,34 +1027,5 @@ mod tests {
         assert_eq!(reused.sum, fresh.sum);
         // group 0 sits entirely above group 1
         assert_eq!(fresh.u_pair(0, 1), 4.0);
-    }
-
-    /// Appending is incremental and truncating back to a recorded prefix must
-    /// restore the earlier state exactly, which is what lets a batch be undone.
-    #[test]
-    fn test_append_cell_chunks_round_trip() {
-        let chunks = [
-            CsrCellChunk::from_data(&[1_u32, 3], &[0_u32, 2], 0, 1e4, true),
-            CsrCellChunk::from_data(&[2_u32], &[1_u32], 1, 1e4, true),
-        ];
-
-        let mut indptr = vec![0_usize];
-        let mut indices: Vec<u32> = Vec::new();
-        let mut data: Vec<f32> = Vec::new();
-
-        append_cell_chunks(&chunks[..1], &mut indptr, &mut indices, &mut data);
-        let prefix_rows = indptr.len();
-        let prefix_nnz = indices.len();
-
-        append_cell_chunks(&chunks[1..], &mut indptr, &mut indices, &mut data);
-        assert_eq!(indptr, vec![0, 2, 3]);
-        assert_eq!(indices, vec![0, 2, 1]);
-
-        // Truncating back to the prefix must restore the first append exactly
-        indptr.truncate(prefix_rows);
-        indices.truncate(prefix_nnz);
-        data.truncate(prefix_nnz);
-        assert_eq!(indptr, vec![0, 2]);
-        assert_eq!(indices, vec![0, 2]);
     }
 }

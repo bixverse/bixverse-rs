@@ -108,7 +108,7 @@ const SPMM_T_MAX_CHUNKS: usize = 64;
 /// ### Returns
 ///
 /// Slice count in `1..=SPMM_T_MAX_CHUNKS`.
-fn spmm_transpose_chunks(nnz: usize, m: usize) -> usize {
+pub(crate) fn spmm_transpose_chunks(nnz: usize, m: usize) -> usize {
     (nnz / m.max(1) / SPMM_T_NNZ_PER_CHUNK).clamp(1, SPMM_T_MAX_CHUNKS)
 }
 
@@ -133,16 +133,20 @@ use crate::prelude::*;
 /// * `values` - Values of nnz `[nnz]` in storage precision `S`
 /// * `x` - Dense RHS `[m, s]` row-major in accumulator precision `A`
 /// * `correction` - Precomputed correction vector `[s]` in `A`
-/// * `y` - Dense output `[n, s]` row-major in `A`
-/// * `n_rows` - Number of output rows
+/// * `row_offsets` - Per-row offsets of the whole matrix `[n_total]`
+/// * `x_sum` - Column sums of `x` `[s]`, zeros without row offsets
+/// * `y` - Dense output of the whole matrix `[n_total, s]` row-major in `A`
+/// * `n_rows` - Rows of this block
+/// * `row_lo` - Row of the whole matrix this block starts at
 /// * `s_width` - Output width (rank + oversampling)
 /// * `wg_size` - Workgroup size (comptime)
 ///
 /// ### Grid mapping
 ///
-/// * `CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X` -> output row index
+/// * `CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X` -> row of the block
 /// * `UNIT_POS_X` -> stride offset over output columns
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 pub fn spmm_csr_forward<S: Float, A: Float>(
     indptr: &Tensor<u32>,
     indices: &Tensor<u32>,
@@ -153,6 +157,7 @@ pub fn spmm_csr_forward<S: Float, A: Float>(
     x_sum: &Tensor<A>,
     y: &mut Tensor<A>,
     n_rows: u32,
+    row_lo: u32,
     s_width: u32,
     #[comptime] wg_size: u32,
 ) {
@@ -166,7 +171,8 @@ pub fn spmm_csr_forward<S: Float, A: Float>(
     let seg_start = indptr[row as usize];
     let seg_end = indptr[(row + 1u32) as usize];
 
-    let m_row = row_offsets[row as usize];
+    let out_row = row_lo + row;
+    let m_row = row_offsets[out_row as usize];
 
     let mut col = tx;
     while col < s_width {
@@ -180,7 +186,7 @@ pub fn spmm_csr_forward<S: Float, A: Float>(
         }
         acc -= correction[col as usize];
         acc -= m_row * x_sum[col as usize];
-        y[row as usize * s_width as usize + col as usize] = acc;
+        y[out_row as usize * s_width as usize + col as usize] = acc;
         col += wg_size;
     }
 }
@@ -269,13 +275,14 @@ pub fn spmm_csc_transpose_partial<S: Float, A: Float>(
 ///
 /// ### Params
 ///
-/// * `partials` - Slices `[n_chunks, m, s]` row-major
+/// * `partials` - Slices `[n_chunks, m_block, s]` row-major
 /// * `q_sum` - Precomputed column sums of Q `[s]`
-/// * `mu` - Column means of A `[m]`
-/// * `sigma` - Column standard deviations of A `[m]`, floored > 0
+/// * `mu` - Column means of the whole A `[m]`
+/// * `sigma` - Column standard deviations of the whole A `[m]`, floored > 0
 /// * `m_dot_q` - Precomputed `offsets^T * Q` `[s]`, zeros without CLR
-/// * `z` - Output `[m, s]` row-major
-/// * `total` - `m * s`
+/// * `z` - Output of the whole A `[m, s]` row-major
+/// * `total` - `m_block * s`
+/// * `row_lo` - Gene of the whole A this block starts at
 /// * `s_width` - Output width
 /// * `n_chunks` - Number of slices
 ///
@@ -292,6 +299,7 @@ pub fn spmm_csc_transpose_reduce<A: Float>(
     m_dot_q: &Tensor<A>,
     z: &mut Tensor<A>,
     total: u32,
+    row_lo: u32,
     s_width: u32,
     n_chunks: u32,
 ) {
@@ -299,7 +307,7 @@ pub fn spmm_csc_transpose_reduce<A: Float>(
     if idx >= total {
         terminate!();
     }
-    let row = idx / s_width;
+    let row = row_lo + idx / s_width;
     let col = idx % s_width;
 
     let mut acc = A::new(0.0_f32);
@@ -310,7 +318,7 @@ pub fn spmm_csc_transpose_reduce<A: Float>(
     }
     acc -= mu[row as usize] * q_sum[col as usize];
     acc -= m_dot_q[col as usize];
-    z[idx as usize] = acc / sigma[row as usize];
+    z[(row * s_width + col) as usize] = acc / sigma[row as usize];
 }
 
 /// Plain forward SpMM: `Y = A * X`.
@@ -735,6 +743,60 @@ where
     S: Float + cubecl::CubeElement,
     A: Float + cubecl::CubeElement,
 {
+    launch_spmm_csr_forward_rows(
+        sparse,
+        x,
+        correction,
+        row_offsets,
+        x_sum,
+        y,
+        0,
+        s_width,
+        client,
+    )
+}
+
+/// [`launch_spmm_csr_forward`] for a block of rows of a larger matrix.
+///
+/// `sparse` holds rows `row_lo..row_lo + sparse.shape.0` of the whole matrix;
+/// the block reads its slice of `row_offsets` and writes its rows of `y`, so
+/// several blocks fill one output with no copy.
+///
+/// ### Params
+///
+/// * `sparse` - CSR of the block, shape `(n_block, m)`
+/// * `x` - Dense RHS `[m, s_width]` row-major
+/// * `correction` - Precomputed correction `[s_width]`
+/// * `row_offsets` - Per-row offsets of the whole matrix `[n]`
+/// * `x_sum` - Column sums of `x` `[s_width]`, zeros without row offsets
+/// * `y` - Dense output of the whole matrix `[n, s_width]` row-major
+/// * `row_lo` - First row of the whole matrix held by the block
+/// * `s_width` - Output width
+/// * `client` - CubeCL compute client
+///
+/// ### Returns
+///
+/// `Ok(())`, with the block's rows of `y` written.
+///
+/// ### Errors
+///
+/// As [`launch_spmm_csr_forward`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_spmm_csr_forward_rows<S, A>(
+    sparse: &GpuCompressedSparseData<S>,
+    x: &GpuTensor<A>,
+    correction: &GpuTensor<A>,
+    row_offsets: &GpuTensor<A>,
+    x_sum: &GpuTensor<A>,
+    y: &GpuTensor<A>,
+    row_lo: usize,
+    s_width: usize,
+    client: &Client,
+) -> Result<(), GpuErrors>
+where
+    S: Float + cubecl::CubeElement,
+    A: Float + cubecl::CubeElement,
+{
     if !sparse.cs_type.is_csr() {
         return Err(CoreErrors::SparseLayoutMismatch {
             expected: CompressedSparseFormat::Csr,
@@ -764,6 +826,7 @@ where
                     x_sum.clone().into_tensor_arg(),
                     y.clone().into_tensor_arg(),
                     n as u32,
+                    row_lo as u32,
                     s_width as u32,
                     $wg,
                 );
@@ -827,22 +890,29 @@ where
 
     let n_chunks = spmm_transpose_chunks(sparse.nnz, sparse.shape.1);
     launch_spmm_csc_transpose_chunks(
-        sparse, q, q_sum, mu, sigma, m_dot_q, z, s_width, n_chunks, client,
+        sparse, q, q_sum, mu, sigma, m_dot_q, z, 0, s_width, n_chunks, client,
     )
 }
 
-/// [`launch_spmm_csc_transpose`] with an explicit split-K slice count, so the
-/// tests can force the split on inputs too small to trigger it.
+/// [`launch_spmm_csc_transpose`] for a block of genes, with an explicit
+/// split-K slice count.
+///
+/// `sparse` holds genes `row_lo..row_lo + sparse.shape.1` of the whole A; the
+/// block reads its slice of `mu` and `sigma` and writes its rows of `z`. The
+/// slice count is explicit so that blocks can share the whole matrix's count,
+/// which keeps the summation order of every gene independent of the blocking,
+/// and so the tests can force the split on inputs too small to trigger it.
 ///
 /// ### Params
 ///
-/// * `sparse` - CSC of A, shape `(n, m)`, already layout-checked
+/// * `sparse` - CSC of the block, shape `(n, m_block)`, already layout-checked
 /// * `q` - Dense RHS `[n, s_width]` row-major
 /// * `q_sum` - Precomputed column sums of Q `[s_width]`
-/// * `mu` - Column means of A `[m]`
-/// * `sigma` - Column standard deviations of A `[m]`, floored > 0
+/// * `mu` - Column means of the whole A `[m]`
+/// * `sigma` - Column standard deviations of the whole A `[m]`, floored > 0
 /// * `m_dot_q` - Precomputed `offsets^T * Q` `[s_width]`
-/// * `z` - Dense output `[m, s_width]` row-major
+/// * `z` - Dense output of the whole A `[m, s_width]` row-major
+/// * `row_lo` - First gene of the whole A held by the block
 /// * `s_width` - Output width
 /// * `n_chunks` - Split-K slices per gene, at least 1
 /// * `client` - CubeCL compute client
@@ -860,6 +930,7 @@ pub(crate) fn launch_spmm_csc_transpose_chunks<S, A>(
     sigma: &GpuTensor<A>,
     m_dot_q: &GpuTensor<A>,
     z: &GpuTensor<A>,
+    row_lo: usize,
     s_width: usize,
     n_chunks: usize,
     client: &Client,
@@ -923,6 +994,7 @@ where
             m_dot_q.clone().into_tensor_arg(),
             z.clone().into_tensor_arg(),
             total,
+            row_lo as u32,
             s_width as u32,
             n_chunks as u32,
         );
@@ -1463,6 +1535,7 @@ mod tests {
             &sigma_gpu,
             &m_dot_q_gpu,
             &z_gpu,
+            0,
             s,
             n_chunks,
             &client,

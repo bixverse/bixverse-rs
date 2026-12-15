@@ -36,6 +36,9 @@ impl From<SparseErrors> for CoreErrors {
                 got,
             },
             SparseErrors::IndptrExceedsU32 { nnz } => CoreErrors::IndptrExceedsU32 { nnz },
+            SparseErrors::MajorRunExceedsBlock { run, nnz, max_nnz } => {
+                CoreErrors::MajorRunExceedsBlock { run, nnz, max_nnz }
+            }
             SparseErrors::ShapeMismatchSparse => CoreErrors::ShapeMismatchSparse,
             SparseErrors::SparseMatrixMustBeCsr => CoreErrors::SparseMatrixMustBeCsr,
             SparseErrors::SparseMatrixIsolatedRow { row, row_sum } => {
@@ -330,6 +333,18 @@ pub enum CoreErrors {
     IndptrExceedsU32 {
         /// Number of stored values
         nnz: u64,
+    },
+
+    /// One major run stores more values than a block may hold, so the matrix
+    /// cannot be split into blocks of that size.
+    #[error("Major run {run} stores {nnz} values, more than the block limit of {max_nnz}")]
+    MajorRunExceedsBlock {
+        /// Index of the offending run
+        run: usize,
+        /// Values stored in it
+        nnz: u64,
+        /// The block limit
+        max_nnz: u64,
     },
 
     /// Error if there is a dimension mismatch in terms of the two matrices
