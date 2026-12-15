@@ -479,76 +479,6 @@ pub fn calculate_ucell<S: SingleCellReading>(
     Ok(results)
 }
 
-/// Calculate UCell scores on in-memory counts, e.g. meta cells
-///
-/// Ranks `data_2`, which has to hold non-negative counts (raw meta cell
-/// counts, as the Python and R bindings hand them over). Same kernel as
-/// [calculate_ucell].
-///
-/// ### Params
-///
-/// * `matrix` - Sparse matrix (cells x genes), CSR or CSC; `data_2` holds the
-///   counts to rank
-/// * `sigs` - The signatures; every index must address a column
-/// * `params` - Optional [UcellParams], defaults if `None`
-/// * `verbose` - If `0` -> silent, else prints the runtime
-///
-/// ### Returns
-///
-/// UCell scores in the form signatures x cells.
-///
-/// ### References
-///
-/// Andreatta and Carmona, Bioinformatics, 2026
-pub fn calculate_ucell_in_memory<T>(
-    matrix: &CompressedSparseData2<T, f32>,
-    sigs: &[UcellSignature],
-    params: Option<UcellParams>,
-    verbose: usize,
-) -> Result<Vec<Vec<f32>>, ScErrors>
-where
-    T: BixverseNumeric,
-{
-    let verbosity = parse_verbosity_level(verbose);
-    let params = params.unwrap_or_default();
-    validate_params(&params)?;
-
-    let start = Instant::now();
-    let csr = match matrix.cs_type {
-        CompressedSparseFormat::Csr => std::borrow::Cow::Borrowed(matrix),
-        CompressedSparseFormat::Csc => std::borrow::Cow::Owned(matrix.transform()),
-    };
-    let (n_cells, n_genes) = csr.shape;
-    validate_signatures(sigs, n_genes)?;
-    let data = csr.data_2.as_ref().ok_or(CoreErrors::Data2NotAvailable)?;
-    let max_rank = params.max_rank as f64;
-
-    let per_cell: Vec<Vec<f32>> = (0..n_cells)
-        .into_par_iter()
-        .map_init(
-            || UcellScratch::new(n_genes, max_rank),
-            |scratch, row| {
-                let (lo, hi) = (csr.indptr[row] as usize, csr.indptr[row + 1] as usize);
-                scratch.entries.clear();
-                // non-negative f32 bits sort like the values
-                scratch
-                    .entries
-                    .extend((lo..hi).map(|i| (data[i].to_bits(), csr.indices[i])));
-                score_cell(scratch, sigs, &params)
-            },
-        )
-        .collect();
-
-    let mut results: Vec<Vec<f32>> = vec![Vec::with_capacity(n_cells); sigs.len()];
-    append_by_signature(per_cell, &mut results);
-
-    if verbosity.normal_verbosity() {
-        println!("UCell: scored {} cells in {:.2?}", n_cells, start.elapsed());
-    }
-
-    Ok(results)
-}
-
 /// Smooth per-cell scores over a kNN graph
 ///
 /// UCell v2's kNN smoothing, for any score: each cell becomes the weighted
@@ -654,6 +584,7 @@ where
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+    use bixverse_sc_data::store::in_memory::InMemoryCounts;
 
     /// Score one cell given as a dense count row, the kernel's own path.
     fn score_dense(row: &[u32], sigs: &[UcellSignature], params: &UcellParams) -> Vec<f32> {
@@ -874,7 +805,9 @@ mod tests {
             CompressedSparseFormat::Csr,
             (dense.len(), 8),
         );
-        let in_memory = calculate_ucell_in_memory(&csr, &sigs, Some(params), 0).unwrap();
+        let counts = InMemoryCounts::from_sparse(&csr, None).unwrap();
+        let in_memory =
+            calculate_ucell(&counts.cells(), &sigs, &cells, Some(params), false, 0).unwrap();
 
         for streaming in [false, true] {
             let got = calculate_ucell(&reader, &sigs, &cells, Some(params), streaming, 0).unwrap();
@@ -882,7 +815,7 @@ mod tests {
                 let expected = score_dense(&dense[cell], &sigs, &params);
                 for (j, &e) in expected.iter().enumerate() {
                     assert_relative_eq!(got[j][pos], e, epsilon = 1e-7);
-                    assert_relative_eq!(in_memory[j][cell], e, epsilon = 1e-7);
+                    assert_relative_eq!(in_memory[j][pos], e, epsilon = 1e-7);
                 }
             }
         }

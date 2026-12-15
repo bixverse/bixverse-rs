@@ -793,6 +793,7 @@ dependencies = [
  "half",
  "indexmap",
  "manifolds-rs",
+ "num-traits",
  "rand 0.10.5",
  "rayon",
  "rustc-hash 2.1.4",

@@ -8,12 +8,10 @@
 //! the Python side flips them, as R's constructors do. A meta cell matrix
 //! crosses as its CSR parts.
 
-use bixverse_sc::mc_analysis::nmf_mc::{
-    nmf_consensus_run_mc, nmf_k_sweep_run_mc, nmf_multiple_run_mc, nmf_single_run_mc,
-};
 use bixverse_sc::prelude::CompressedSparseData2;
 use bixverse_sc::sc_analysis::nmf_sc::{
-    nmf_consensus_run_sc, nmf_k_sweep_run_sc, nmf_multiple_run_sc, nmf_single_run_sc,
+    nmf_consensus_run_sc, nmf_consensus_run_sparse, nmf_k_sweep_run_sc, nmf_k_sweep_run_sparse,
+    nmf_multiple_run_sc, nmf_multiple_run_sparse, nmf_single_run_sc, nmf_single_run_sparse,
 };
 use bixverse_sc_data::store::reader::ParallelSparseReader;
 use numpy::PyReadonlyArray1;
@@ -350,7 +348,9 @@ pub fn nmf_single_mc<'py>(
     let opts = hals_opts(params, seed)?;
     let m = mc_matrix((&data, &indices, &indptr, shape))?;
     let res = py
-        .detach(|| nmf_single_run_mc(m, k, preprocessing, use_second_layer, Some(opts), verbose))
+        .detach(|| {
+            nmf_single_run_sparse(m, k, preprocessing, use_second_layer, Some(opts), verbose)
+        })
         .map_err(BvErr::from)?;
     nmf_single_dict(py, res)
 }
@@ -400,7 +400,7 @@ pub fn nmf_multi_mc<'py>(
     let m = mc_matrix((&data, &indices, &indptr, shape))?;
     let res = py
         .detach(|| {
-            nmf_multiple_run_mc(
+            nmf_multiple_run_sparse(
                 m,
                 k,
                 preprocessing,
@@ -463,7 +463,7 @@ pub fn nmf_consensus_mc<'py>(
     let m = mc_matrix((&data, &indices, &indptr, shape))?;
     let res = py
         .detach(|| {
-            nmf_consensus_run_mc(
+            nmf_consensus_run_sparse(
                 m,
                 k,
                 preprocessing,
@@ -527,7 +527,7 @@ pub fn nmf_k_sweep_mc<'py>(
     let m = mc_matrix((&data, &indices, &indptr, shape))?;
     let res = py
         .detach(|| {
-            nmf_k_sweep_run_mc(
+            nmf_k_sweep_run_sparse(
                 m,
                 &k_range,
                 preprocessing,

@@ -4,7 +4,6 @@
 //! 0-based. The feature matrices cross as row-major `float64`, one per cell
 //! type, rows aligned to that cell type's indices.
 
-use bixverse_sc::mc_analysis::dialogue_mc::dialogue_metacells;
 use bixverse_sc::sc_analysis::dialogue::{
     DialogueParams, DialogueResult, HlmParams, PmdParams, ProgrammeSignature, RefineParams,
     dialogue_run,
@@ -13,7 +12,7 @@ use bixverse_sc_data::store::reader::ParallelSparseReader;
 use faer::MatRef;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use py_common::convert::CSlice;
-use py_common::convert::{csr_from_parts, from_py, index_vec, mat_f64, u32_array};
+use py_common::convert::{from_py, index_vec, mat_f64, mc_counts, u32_array};
 use py_common::error::BvErr;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -222,12 +221,14 @@ pub fn dialogue_sc<'py>(
 
 /// DIALOGUE over meta cells in memory
 ///
-/// The twin of `rs_mc_dialogue`. Takes the normalised counts, which become
-/// both layers as R hands them over (the raw one truncated to integers).
+/// The twin of `rs_mc_dialogue`: the single-cell driver over the meta cells
+/// as an `InMemoryCounts`. Build the meta cells within samples: a meta cell
+/// straddling two samples has no well-defined level in the random intercept.
 ///
 /// ### Params
 ///
-/// * `data` - CSR normalised counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -249,7 +250,8 @@ pub fn dialogue_sc<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn mc_dialogue<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -264,7 +266,7 @@ pub fn mc_dialogue<'py>(
     verbose: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let params = dialogue_params(pmd, hlm, refine)?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
     let cells: Vec<Vec<usize>> = cell_type_indices
         .iter()
         .map(index_vec)
@@ -276,8 +278,15 @@ pub fn mc_dialogue<'py>(
 
     let res = py
         .detach(|| {
-            dialogue_metacells(
-                &m, &cells, &views, &samples, quality, &genes, &params, verbose,
+            dialogue_run(
+                &counts.genes(),
+                &cells,
+                &views,
+                &samples,
+                quality,
+                &genes,
+                &params,
+                verbose,
             )
         })
         .map_err(BvErr::from)?;

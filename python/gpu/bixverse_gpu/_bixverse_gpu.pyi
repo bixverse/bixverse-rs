@@ -94,7 +94,8 @@ def sc_bonsai(
     verbose: int = 1,
 ) -> dict[str, Any]: ...
 def mc_bonsai(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -216,10 +217,13 @@ def scenic_grn(
     wave_byte_budget: int = ...,
 ) -> np.ndarray: ...
 def mc_scenic_grn(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
+    cell_indices: np.ndarray,
+    gene_indices: np.ndarray,
     tf_indices: np.ndarray,
     params: dict[str, object],
     seed: int = 42,

@@ -30,7 +30,7 @@ import polars as pl
 from beartype import BeartypeConf, beartype
 
 from bixverse import _bixverse
-from bixverse._core.metacells import MetaCells, csr_args, csr_subset
+from bixverse._core.metacells import MetaCells, csr_subset, mc_args
 from bixverse._core.pathways import Hotspot, ScMatrixRes, _gene_idx, _streaming
 from bixverse._core.repr import compact_repr
 from bixverse._core.single_cells import check_rna_counts
@@ -363,12 +363,22 @@ def _scenic_grn(
 
     gene_idx = _gene_idx(sc, targets)
     if isinstance(sc, MetaCells):
-        # by design, as in R: meta cell GRNs fit on the summed raw counts, which
-        # the binding hands over as both layers, not on a normalised layer
-        m = csr_subset(sc.raw, cells, gene_idx)
-        pos = {g: i for i, g in enumerate(targets)}
-        tf_cols = np.asarray([pos[t] for t in tfs], dtype=np.uint32)
-        imp = ext.mc_scenic_grn(*csr_args(m), tf_cols, to_rust(params), seed, verbose)
+        # by design, as in R: meta cell GRNs fit on the summed raw counts, so
+        # the raw layer goes in where the learners read the normalised one
+        raw, _, indices, indptr, shape = mc_args(sc)
+        imp = ext.mc_scenic_grn(
+            raw,
+            raw,
+            indices,
+            indptr,
+            shape,
+            np.asarray(cells, dtype=np.uint32),
+            gene_idx,
+            _gene_idx(sc, tfs),
+            to_rust(params),
+            seed,
+            verbose,
+        )
     else:
         imp = ext.scenic_grn(
             str(sc.genes_path),
@@ -597,9 +607,7 @@ def tf_to_genes_correlations(
     g1 = _gene_idx(sc, links["tf"].to_list())
     g2 = _gene_idx(sc, links["gene"].to_list())
     if isinstance(sc, MetaCells):
-        cors = _bixverse.mc_pairwise_gene_cors(
-            *csr_args(sc.norm), g1, g2, spearman, verbose
-        )
+        cors = _bixverse.mc_pairwise_gene_cors(*mc_args(sc), g1, g2, spearman, verbose)
     else:
         cors = _bixverse.pairwise_gene_cors(
             str(sc.genes_path),

@@ -536,6 +536,23 @@ def csr_args(
 
 
 @beartype
+def mc_args(
+    mc: MetaCells,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
+    """Meta cells as the `(raw, norm, indices, indptr, shape)` the meta cell
+    Rust entry points take: both layers over the one CSR structure they share,
+    `indptr` as `int64`. Rust borrows the buffers, nothing is copied.
+    """
+    return (
+        np.ascontiguousarray(mc.raw.data),
+        np.ascontiguousarray(mc.norm.data),
+        np.ascontiguousarray(mc.raw.indices),
+        np.ascontiguousarray(mc.raw.indptr, dtype=np.int64),
+        mc.raw.shape,
+    )
+
+
+@beartype
 def csr_subset(
     m: CsrMatrix, rows: np.ndarray | None, cols: np.ndarray | None
 ) -> CsrMatrix:

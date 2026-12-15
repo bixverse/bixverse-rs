@@ -16,6 +16,7 @@ from bixverse.params import (
     MinQualityParams,
     NeighboursParams,
     SyntheticDataParams,
+    to_rust,
 )
 
 QC = MinQualityParams(min_unique_genes=1, min_lib_size=1, min_cells=1)
@@ -290,7 +291,7 @@ def test_fast_cluster_km_types(sc, km_type):
 
 
 def test_fast_cluster_defaults_to_emeans():
-    d = bv.params.to_rust(FastClusterParams())
+    d = to_rust(FastClusterParams())
     assert d["km_type"] == "emeans"
     # Rust refuses the key on the CPU fast clustering: km_type picks the k-means
     assert "k_means_algorithm" not in d

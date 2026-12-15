@@ -7,10 +7,10 @@
 use bixverse_sc::sc_analysis::scenic::ScenicParams;
 use bixverse_sc_data::store::reader::ParallelSparseReader;
 use bixverse_sc_gpu::scenic_gpu::{
-    ScenicGpuParams, run_scenic_grn_gpu, run_scenic_grn_in_memory_gpu, run_scenic_grn_streaming_gpu,
+    ScenicGpuParams, run_scenic_grn_gpu, run_scenic_grn_streaming_gpu,
 };
 use numpy::PyReadonlyArray1;
-use py_common::convert::{csr_from_parts, from_py, index_vec, mat_f64};
+use py_common::convert::{from_py, index_vec, mat_f64, mc_counts};
 use py_common::error::BvErr;
 use pyo3::prelude::*;
 
@@ -85,11 +85,14 @@ pub fn scenic_grn<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts, columns the target genes
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR layer the learners fit, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
-/// * `shape` - `(n_metacells, n_targets)`
-/// * `tf_indices` - 0-based TF columns of the matrix
+/// * `shape` - `(n_metacells, n_genes)`
+/// * `cell_indices` - 0-based meta cells
+/// * `gene_indices` - 0-based target genes
+/// * `tf_indices` - 0-based TF genes
 /// * `params` - `to_rust(ScenicParams)`
 /// * `seed` - Seed for the learners
 /// * `verbose` - Controls verbosity
@@ -97,19 +100,22 @@ pub fn scenic_grn<'py>(
 ///
 /// ### Returns
 ///
-/// `(n_targets, n_tfs)` `float64` importances.
+/// `(n_targets, n_tfs)` `float64` importances, rows in `gene_indices` order.
 #[pyfunction]
 #[pyo3(signature = (
-    data, indices, indptr, shape, tf_indices, params, seed = 42, verbose = 1,
-    wave_byte_budget = DEFAULT_WAVE_BYTE_BUDGET
+    raw, norm, indices, indptr, shape, cell_indices, gene_indices, tf_indices, params,
+    seed = 42, verbose = 1, wave_byte_budget = DEFAULT_WAVE_BYTE_BUDGET
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_scenic_grn<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
+    cell_indices: PyReadonlyArray1<'py, u32>,
+    gene_indices: PyReadonlyArray1<'py, u32>,
     tf_indices: PyReadonlyArray1<'py, u32>,
     params: &Bound<'py, PyAny>,
     seed: usize,
@@ -120,11 +126,23 @@ pub fn mc_scenic_grn<'py>(
     let params: ScenicParams = from_py(params, "SCENIC params")?;
     let gpu = ScenicGpuParams { wave_byte_budget };
     let tfs = index_vec(&tf_indices)?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let cells = index_vec(&cell_indices)?;
+    let genes = index_vec(&gene_indices)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
     let res = py
         .detach(|| {
             on_device(|device| {
-                run_scenic_grn_in_memory_gpu(&m, &tfs, &params, &gpu, seed, device, verbose)
+                run_scenic_grn_gpu(
+                    &counts.genes(),
+                    &cells,
+                    &genes,
+                    &tfs,
+                    &params,
+                    &gpu,
+                    seed,
+                    device,
+                    verbose,
+                )
             })
         })
         .map_err(GpuErr::from)?;

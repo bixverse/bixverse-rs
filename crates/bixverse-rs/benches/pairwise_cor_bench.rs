@@ -39,7 +39,8 @@ use wide::f32x4;
 
 use bixverse_rs::core::math::vector_helpers::rank_vector;
 use bixverse_rs::prelude::*;
-use bixverse_rs::single_cell::mc_analysis::metrics::pairwise_gene_correlations_in_memory;
+use bixverse_rs::single_cell::sc_data::store::in_memory::InMemoryCounts;
+use bixverse_rs::single_cell::sc_processing::metrics::gene_cor::pairwise_gene_correlations;
 use bixverse_rs::utils::simd::{sum_simd_f32, sum_squared_dev_simd_f32, sum_widen_simd_f32};
 
 ///////////////
@@ -197,8 +198,9 @@ fn dense_columns(n_genes: usize, n_cells: usize, density: f64, seed: u64) -> Vec
         .collect()
 }
 
-/// Pack dense gene columns into a CSC matrix, with the values duplicated into
-/// `data_2` as the normalised layer.
+/// Pack dense gene columns into a CSC matrix, the values as the normalised
+/// layer in `data_2` and their ceiling as the integer counts the in-memory
+/// reader requires.
 ///
 /// ### Params
 ///
@@ -207,7 +209,7 @@ fn dense_columns(n_genes: usize, n_cells: usize, density: f64, seed: u64) -> Vec
 /// ### Returns
 ///
 /// The `n_cells x n_genes` CSC matrix.
-fn csc_from_columns(columns: &[Vec<f32>]) -> CompressedSparseData2<f32, f32> {
+fn csc_from_columns(columns: &[Vec<f32>]) -> CompressedSparseData2<u32, f32> {
     let n_cells = columns[0].len();
     let mut data: Vec<f32> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
@@ -221,12 +223,12 @@ fn csc_from_columns(columns: &[Vec<f32>]) -> CompressedSparseData2<f32, f32> {
         }
         indptr.push(data.len() as u64);
     }
-    let data_2 = data.clone();
+    let counts: Vec<u32> = data.iter().map(|&v| v.ceil() as u32).collect();
     CompressedSparseData2::new_csc(
-        &data,
+        &counts,
         &indices,
         &indptr,
-        Some(&data_2),
+        Some(&data),
         (n_cells, columns.len()),
     )
 }
@@ -252,7 +254,7 @@ fn csc_from_columns(columns: &[Vec<f32>]) -> CompressedSparseData2<f32, f32> {
 ///
 /// One correlation per pair.
 fn pairwise_dense_baseline(
-    matrix: &CompressedSparseData2<f32, f32>,
+    matrix: &CompressedSparseData2<u32, f32>,
     pairs: &[(usize, usize)],
     spearman: bool,
 ) -> Vec<f32> {
@@ -461,6 +463,9 @@ fn bench_endtoend() {
         for density in DENSITIES {
             let columns = dense_columns(N_GENES, n_cells, density, 42);
             let matrix = csc_from_columns(&columns);
+            let counts = InMemoryCounts::from_sparse(&matrix, None).expect("in-memory counts");
+            let genes = counts.genes();
+            let all_cells: Vec<usize> = (0..n_cells).collect();
 
             // Distinct genes only. A self-pair correlates a column with
             // itself, where the dense path sums n positive terms and drifts far
@@ -483,7 +488,7 @@ fn bench_endtoend() {
             for spearman in [false, true] {
                 let dense = mean_ns_of(|| pairwise_dense_baseline(&matrix, &pairs, spearman));
                 let sparse = mean_ns_of(|| {
-                    pairwise_gene_correlations_in_memory(&matrix, &g1, &g2, spearman, 0)
+                    pairwise_gene_correlations(&genes, &g1, &g2, &all_cells, spearman, 0)
                         .expect("sparse correlations")
                 });
 
@@ -493,7 +498,7 @@ fn bench_endtoend() {
                 // side is at 1e-5, so effectively all of this column is the
                 // dense path drifting.
                 let want = pairwise_dense_baseline(&matrix, &pairs, spearman);
-                let got = pairwise_gene_correlations_in_memory(&matrix, &g1, &g2, spearman, 0)
+                let got = pairwise_gene_correlations(&genes, &g1, &g2, &all_cells, spearman, 0)
                     .expect("sparse correlations");
                 let max_diff = want
                     .iter()

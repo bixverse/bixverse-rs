@@ -32,7 +32,7 @@ def _tsv(rel: str) -> pl.DataFrame:
 
 def _dense(rel: str) -> np.ndarray:
     """A fixture matrix whose first column is a row label."""
-    return _tsv(rel).drop(pl.first()).to_numpy().astype(np.float32)
+    return _tsv(rel)[:, 1:].to_numpy().astype(np.float32)
 
 
 @pytest.fixture(scope="module")

@@ -246,7 +246,7 @@ plt.show()
 # median from the QC columns instead.
 
 # %%
-median_nnz = int(sc.obs(filtered=True, cols=["nnz"])["nnz"].median())
+median_nnz = int(np.median(sc.obs(filtered=True, cols=["nnz"])["nnz"].to_numpy()))
 ucell_params = UcellParams(max_rank=median_nnz)
 
 ucell_scores = bv.pathways.ucell(sc, lineage_sets, ucell_params=ucell_params)

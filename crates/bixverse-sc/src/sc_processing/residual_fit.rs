@@ -7,6 +7,7 @@
 //! matching [`ResidualSource`] for the downstream steps. Small selections are
 //! read into memory first ([`CellSubset`]), as the HVG entry points do.
 
+use num_traits::ToPrimitive;
 use std::path::Path;
 
 use crate::prelude::*;
@@ -554,8 +555,7 @@ pub fn sct_corrected_counts_on_store<P: AsRef<Path>>(
 ///
 /// ### Params
 ///
-/// * `counts` - Raw counts in `data` and a second layer in `data_2`, CSR or
-///   CSC over (cells, genes)
+/// * `counts` - The counts over (cells, genes), e.g. meta cells
 /// * `groups` - Optional group id per row, densely covering `0..n_groups`;
 ///   `None` fits one model
 /// * `covariates` - Cell-level covariates aligned to the rows, empty for none
@@ -565,17 +565,20 @@ pub fn sct_corrected_counts_on_store<P: AsRef<Path>>(
 /// ### Returns
 ///
 /// The [`ResidualFit`] over `0..n_rows`.
-pub fn fit_residuals_in_memory(
-    counts: &CompressedSparseData2<u32, f32>,
+pub fn fit_residuals_in_memory<T, I>(
+    counts: &InMemoryCounts<'_, T, I>,
     groups: Option<&[u32]>,
     covariates: SctCovariates,
     params: ResidualParams,
     opts: SctStreamOpts,
-) -> Result<ResidualFit, ScErrors> {
-    let n_cells = counts.shape.0;
+) -> Result<ResidualFit, ScErrors>
+where
+    T: Copy + ToPrimitive + Send + Sync,
+    I: Copy + ToPrimitive + Send + Sync,
+{
+    let gene_reader = counts.genes();
+    let n_cells = gene_reader.dims().total_cells;
     let cell_set: Vec<usize> = (0..n_cells).collect();
-    let in_memory = InMemoryCounts::from_sparse(counts, None)?;
-    let gene_reader = in_memory.genes();
 
     let model = match params {
         ResidualParams::Sct(sct_params) => {
@@ -604,7 +607,7 @@ pub fn fit_residuals_in_memory(
         ResidualParams::Apr(apr_params) => {
             let fit = fit_apr_on_readers(
                 &gene_reader,
-                &in_memory.cells(),
+                &counts.cells(),
                 &cell_set,
                 groups,
                 &apr_params,
@@ -635,16 +638,19 @@ pub fn fit_residuals_in_memory(
 /// ### Returns
 ///
 /// The [`ResidualVarianceRes`].
-pub fn residual_variance_in_memory(
-    counts: &CompressedSparseData2<u32, f32>,
+pub fn residual_variance_in_memory<T, I>(
+    counts: &InMemoryCounts<'_, T, I>,
     fit: &ResidualFit,
     n_hvg: usize,
     opts: SctStreamOpts,
-) -> Result<ResidualVarianceRes, ScErrors> {
-    let cell_set: Vec<usize> = (0..counts.shape.0).collect();
+) -> Result<ResidualVarianceRes, ScErrors>
+where
+    T: Copy + ToPrimitive + Send + Sync,
+    I: Copy + ToPrimitive + Send + Sync,
+{
+    let reader = counts.genes();
+    let cell_set: Vec<usize> = (0..reader.dims().total_cells).collect();
     fit.check_cells(&cell_set)?;
-    let in_memory = InMemoryCounts::from_sparse(counts, None)?;
-    let reader = in_memory.genes();
     fit.with_source(|source| {
         let variance = residual_variance(&reader, source, &cell_set, opts)?;
         let hvg = select_residual_hvg(&variance, source.genes(), n_hvg)?;
@@ -674,19 +680,22 @@ pub fn residual_variance_in_memory(
 /// ### Returns
 ///
 /// The [`SingleCellPcaRes`].
-pub fn pca_residuals_in_memory(
-    counts: &CompressedSparseData2<u32, f32>,
+pub fn pca_residuals_in_memory<T, I>(
+    counts: &InMemoryCounts<'_, T, I>,
     fit: &ResidualFit,
     gene_indices: &[usize],
     no_pcs: usize,
     params_pca: &SingleCellPcaParams,
     seed: usize,
     verbose: usize,
-) -> SingleCellPcaRes {
-    let cell_set: Vec<usize> = (0..counts.shape.0).collect();
+) -> SingleCellPcaRes
+where
+    T: Copy + ToPrimitive + Send + Sync,
+    I: Copy + ToPrimitive + Send + Sync,
+{
+    let reader = counts.genes();
+    let cell_set: Vec<usize> = (0..reader.dims().total_cells).collect();
     fit.check_cells(&cell_set)?;
-    let in_memory = InMemoryCounts::from_sparse(counts, None)?;
-    let reader = in_memory.genes();
     let (scores, loadings, s, _) = fit.with_source(|source| {
         pca_on_sc_residuals(
             &reader,

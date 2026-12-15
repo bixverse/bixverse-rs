@@ -28,7 +28,7 @@ from beartype import beartype
 
 from bixverse import _bixverse
 from bixverse._core.factor import label_codes, split_by_label
-from bixverse._core.metacells import MetaCells, csr_args
+from bixverse._core.metacells import MetaCells, mc_args
 from bixverse._core.repr import compact_repr
 from bixverse._core.single_cells import SingleCells
 from bixverse._core.subset import ScOrMc
@@ -614,7 +614,7 @@ def dialogue(
     )
     if isinstance(sc, MetaCells):
         # DIALOGUE reads the normalised layer only
-        res = _bixverse.mc_dialogue(*csr_args(sc.norm), *args)
+        res = _bixverse.mc_dialogue(*mc_args(sc), *args)
     else:
         res = _bixverse.dialogue_sc(str(sc.genes_path), *args)
 

@@ -49,7 +49,7 @@ pub enum ScGpuErrors {
     /// tree-based learners (ExtraTrees, RandomForest) are ported; GRNBoost2 /
     /// gradient boosting stays on CPU by design.
     #[error(
-        "SCENIC GPU: the {learner} regression learner has no GPU path; use the CPU entry point (run_scenic_grn / run_scenic_grn_streaming / run_scenic_grn_in_memory)"
+        "SCENIC GPU: the {learner} regression learner has no GPU path; use the CPU entry point (run_scenic_grn / run_scenic_grn_streaming)"
     )]
     GpuNotSupportedForLearner {
         /// Name of the requested regression learner.
@@ -62,7 +62,7 @@ pub enum ScGpuErrors {
     /// shipping backend floor, so reaching this means a device well outside
     /// what the crate targets rather than an unlucky shape.
     #[error(
-        "SCENIC GPU: the fused RandomForest kernel needs {bytes} bytes of shared memory but this device offers {limit}; use the CPU entry point (run_scenic_grn / run_scenic_grn_streaming / run_scenic_grn_in_memory) or switch the learner to ExtraTrees"
+        "SCENIC GPU: the fused RandomForest kernel needs {bytes} bytes of shared memory but this device offers {limit}; use the CPU entry point (run_scenic_grn / run_scenic_grn_streaming) or switch the learner to ExtraTrees"
     )]
     GpuScenicFusedRfUnavailable {
         /// Shared-memory bytes the fused kernel allocates per workgroup.

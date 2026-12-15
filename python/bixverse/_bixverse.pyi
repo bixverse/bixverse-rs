@@ -872,24 +872,29 @@ def metacell_compactness(
 ) -> np.ndarray: ...
 def metacell_separation(dcs: np.ndarray, metacells: list[np.ndarray]) -> np.ndarray: ...
 def mc_hvg(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
+    cells: np.ndarray,
     params: dict[str, object],
 ) -> dict[str, np.ndarray]: ...
 def mc_pca(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
+    gene_indices: np.ndarray,
     no_pcs: int,
     params: dict[str, object],
     clr_offsets: np.ndarray | None,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 def mc_fit_residuals(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -901,7 +906,8 @@ def mc_fit_residuals(
     verbose: int = 1,
 ) -> ResidualFit: ...
 def mc_residual_variance(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -910,7 +916,8 @@ def mc_residual_variance(
     verbose: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 def mc_pca_residuals(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -963,7 +970,8 @@ def sc_bonsai(
     verbose: int = 1,
 ) -> dict[str, Any]: ...
 def mc_bonsai(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -998,7 +1006,8 @@ def aucell(
     verbose: int = 1,
 ) -> np.ndarray: ...
 def mc_aucell(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1015,7 +1024,8 @@ def aucell_signed(
     verbose: int = 1,
 ) -> np.ndarray: ...
 def mc_aucell_signed(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1032,7 +1042,8 @@ def ucell(
     verbose: int = 1,
 ) -> np.ndarray: ...
 def mc_ucell(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1054,7 +1065,8 @@ def vision(
     verbose: int = 1,
 ) -> np.ndarray: ...
 def mc_vision(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1076,7 +1088,8 @@ def vision_autocor(
     verbose: int = 1,
 ) -> dict[str, Any]: ...
 def mc_vision_autocor(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1098,7 +1111,8 @@ def lm_activity(
     verbose: int = 1,
 ) -> dict[str, Any]: ...
 def mc_lm_activity(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1134,7 +1148,8 @@ def hotspot_gene_cor(
     verbose: int = 1,
 ) -> dict[str, np.ndarray]: ...
 def mc_hotspot_autocor(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1148,7 +1163,8 @@ def mc_hotspot_autocor(
     verbose: int = 1,
 ) -> dict[str, np.ndarray]: ...
 def mc_hotspot_gene_cor(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1181,10 +1197,13 @@ def scenic_grn(
     verbose: int = 1,
 ) -> np.ndarray: ...
 def mc_scenic_grn(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
+    cell_indices: np.ndarray,
+    gene_indices: np.ndarray,
     tf_indices: np.ndarray,
     params: dict[str, object],
     seed: int = 42,
@@ -1205,7 +1224,8 @@ def pairwise_gene_cors(
     verbose: int = 1,
 ) -> np.ndarray: ...
 def mc_pairwise_gene_cors(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],
@@ -1390,7 +1410,8 @@ def dialogue_sc(
     verbose: int,
 ) -> dict[str, Any]: ...
 def mc_dialogue(
-    data: np.ndarray,
+    raw: np.ndarray,
+    norm: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     shape: tuple[int, int],

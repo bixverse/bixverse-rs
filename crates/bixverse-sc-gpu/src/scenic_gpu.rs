@@ -23,16 +23,12 @@ use cubecl::prelude::*;
 use cubecl_utils_rs::prelude::*;
 use faer::Mat;
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::time::Instant;
 use thousands::Separable;
 
 use crate::prelude::*;
 use bixverse_gpu::{WORKGROUP_32, WORKGROUP_128};
-use bixverse_sc::mc_analysis::scenic_metacells::{
-    batch_genes_in_memory, build_tf_quantised_store, extract_target_column,
-};
 use bixverse_sc::sc_analysis::scenic::*;
 use bixverse_sc::sc_utils::utils_tree::*;
 
@@ -5261,171 +5257,6 @@ where
     }
 
     Ok(Mat::from_fn(n_genes, setup.n_tfs, |i, j| {
-        if j < importance_scores[i].len() {
-            importance_scores[i][j]
-        } else {
-            0.0
-        }
-    }))
-}
-
-/// GPU equivalent of
-/// [`run_scenic_grn_in_memory`](bixverse_sc::mc_analysis::scenic_metacells::run_scenic_grn_in_memory):
-/// runs SCENIC GRN inference against an in-memory cells x genes CSC matrix,
-/// handing every cluster-aware batch to [`fit_scenic_batches_gpu`] in one
-/// call. Intended for the meta-cell pipeline where the count matrix already
-/// fits comfortably in memory and no streaming layer is needed.
-///
-/// The single fit call amortises the feature-tensor upload across every
-/// batch and defers per-batch importance readbacks until after all waves
-/// have been submitted to the queue.
-///
-/// GBM has no GPU implementation; passing a `GradientBoosting` learner yields
-/// [`ScGpuErrors::GpuNotSupportedForLearner`]. Use `run_scenic_grn_in_memory`
-/// for that path.
-///
-/// ### Params
-///
-/// * `expr_csc` - Cells x genes CSC (raw in `data`, normalised in `data_2`).
-///   CSR inputs are transformed to CSC internally.
-/// * `tf_indices` - Column indices of the TFs (predictors).
-/// * `scenic_params` - SCENIC configuration.
-/// * `gpu_params` - GPU-side runtime knobs (wave VRAM budget).
-/// * `seed` - Base random seed.
-/// * `device` - CubeCL runtime device.
-/// * `verbose` - `0` -> silent, `1` -> normal, `2` -> detailed.
-///
-/// ### Returns
-///
-/// A `Mat<f32>` of shape `(n_genes, n_tfs)` where entry `[i, j]` is the
-/// normalised importance of TF `j` for target gene `i`.
-///
-/// ### References
-///
-/// Aibar et al., Nat Methods, 2017.
-#[allow(clippy::too_many_arguments)]
-pub fn run_scenic_grn_in_memory_gpu<T>(
-    expr_csc: &CompressedSparseData2<T, f32>,
-    tf_indices: &[usize],
-    scenic_params: &ScenicParams,
-    gpu_params: &ScenicGpuParams,
-    seed: usize,
-    device: Device,
-    verbose: usize,
-) -> Result<Mat<f32>, ScGpuErrors>
-where
-    T: BixverseNumeric + Copy + Into<u32> + Sync,
-{
-    if matches!(
-        scenic_params.regression_learner,
-        RegressionLearner::GradientBoosting(_)
-    ) {
-        return Err(ScGpuErrors::GpuNotSupportedForLearner {
-            learner: learner_name(&scenic_params.regression_learner),
-        });
-    }
-
-    let verbosity = parse_verbosity_level(verbose);
-
-    let csc_owned;
-    let csc: &CompressedSparseData2<T, f32> = match expr_csc.cs_type {
-        CompressedSparseFormat::Csc => expr_csc,
-        CompressedSparseFormat::Csr => {
-            csc_owned = expr_csc.transform();
-            &csc_owned
-        }
-    };
-
-    let start_total = Instant::now();
-    let n_cells = csc.shape.0;
-    let n_genes = csc.shape.1;
-    let n_tfs = tf_indices.len();
-
-    let start_quant = Instant::now();
-    let tf_data = build_tf_quantised_store(csc, tf_indices, n_cells);
-    if verbosity.normal_verbosity() {
-        println!(
-            "Quantised TF store (n: {}) in: {:.2?}",
-            n_tfs.separate_with_underscores(),
-            start_quant.elapsed()
-        );
-    }
-
-    let n_multi_output = scenic_params
-        .gene_batch_size
-        .unwrap_or(MULTI_OUTPUT_BATCH)
-        .min(MULTI_OUTPUT_BATCH);
-
-    let strategy = parse_gene_batch_strategy(
-        &scenic_params.gene_batch_strategy,
-        scenic_params.n_pcs,
-        scenic_params.n_subsample,
-    )
-    .unwrap_or(GeneBatchStrategy::Random);
-
-    let ordered_genes = batch_genes_in_memory(csc, n_multi_output, &strategy, seed, verbose)?;
-
-    let start_extract = Instant::now();
-    let all_sparse_cols: Vec<SparseAxis<u32, f32>> = ordered_genes
-        .par_iter()
-        .map(|&g| extract_target_column(csc, g, n_cells))
-        .collect();
-
-    if verbosity.normal_verbosity() {
-        println!(
-            "Extracted {} target columns in {:.2?}",
-            n_genes,
-            start_extract.elapsed()
-        );
-    }
-
-    let id_batches: Vec<&[usize]> = ordered_genes.chunks(n_multi_output).collect();
-    let col_batches: Vec<&[SparseAxis<u32, f32>]> =
-        all_sparse_cols.chunks(n_multi_output).collect();
-    let total_batches = col_batches.len();
-
-    let learner_name = learner_name(&scenic_params.regression_learner);
-    let config = tree_config_of(scenic_params);
-
-    if verbosity.normal_verbosity() {
-        println!(
-            "Running SCENIC GPU ({}, in-memory) on {} genes ({} TFs, {} cells, {} batches of up to {})",
-            learner_name, n_genes, n_tfs, n_cells, total_batches, n_multi_output,
-        );
-    }
-
-    let start_fit = Instant::now();
-    let batch_seeds: Vec<usize> = (0..total_batches)
-        .map(|i| seed.wrapping_add(i.wrapping_mul(BATCH_SEED_STRIDE)))
-        .collect();
-
-    let flat_imp = fit_scenic_batches_gpu(
-        &col_batches,
-        &batch_seeds,
-        &tf_data,
-        n_cells,
-        config,
-        device,
-        gpu_params,
-        verbose,
-    )?;
-
-    let flat_gene_ids: Vec<usize> = id_batches.iter().flat_map(|b| b.iter().copied()).collect();
-    let mut importance_scores: Vec<Vec<f32>> = vec![Vec::new(); n_genes];
-    for (imp, &gene_id) in flat_imp.into_iter().zip(flat_gene_ids.iter()) {
-        importance_scores[gene_id] = imp;
-    }
-
-    if verbosity.normal_verbosity() {
-        println!(
-            "SCENIC GPU ({}, in-memory) GRN inference complete in {:.2?} (fit {:.2?})",
-            learner_name,
-            start_total.elapsed(),
-            start_fit.elapsed()
-        );
-    }
-
-    Ok(Mat::from_fn(n_genes, n_tfs, |i, j| {
         if j < importance_scores[i].len() {
             importance_scores[i][j]
         } else {

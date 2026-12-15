@@ -12,11 +12,11 @@ use bonsai_rs::tree::NO_NODE;
 use indexmap::IndexSet;
 
 use bixverse_rs::prelude::*;
-use bixverse_rs::single_cell::mc_analysis::bonsai_mc::sanity_bonsai_mc;
 use bixverse_rs::single_cell::sc_analysis::bonsai::{
     BonsaiLayout, BonsaiScParams, SANITY_GENE_CHUNK, bonsai_layout, keep_for_bonsai,
     read_count_chunk, sanity_bonsai_sc, stream_sanity,
 };
+use bixverse_rs::single_cell::sc_data::store::in_memory::InMemoryCounts;
 use bixverse_rs::single_cell::sc_data::store::merge::gene_store_to_cell_store;
 use bixverse_rs::single_cell::sc_data::store::{
     chunk::{CscGeneChunk, RawCounts},
@@ -134,7 +134,8 @@ fn build_stores(sim: &Simulation, extra_empty: usize) -> Stores {
 ///
 /// ### Returns
 ///
-/// CSC over `(cells, genes)`, raw counts only.
+/// CSC over `(cells, genes)`. Bonsai reads only the raw counts, so `data_2`
+/// just repeats them to satisfy the in-memory reader.
 fn as_metacell_matrix(sim: &Simulation) -> CompressedSparseData2<u32, f32> {
     let (mut data, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0u64]);
     for g in 0..sim.counts.n_genes() {
@@ -143,11 +144,12 @@ fn as_metacell_matrix(sim: &Simulation) -> CompressedSparseData2<u32, f32> {
         data.extend_from_slice(val);
         indptr.push(indices.len() as u64);
     }
+    let norm: Vec<f32> = data.iter().map(|&x| x as f32).collect();
     CompressedSparseData2::new_csc(
         &data,
         &indices,
         &indptr,
-        None,
+        Some(&norm),
         (sim.counts.n_cells(), sim.counts.n_genes()),
     )
 }
@@ -384,8 +386,17 @@ fn test_metacell_path_matches_the_disk_path() {
 
     let csc = as_metacell_matrix(&sim);
     // the same counts from memory, in both orientations
-    for counts in [csc.clone(), csc.transform()] {
-        let mc = sanity_bonsai_mc(&counts, &genes, &params, Verbosity::Quiet).expect("mc");
+    for matrix in [csc.clone(), csc.transform()] {
+        let counts = InMemoryCounts::from_sparse(&matrix, None).expect("in memory");
+        let mc = sanity_bonsai_sc(
+            &counts.genes(),
+            &counts.cells(),
+            &cells,
+            &genes,
+            &params,
+            Verbosity::Quiet,
+        )
+        .expect("mc");
         assert_eq!(mc.genes_used, disk.genes_used);
         assert_eq!(mc.parent, disk.parent);
         assert_eq!(mc.branch, disk.branch);
@@ -397,13 +408,18 @@ fn test_metacell_path_matches_the_disk_path() {
 #[test]
 #[cfg(feature = "gpu")]
 fn test_metacell_gpu_path_returns_a_single_rooted_tree() {
-    use bixverse_rs::gpu::sc_gpu::sanity_bonsai_gpu::sanity_bonsai_mc_gpu;
+    use bixverse_rs::gpu::sc_gpu::sanity_bonsai_gpu::sanity_bonsai_sc_gpu;
     use cubecl::wgpu::WgpuDevice;
 
     let sim = fixture();
+    let cells: Vec<usize> = (0..sim.counts.n_cells()).collect();
     let genes: Vec<usize> = (0..sim.counts.n_genes()).collect();
-    let res = sanity_bonsai_mc_gpu(
-        &as_metacell_matrix(&sim),
+    let matrix = as_metacell_matrix(&sim);
+    let counts = InMemoryCounts::from_sparse(&matrix, None).expect("in memory");
+    let res = sanity_bonsai_sc_gpu(
+        &counts.genes(),
+        &counts.cells(),
+        &cells,
         &genes,
         &BonsaiScParams::default(),
         WgpuDevice::default().clone().into(),

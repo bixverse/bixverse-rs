@@ -1660,37 +1660,6 @@ pub(crate) fn standardise_rows(rows: &mut [Vec<f32>]) {
 // Main //
 //////////
 
-/// Score one cell against every gene set
-///
-/// Shared inner loop of the AUCell entry points, so the [AucType] dispatch
-/// lives in one place.
-///
-/// ### Params
-///
-/// * `cell_ranks` - The within cell ranked data, ascending midranks.
-/// * `gene_sets` - Slice of Vecs indicating the indices of the gene sets.
-/// * `auc_type` - Which statistic to compute.
-/// * `max_rank` - Resolved rank cutoff, only used by [AucType::Recovery].
-///
-/// ### Returns
-///
-/// One score per gene set, in input order.
-pub(crate) fn score_cell(
-    cell_ranks: &[f32],
-    gene_sets: &[Vec<usize>],
-    auc_type: AucType,
-    max_rank: usize,
-) -> Vec<f32> {
-    gene_sets
-        .par_iter()
-        .map(|gene_set| match auc_type {
-            AucType::Recovery => calculate_auc_recovery(cell_ranks, gene_set, max_rank),
-            AucType::MannWhitney => calculate_auc_per_cell_mw(cell_ranks, gene_set),
-            AucType::AveragePrecision => calculate_ap_per_cell(cell_ranks, gene_set),
-        })
-        .collect()
-}
-
 /// Rank and score every cell without materialising the dense rank matrix
 ///
 /// Each cell is ranked into a per-worker buffer and scored against all gene

@@ -6,6 +6,7 @@ use rustc_hash::FxHashMap;
 use std::time::Instant;
 
 use crate::prelude::*;
+use bixverse_sc_data::store::chunk::norm_value;
 
 /////////////
 // Helpers //
@@ -15,7 +16,8 @@ use crate::prelude::*;
 ///
 /// The function will generate the metacells based on the provided indices.
 /// Per meta-cell it will aggregate the raw counts and recalculate the norm
-/// counts based on the aggregated counts.
+/// counts based on the aggregated counts, through the store's [`norm_value`],
+/// so the layer is bit for bit what a store of the aggregates would derive.
 ///
 /// ### Params
 ///
@@ -71,10 +73,7 @@ pub fn aggregate_meta_cells<S: SingleCellReading>(
                     let raw_counts: Vec<u32> = touched.iter().map(|&g| counts[g]).collect();
                     let norm_counts: Vec<f32> = raw_counts
                         .iter()
-                        .map(|&count| {
-                            let norm = (count as f32 / library_size as f32) * target_size;
-                            (norm + 1.0).ln()
-                        })
+                        .map(|&count| norm_value(count as f32, library_size as f32, target_size))
                         .collect();
                     for &g in &touched {
                         counts[g] = 0;

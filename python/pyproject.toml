@@ -143,7 +143,15 @@ allowed-unresolved-imports = [
     "pyscenic.**",
     "ctxcore.**",
     "pyucell.**",
+    "click.**",
+    "jupytext.**",
+    "nbformat.**",
+    "nbclient.**",
 ]
+
+[tool.ty.environment]
+# The GPU wheel is a separate package that is not installed in the check env.
+extra-paths = ["gpu"]
 
 [tool.ty.rules]
 # torch declares `nn.Module.forward` as a mutable `Callable` attribute, so every

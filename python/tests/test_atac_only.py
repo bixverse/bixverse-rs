@@ -236,7 +236,7 @@ def test_mismatched_inputs_fail_loudly(x, barcodes, tmp_path):
 def test_profiles_annotation_blacklist(x):
     tss, lengths = atac.fragment_profiles(x, FRAGS, GTF)
     assert tss.height == 4001 and lengths.height == 1000
-    centre = tss.filter(pl.col("offset").abs() < 100)["enrichment"].mean()
+    centre = tss.filter(pl.col("offset").abs() < 100)["enrichment"].to_numpy().mean()
     assert centre > 3
     assert abs(lengths["fraction"].sum() - 1) < 1e-9
 

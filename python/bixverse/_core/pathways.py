@@ -33,7 +33,7 @@ from beartype import BeartypeConf, beartype
 
 from bixverse import _bixverse
 from bixverse._core.graph import _embedding, _first_dims
-from bixverse._core.metacells import MetaCells, csr_args
+from bixverse._core.metacells import MetaCells, mc_args
 from bixverse._core.qc import _auto_streaming
 from bixverse._core.repr import compact_repr
 from bixverse._core.single_cells import check_rna_counts
@@ -422,7 +422,7 @@ def aucell(
             pos, neg = _split_signed(gs)
             sigs.append((_gene_idx(sc, pos), _gene_idx(sc, neg)))
         if isinstance(sc, MetaCells):
-            res = _bixverse.mc_aucell_signed(*csr_args(sc.raw), sigs, params, verbose)
+            res = _bixverse.mc_aucell_signed(*mc_args(sc), sigs, params, verbose)
         else:
             res = _bixverse.aucell_signed(
                 str(sc.cells_path),
@@ -435,7 +435,7 @@ def aucell(
         return _matrix_res(sc, res, list(gs_list))
     sets = [_gene_idx(sc, _split_signed(g)[0]) for g in gs_list.values()]
     if isinstance(sc, MetaCells):
-        res = _bixverse.mc_aucell(*csr_args(sc.raw), sets, params, verbose)
+        res = _bixverse.mc_aucell(*mc_args(sc), sets, params, verbose)
     else:
         res = _bixverse.aucell(
             str(sc.cells_path),
@@ -502,7 +502,7 @@ def ucell(
             (pos_idx, neg_idx, len(pos) - len(pos_idx), len(neg) - len(neg_idx))
         )
     if isinstance(sc, MetaCells):
-        res = _bixverse.mc_ucell(*csr_args(sc.raw), sigs, params, verbose)
+        res = _bixverse.mc_ucell(*mc_args(sc), sigs, params, verbose)
     else:
         res = _bixverse.ucell(
             str(sc.cells_path),
@@ -636,7 +636,7 @@ def vision(
     _check_named(gs_list)
     sigs = _signatures(sc, gs_list)
     if isinstance(sc, MetaCells):
-        res = _bixverse.mc_vision(*csr_args(sc.norm), sigs, verbose)
+        res = _bixverse.mc_vision(*mc_args(sc), sigs, verbose)
     else:
         res = _bixverse.vision(
             str(sc.cells_path),
@@ -813,7 +813,7 @@ def _vision_autocor(
     params = to_rust(vision_params)
     if isinstance(sc, MetaCells):
         res = _bixverse.mc_vision_autocor(
-            *csr_args(sc.norm),
+            *mc_args(sc),
             sigs,
             random,
             membership,
@@ -1046,9 +1046,7 @@ def lm_activity(
         return None
     sets = list(gs.values())
     if isinstance(sc, MetaCells):
-        res = _bixverse.mc_lm_activity(
-            *csr_args(sc.norm), sets, to_rust(params), verbose
-        )
+        res = _bixverse.mc_lm_activity(*mc_args(sc), sets, to_rust(params), verbose)
     else:
         res = _bixverse.lm_activity(
             str(sc.cells_path),
@@ -1188,7 +1186,7 @@ def hotspot_autocor(
     )
     if isinstance(sc, MetaCells):
         res = _bixverse.mc_hotspot_autocor(
-            *csr_args(sc.raw),
+            *mc_args(sc),
             embd,
             knn_idx,
             knn_dist,
@@ -1277,7 +1275,7 @@ def hotspot_gene_cor(
     )
     if isinstance(sc, MetaCells):
         res = _bixverse.mc_hotspot_gene_cor(
-            *csr_args(sc.raw),
+            *mc_args(sc),
             embd,
             knn_idx,
             knn_dist,

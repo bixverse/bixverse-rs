@@ -607,11 +607,13 @@ metrics_df.filter(pl.col("method") == "BBKNN")
 # %%
 batch = sc.obs(cols=["exp_id"], filtered=True)["exp_id"].to_numpy()
 
-knn_idx = sc.cache.knn.indices
-knn_dist = sc.cache.knn.distances
+knn = sc.cache.knn
+conn = sc.cache.connectivities
+assert knn is not None and conn is not None
+knn_idx = knn.indices
+knn_dist = knn.distances
 other_batch = batch[knn_idx] != batch[:, None]
 
-conn = sc.cache.connectivities
 edge_rows = np.repeat(np.arange(conn.shape[0]), np.diff(conn.indptr))
 cross_edge = batch[edge_rows] != batch[conn.indices]
 

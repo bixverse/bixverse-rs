@@ -2,18 +2,17 @@
 //! `rs_bonsai_layout`.
 //!
 //! Sanity, the tree search and the layout live in
-//! `bixverse_sc::sc_analysis::bonsai` and `bixverse_sc::mc_analysis::bonsai_mc`;
-//! this only moves buffers. Every cell, gene and node index is 0-based, and
+//! `bixverse_sc::sc_analysis::bonsai`, meta cells going through the same
+//! driver as an `InMemoryCounts`; this only moves buffers. Every cell, gene and node index is 0-based, and
 //! the root's parent is `-1`.
 
-use bixverse_sc::mc_analysis::bonsai_mc::sanity_bonsai_mc;
 use bixverse_sc::prelude::{ParallelSparseReader, parse_verbosity_level};
 use bixverse_sc::sc_analysis::bonsai::{
     BonsaiScParams, NO_NODE, bonsai_layout as layout_rs, parse_bonsai_layout, sanity_bonsai_sc,
 };
 use numpy::{IntoPyArray, PyReadonlyArray1};
 use py_common::convert::CSlice;
-use py_common::convert::{csr_from_parts, from_py, index_vec};
+use py_common::convert::{from_py, index_vec, mc_counts};
 use py_common::error::BvErr;
 use py_common::results::{bonsai_dict, parents_out};
 use pyo3::exceptions::PyValueError;
@@ -83,9 +82,10 @@ pub fn sc_bonsai<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - `float32` summed raw counts of the CSR
-/// * `indices` - `uint32` gene indices
-/// * `indptr` - `int64` row pointers
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
+/// * `indices` - CSR column indices
+/// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
 /// * `gene_indices` - 0-based candidate genes
 /// * `params` - `to_rust(BonsaiParams)`
@@ -95,11 +95,12 @@ pub fn sc_bonsai<'py>(
 ///
 /// See `bonsai_dict`, the meta cells as the leaves in their row order.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, gene_indices, params, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, gene_indices, params, verbose = 1))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_bonsai<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -109,9 +110,19 @@ pub fn mc_bonsai<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let params: BonsaiScParams = from_py(params, "Bonsai params")?;
     let genes = index_vec(&gene_indices)?;
-    let counts = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let cells: Vec<usize> = (0..shape.0).collect();
     let res = py
-        .detach(|| sanity_bonsai_mc(&counts, &genes, &params, parse_verbosity_level(verbose)))
+        .detach(|| {
+            sanity_bonsai_sc(
+                &counts.genes(),
+                &counts.cells(),
+                &cells,
+                &genes,
+                &params,
+                parse_verbosity_level(verbose),
+            )
+        })
         .map_err(BvErr::from)?;
     bonsai_dict(py, res)
 }

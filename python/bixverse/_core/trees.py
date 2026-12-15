@@ -31,7 +31,7 @@ import polars as pl
 from beartype import beartype
 
 from bixverse import _bixverse
-from bixverse._core.metacells import MetaCells, csr_args
+from bixverse._core.metacells import MetaCells, mc_args
 from bixverse._core.repr import compact_repr
 from bixverse._core.single_cells import SingleCells, check_rna_counts
 from bixverse._validate import Verbose
@@ -295,10 +295,7 @@ def _bonsai(
 
     started = time.perf_counter()
     if isinstance(sc, MetaCells):
-        data, indices, indptr, shape = csr_args(sc.raw)
-        res = ext.mc_bonsai(
-            data, indices, indptr, shape, genes_in, to_rust(params), verbose
-        )
+        res = ext.mc_bonsai(*mc_args(sc), genes_in, to_rust(params), verbose)
     else:
         res = ext.sc_bonsai(
             str(sc.genes_path),

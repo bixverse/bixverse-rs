@@ -31,6 +31,17 @@ and for every embedding with the spectral init (`bv.embed.umap`, `densmap`,
   it, so its norms drop instead of widening to f32. A norm one f16 step off
   its recompute drops too, so such entries move by that step.
 
+**Changed**
+
+- Meta cell methods run the single-cell implementations over the in-memory
+  counts. Meta cell norms can move by an ulp, `bv.pathways.aucell` and
+  `ucell` on `MetaCells` rank the normalised rather than the raw counts, and
+  meta cell `scenic_grn` with `correlated` batching keeps each batch within
+  a gene cluster, so its importances differ at the same seed.
+- The `mc_*` extension functions take the raw and normalised layers
+  (`raw, norm, indices, indptr, shape`); `mc_hvg`, `mc_pca` and
+  `mc_scenic_grn` take cell or gene indices instead of a subset matrix.
+
 ## 0.5.1
 
 Builds against the `bixverse-rs` workspace at 0.14.0.

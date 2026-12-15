@@ -32,13 +32,8 @@ pub struct SignatureGenes {
 /// implicit zeros. Zeros contribute nothing to either sum, so dividing the sums
 /// over the stored values by `total_genes` is exactly that.
 ///
-/// Both accumulate in one pass. Splitting them costs a second `f16` decode of
-/// every stored value, which is what the loop is bound by, so fusing them
-/// halves the per-cell statistics. The accumulators are `f64` to match
-/// [`crate::mc_analysis::vision_mc`]; on this path that buys no
-/// accuracy, since the `f16` storage of `data_norm` already sets the floor an
-/// order of magnitude above the accumulation error, and it costs about one per
-/// cent.
+/// Both accumulate in one pass, in `f64`, so the per-cell statistics walk the
+/// stored values once.
 ///
 /// ### Params
 ///

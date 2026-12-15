@@ -2329,7 +2329,7 @@ pub fn get_hvg_scran_batch_aware_streaming<S: SingleCellReading>(
 /// ### Returns
 ///
 /// The statistics of `params.method`.
-fn hvg_on_reader<S: SingleCellReading>(
+pub fn hvg_on_reader<S: SingleCellReading>(
     reader: &S,
     cell_set: &[usize],
     params: &HvgParams,

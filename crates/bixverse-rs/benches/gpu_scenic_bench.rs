@@ -5,8 +5,8 @@
 //! - **kernel**: single 64-target batch, low-level `fit_multi_trees_sparse`
 //!   / `fit_multi_trees_gpu`. Per-batch kernel throughput. Regression guard
 //!   for cross-batch amortisation work: this number should not get worse.
-//! - **end_to_end**: multi-batch workload via `run_scenic_grn_in_memory`
-//!   / `run_scenic_grn_in_memory_gpu`, ~4000 targets in ~63 batches. Exposes
+//! - **end_to_end**: multi-batch workload via `run_scenic_grn` /
+//!   `run_scenic_grn_gpu` over in-memory counts, ~4000 targets in ~63 batches. Exposes
 //!   CPU's rayon batch fan-out (rayon `into_par_iter` over batches, one
 //!   `fit_multi_trees_sparse` per task) versus GPU's strictly sequential
 //!   `for batch in ...` loop with per-batch feature re-upload, `WaveState`
@@ -36,14 +36,15 @@ use rand::prelude::*;
 use rand::rngs::SmallRng;
 
 use bixverse_rs::gpu::sc_gpu::scenic_gpu::{
-    ScenicGpuParams, fit_multi_trees_gpu, run_scenic_grn_in_memory_gpu,
+    ScenicGpuParams, fit_multi_trees_gpu, run_scenic_grn_gpu,
 };
 use bixverse_rs::prelude::*;
-use bixverse_rs::single_cell::mc_analysis::scenic_metacells::run_scenic_grn_in_memory;
+use bixverse_rs::single_cell::sc_analysis::scenic::run_scenic_grn;
 use bixverse_rs::single_cell::sc_analysis::scenic::{
     ExtraTreesConfig, RandomForestConfig, RegressionLearner, ScenicParams, TreeRegressorConfig,
     fit_multi_trees_sparse,
 };
+use bixverse_rs::single_cell::sc_data::store::in_memory::InMemoryCounts;
 use bixverse_rs::single_cell::sc_utils::utils_tree::QuantisedStore;
 
 ////////////
@@ -465,9 +466,21 @@ fn single_shot<F: FnOnce()>(f: F) -> f32 {
 /// * `id` - Row label
 fn run_e2e_cpu(csc: &CompressedSparseData2<u16, f32>, params: &ScenicParams, id: &str) {
     println!("  {id}: running (CPU)...");
+    let counts = InMemoryCounts::from_sparse(csc, None).expect("in-memory counts");
+    let cells: Vec<usize> = (0..csc.shape.0).collect();
+    let genes: Vec<usize> = (0..csc.shape.1).collect();
+    let tf_indices: Vec<usize> = (0..N_TFS_E2E).collect();
     let t = single_shot(|| {
-        let tf_indices: Vec<usize> = (0..N_TFS_E2E).collect();
-        run_scenic_grn_in_memory(csc, &tf_indices, params, SEED, 0).expect("CPU e2e fit failed");
+        run_scenic_grn(
+            &counts.genes(),
+            &cells,
+            &genes,
+            &tf_indices,
+            params,
+            SEED,
+            0,
+        )
+        .expect("CPU e2e fit failed");
     });
     println!("  {id}: {t:.2}s");
 }
@@ -490,10 +503,15 @@ fn run_e2e_gpu(
         wave_byte_budget: BENCH_WAVE_BUDGET,
     };
     println!("  {id}: running (GPU)...");
+    let counts = InMemoryCounts::from_sparse(csc, None).expect("in-memory counts");
+    let cells: Vec<usize> = (0..csc.shape.0).collect();
+    let genes: Vec<usize> = (0..csc.shape.1).collect();
+    let tf_indices: Vec<usize> = (0..N_TFS_E2E).collect();
     let t = single_shot(|| {
-        let tf_indices: Vec<usize> = (0..N_TFS_E2E).collect();
-        run_scenic_grn_in_memory_gpu::<_>(
-            csc,
+        run_scenic_grn_gpu(
+            &counts.genes(),
+            &cells,
+            &genes,
             &tf_indices,
             params,
             &gpu_params,

@@ -15,10 +15,10 @@ use faer::{Mat, MatRef};
 
 use bixverse_rs::core::math::vector_helpers::pearson_correlation;
 use bixverse_rs::prelude::*;
-use bixverse_rs::single_cell::mc_analysis::dialogue_mc::dialogue_metacells;
 use bixverse_rs::single_cell::sc_analysis::dialogue::{
     DialogueParams, DialogueResult, PmdParams, dialogue_run,
 };
+use bixverse_rs::single_cell::sc_data::store::in_memory::InMemoryCounts;
 use bixverse_rs::single_cell::sc_data::store::writer::CellGeneSparseWriter;
 use bixverse_rs::single_cell::sc_data::synthetic::{
     DialogueSyntheticData, DialogueSyntheticParams, create_dialogue_synthetic_data,
@@ -126,8 +126,10 @@ fn params(n_permutations: usize) -> DialogueParams {
 fn run(data: &DialogueSyntheticData, n_permutations: usize) -> DialogueResult {
     let feature_refs: Vec<MatRef<f64>> = data.features.iter().map(|m| m.as_ref()).collect();
     let genes: Vec<usize> = (0..N_GENES).collect();
-    dialogue_metacells(
-        &data.matrix,
+    dialogue_run(
+        &InMemoryCounts::from_sparse(&data.matrix, None)
+            .unwrap()
+            .genes(),
         &data.cell_type_indices,
         &feature_refs,
         &data.sample_ids,
@@ -459,7 +461,7 @@ fn test_dialogue_is_deterministic() {
     assert_eq!(a.verdicts.len(), b.verdicts.len());
 }
 
-/// The metacell shim and the streaming path must agree exactly.
+/// The in-memory path and the streaming path must agree exactly.
 ///
 /// This is what keeps the shim from drifting into a second implementation. Both
 /// go through the same core; if this ever fails, one of them has grown a
@@ -538,8 +540,10 @@ fn test_dialogue_rejects_malformed_input() {
 
     // One cell type is not enough to correlate anything against.
     let single: Vec<Vec<usize>> = vec![data.cell_type_indices[0].clone()];
-    let err = dialogue_metacells(
-        &data.matrix,
+    let err = dialogue_run(
+        &InMemoryCounts::from_sparse(&data.matrix, None)
+            .unwrap()
+            .genes(),
         &single,
         &feature_refs[..1],
         &data.sample_ids,
@@ -557,8 +561,10 @@ fn test_dialogue_rejects_malformed_input() {
     let short = Mat::<f64>::zeros(3, N_FEATURES);
     let mismatched: Vec<MatRef<f64>> = vec![short.as_ref(), feature_refs[1], feature_refs[2]];
     assert!(
-        dialogue_metacells(
-            &data.matrix,
+        dialogue_run(
+            &InMemoryCounts::from_sparse(&data.matrix, None)
+                .unwrap()
+                .genes(),
             &data.cell_type_indices,
             &mismatched,
             &data.sample_ids,
@@ -592,8 +598,10 @@ fn test_dialogue_rejects_malformed_input() {
         .collect();
     let wide_refs: Vec<MatRef<f64>> = wide_features.iter().map(|m| m.as_ref()).collect();
     assert!(
-        dialogue_metacells(
-            &data.matrix,
+        dialogue_run(
+            &InMemoryCounts::from_sparse(&data.matrix, None)
+                .unwrap()
+                .genes(),
             &out_of_range,
             &wide_refs,
             &padded_sample_ids,

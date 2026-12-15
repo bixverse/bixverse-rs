@@ -4,9 +4,11 @@
 //! `rs_mc_pca`, `rs_mc_fit_residuals`, `rs_mc_residual_variance` and
 //! `rs_mc_pca_residuals`.
 //!
-//! The generators and the in-memory residual stages live in `bixverse-sc`;
-//! this only moves buffers. Every index is 0-based. A meta cell matrix
-//! crosses as its CSR parts, `indptr` as `int64`.
+//! The generators live in `bixverse-sc`; the processing stages run the
+//! single-cell drivers over the meta cells as an `InMemoryCounts`, borrowed
+//! from NumPy without a copy. Every index is 0-based. A meta cell matrix
+//! crosses as its raw and normalised values over one CSR structure, `indptr`
+//! as `int64`.
 
 use bixverse_sc::mc_analysis::metacell_density::{
     DensityRegion, compute_compactness, compute_diffusion_density, compute_separation,
@@ -18,11 +20,10 @@ use bixverse_sc::mc_generation::hdwgcna_meta_cells::BootstrappedMetaCellParams;
 use bixverse_sc::mc_generation::metacells2::{DacParams, MetacellsParams};
 use bixverse_sc::mc_generation::seacells::SEACellsParams;
 use bixverse_sc::mc_generation::super_cells::SuperCellParams;
-use bixverse_sc::mc_processing::hvg_pca::{hvg_on_metacells, pca_on_metacells};
 use bixverse_sc::prelude::KnnParams;
 use bixverse_sc::sc_processing::analytic_pearson::model::AprParams;
-use bixverse_sc::sc_processing::hvg::HvgParams;
-use bixverse_sc::sc_processing::pca::SingleCellPcaParams;
+use bixverse_sc::sc_processing::hvg::{HvgParams, hvg_on_reader};
+use bixverse_sc::sc_processing::pca::{SingleCellPcaParams, pca_on_sc};
 use bixverse_sc::sc_processing::residual_fit::{
     ResidualParams, fit_residuals_in_memory, pca_residuals_in_memory, residual_variance_in_memory,
 };
@@ -38,8 +39,8 @@ use pyo3::types::PyDict;
 
 use crate::pp::{PyResidualFit, stats_dict};
 use py_common::convert::CSlice;
-use py_common::convert::{csr_from_parts, knn_pair};
 use py_common::convert::{dist_rows, from_py, index_vec, knn_rows, mat_array, mat_view};
+use py_common::convert::{knn_pair, mc_counts};
 use py_common::error::BvErr;
 use py_common::results::{metacells_dict, seacells_dict};
 
@@ -443,46 +444,55 @@ pub fn metacell_separation<'py>(
 
 /// HVG statistics of a meta cell matrix
 ///
-/// The twin of `rs_mc_hvg`.
+/// The twin of `rs_mc_hvg`: [hvg_on_reader] over the meta cells, so `"vst"`
+/// reads the raw counts and the other methods the normalised ones.
 ///
 /// ### Params
 ///
-/// * `data` - CSR values: raw counts for `"vst"`, normalised otherwise
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
+/// * `cells` - 0-based meta cells to compute over
 /// * `params` - `to_rust(HvgParams)`, method other than `"residual"`
 ///
 /// ### Returns
 ///
 /// Column name to one value per gene, as `hvg` returns them.
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 pub fn mc_hvg<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
+    cells: PyReadonlyArray1<'py, u32>,
     params: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let params: HvgParams = from_py(params, "hvg params")?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let cells = index_vec(&cells)?;
     let res = py
-        .detach(|| hvg_on_metacells(&m, &params))
+        .detach(|| hvg_on_reader(&counts.genes(), &cells, &params, false, 0))
         .map_err(BvErr::from)?;
     stats_dict(py, vec![res], false)
 }
 
 /// PCA on a meta cell matrix
 ///
-/// The twin of `rs_mc_pca`.
+/// The twin of `rs_mc_pca`: [pca_on_sc] over the normalised meta cell counts.
 ///
 /// ### Params
 ///
-/// * `data` - CSR normalised values of the genes to use
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
-/// * `shape` - `(n_metacells, n_genes_used)`
+/// * `shape` - `(n_metacells, n_genes)`
+/// * `gene_indices` - 0-based genes to use
 /// * `no_pcs` - Number of components
 /// * `params` - `to_rust(PcaParams)`
 /// * `clr_offsets` - Per meta cell offsets over the full gene panel; needed
@@ -493,28 +503,46 @@ pub fn mc_hvg<'py>(
 ///
 /// `(scores, loadings, singular_values)`, `float32`.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, no_pcs, params, clr_offsets, seed))]
+#[pyo3(signature = (
+    raw, norm, indices, indptr, shape, gene_indices, no_pcs, params, clr_offsets, seed
+))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_pca<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
+    gene_indices: PyReadonlyArray1<'py, u32>,
     no_pcs: usize,
     params: &Bound<'py, PyAny>,
     clr_offsets: Option<PyReadonlyArray1<'py, f64>>,
     seed: usize,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let params: SingleCellPcaParams = from_py(params, "pca params")?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x)?;
-    let offsets = match (params.clr, clr_offsets) {
-        (true, Some(o)) => Some(o.c_slice()?.to_vec()),
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let genes = index_vec(&gene_indices)?;
+    let cells: Vec<usize> = (0..shape.0).collect();
+    let offsets = match (params.clr, &clr_offsets) {
+        (true, Some(o)) => Some(o.c_slice()?),
         (true, None) => return Err(PyValueError::new_err("clr needs clr_offsets")),
         (false, _) => None,
     };
-    let (scores, loadings, s) = py
-        .detach(|| pca_on_metacells(&m, no_pcs, &params, offsets.as_deref(), seed))
+    let (scores, loadings, s, _) = py
+        .detach(|| {
+            pca_on_sc(
+                &counts.genes(),
+                &cells,
+                &genes,
+                no_pcs,
+                &params,
+                offsets,
+                seed,
+                false,
+                0,
+            )
+        })
         .map_err(BvErr::from)?;
     Ok((
         mat_array(py, &scores)?,
@@ -529,7 +557,8 @@ pub fn mc_pca<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -545,13 +574,14 @@ pub fn mc_pca<'py>(
 /// The [PyResidualFit], its cells `0..n_metacells`.
 #[pyfunction]
 #[pyo3(signature = (
-    data, indices, indptr, shape, method, group_of_cell, covariates, params, seed = 42,
-    verbose = 1
+    raw, norm, indices, indptr, shape, method, group_of_cell, covariates, params,
+    seed = 42, verbose = 1
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_fit_residuals(
     py: Python<'_>,
-    data: PyReadonlyArray1<'_, f32>,
+    raw: PyReadonlyArray1<'_, f32>,
+    norm: PyReadonlyArray1<'_, f32>,
     indices: PyReadonlyArray1<'_, u32>,
     indptr: PyReadonlyArray1<'_, i64>,
     shape: (usize, usize),
@@ -571,7 +601,7 @@ pub fn mc_fit_residuals(
             )));
         }
     };
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
     let groups: Option<Vec<u32>> = group_of_cell
         .map(|g| g.c_slice().map(<[u32]>::to_vec))
         .transpose()?;
@@ -583,7 +613,7 @@ pub fn mc_fit_residuals(
         .detach(|| {
             let covariates = SctCovariates::from_columns(&columns)?;
             fit_residuals_in_memory(
-                &m,
+                &counts,
                 groups.as_deref(),
                 covariates,
                 params,
@@ -601,7 +631,8 @@ pub fn mc_fit_residuals(
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -613,11 +644,12 @@ pub fn mc_fit_residuals(
 ///
 /// `(genes, variance, hvg)`, as `residual_variance`.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, fit, n_hvg, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, fit, n_hvg, verbose = 1))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_residual_variance<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -625,10 +657,10 @@ pub fn mc_residual_variance<'py>(
     n_hvg: usize,
     verbose: usize,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
     let opts = mc_opts(SctStreamOpts::default().seed, verbose);
     let res = py
-        .detach(|| residual_variance_in_memory(&m, &fit.inner, n_hvg, opts))
+        .detach(|| residual_variance_in_memory(&counts, &fit.inner, n_hvg, opts))
         .map_err(BvErr::from)?;
     let (n_genes, n_groups) = (res.genes.len(), res.variance.len());
     let flat: Vec<f64> = (0..n_genes)
@@ -651,7 +683,8 @@ pub fn mc_residual_variance<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -667,12 +700,13 @@ pub fn mc_residual_variance<'py>(
 /// `(scores, loadings, singular_values)`, `float32`.
 #[pyfunction]
 #[pyo3(signature = (
-    data, indices, indptr, shape, fit, gene_indices, no_pcs, params, seed, verbose = 1
+    raw, norm, indices, indptr, shape, fit, gene_indices, no_pcs, params, seed, verbose = 1
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_pca_residuals<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -684,10 +718,12 @@ pub fn mc_pca_residuals<'py>(
     verbose: usize,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let params: SingleCellPcaParams = from_py(params, "pca params")?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
     let genes = index_vec(&gene_indices)?;
     let (scores, loadings, s) = py
-        .detach(|| pca_residuals_in_memory(&m, &fit.inner, &genes, no_pcs, &params, seed, verbose))
+        .detach(|| {
+            pca_residuals_in_memory(&counts, &fit.inner, &genes, no_pcs, &params, seed, verbose)
+        })
         .map_err(BvErr::from)?;
     Ok((
         mat_array(py, &scores)?,

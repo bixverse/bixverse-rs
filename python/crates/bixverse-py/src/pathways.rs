@@ -8,22 +8,15 @@
 //! score smoothing, which have no R twin yet.
 //!
 //! The numerics live in `bixverse-sc` and `bixverse-methods`; this only moves
-//! buffers. Every index is 0-based. A meta cell matrix crosses as its CSR
-//! parts, see [crate::metacells::csr_from_parts]. Scores the crates keep in
-//! `f32` widen to `float64` on the way out, as R's do.
+//! buffers. Every index is 0-based. A meta cell matrix crosses as its raw and
+//! normalised values over one CSR structure and runs the single-cell drivers
+//! as an `InMemoryCounts`, see [py_common::convert::mc_counts]. Scores the
+//! crates keep in `f32` widen to `float64` on the way out, as R's do.
 
 use bixverse_methods::enrichment::lm_activity::{
     FeatureSetWeights, LmActivityParams, LmActivityRes,
 };
 use bixverse_methods::methods::cis_target::{cistarget_gene_sets, parse_rcc_type};
-use bixverse_sc::mc_analysis::aucell::{
-    calculate_aucell_metacells, calculate_aucell_signed_metacells,
-};
-use bixverse_sc::mc_analysis::hotspot_mc::{hotspot_autocor_metacells, hotspot_gene_cor_metacells};
-use bixverse_sc::mc_analysis::lm_activity_mc::calculate_lm_activity_metacells;
-use bixverse_sc::mc_analysis::metrics::pairwise_gene_correlations_in_memory;
-use bixverse_sc::mc_analysis::scenic_metacells::run_scenic_grn_in_memory;
-use bixverse_sc::mc_analysis::vision_mc::calculate_vision_metacells;
 use bixverse_sc::prelude::{KnnParams, ScErrors};
 use bixverse_sc::sc_analysis::dge_pathway_scores::{
     AucellParams, calculate_aucell, calculate_aucell_signed, calculate_aucell_streaming,
@@ -40,7 +33,7 @@ use bixverse_sc::sc_analysis::scenic::{
     run_scenic_grn_streaming, scenic_gene_filter, top_k_links,
 };
 use bixverse_sc::sc_analysis::ucell::{
-    UcellParams, UcellSignature, calculate_ucell, calculate_ucell_in_memory, smooth_scores_knn,
+    UcellParams, UcellSignature, calculate_ucell, smooth_scores_knn,
 };
 use bixverse_sc::sc_analysis::vision::{
     SignatureGenes, VisionAutocorRes, calculate_vision, calculate_vision_streaming,
@@ -53,8 +46,7 @@ use faer::{Mat, MatRef};
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use py_common::convert::CSlice;
 use py_common::convert::{
-    csr_from_parts, f64_array, flat_array, from_py, index_vec, knn_pair, mat_f64, mat_view,
-    u32_array,
+    f64_array, flat_array, from_py, index_vec, knn_pair, mat_f64, mat_view, mc_counts, u32_array,
 };
 use py_common::error::BvErr;
 use pyo3::exceptions::PyValueError;
@@ -471,12 +463,12 @@ pub fn aucell<'py>(
 
 /// AUCell scores over meta cells
 ///
-/// The twin of `rs_mc_aucell`; the raw counts, truncated to integers as R
-/// hands them over.
+/// The twin of `rs_mc_aucell`; ranks the normalised counts.
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -488,11 +480,12 @@ pub fn aucell<'py>(
 ///
 /// `(n_metacells, n_sets)` `float64` scores.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, gene_sets, params, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, gene_sets, params, verbose = 1))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_aucell<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -502,9 +495,10 @@ pub fn mc_aucell<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let params: AucellParams = from_py(params, "AUCell params")?;
     let sets = index_sets(&gene_sets)?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let all: Vec<usize> = (0..shape.0).collect();
     let res = py
-        .detach(|| calculate_aucell_metacells(&m, &sets, Some(params), verbose))
+        .detach(|| calculate_aucell(&counts.cells(), &sets, &all, Some(params), verbose))
         .map_err(BvErr::from)?;
     by_set_array(py, &res)
 }
@@ -550,7 +544,8 @@ pub fn aucell_signed<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -562,11 +557,12 @@ pub fn aucell_signed<'py>(
 ///
 /// `(n_metacells, n_signatures)` `float64` scores.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, sigs, params, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, sigs, params, verbose = 1))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_aucell_signed<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -576,9 +572,12 @@ pub fn mc_aucell_signed<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let params: AucellParams = from_py(params, "AUCell params")?;
     let sigs = signatures(&sigs)?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let all: Vec<usize> = (0..shape.0).collect();
     let res = py
-        .detach(|| calculate_aucell_signed_metacells(&m, &sigs, Some(params), verbose))
+        .detach(|| {
+            calculate_aucell_signed(&counts.cells(), &sigs, &all, Some(params), false, verbose)
+        })
         .map_err(BvErr::from)?;
     by_set_array(py, &res)
 }
@@ -627,7 +626,8 @@ pub fn ucell<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -640,11 +640,12 @@ pub fn ucell<'py>(
 ///
 /// `(n_metacells, n_signatures)` `float64` scores.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, sigs, params, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, sigs, params, verbose = 1))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_ucell<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -654,9 +655,10 @@ pub fn mc_ucell<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let params: UcellParams = from_py(params, "UCell params")?;
     let sigs = ucell_signatures(&sigs)?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let all: Vec<usize> = (0..shape.0).collect();
     let res = py
-        .detach(|| calculate_ucell_in_memory(&m, &sigs, Some(params), verbose))
+        .detach(|| calculate_ucell(&counts.cells(), &sigs, &all, Some(params), false, verbose))
         .map_err(BvErr::from)?;
     by_set_array(py, &res)
 }
@@ -778,7 +780,8 @@ pub fn vision<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR normalised counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -789,10 +792,12 @@ pub fn vision<'py>(
 ///
 /// `(n_metacells, n_signatures)` `float64` scores.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, sigs, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, sigs, verbose = 1))]
+#[allow(clippy::too_many_arguments)]
 pub fn mc_vision<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -800,9 +805,10 @@ pub fn mc_vision<'py>(
     verbose: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let sigs = signatures(&sigs)?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let all: Vec<usize> = (0..shape.0).collect();
     let res = py
-        .detach(|| calculate_vision_metacells(&m, &sigs, verbose))
+        .detach(|| calculate_vision(&counts.cells(), &sigs, &all, verbose))
         .map_err(BvErr::from)?;
     by_cell_array(py, &res, sigs.len())
 }
@@ -895,7 +901,8 @@ pub fn vision_autocor<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR normalised counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -914,13 +921,14 @@ pub fn vision_autocor<'py>(
 /// See [vision_autocor_dict].
 #[pyfunction]
 #[pyo3(signature = (
-    data, indices, indptr, shape, sigs, random_sigs, cluster_membership, embd, knn_indices,
+    raw, norm, indices, indptr, shape, sigs, random_sigs, cluster_membership, embd, knn_indices,
     knn_dist, params, seed = 42, verbose = 1
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_vision_autocor<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -946,7 +954,8 @@ pub fn mc_vision_autocor<'py>(
             "the embedding needs one row per meta cell",
         ));
     }
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let all: Vec<usize> = (0..shape.0).collect();
     let knn = resolve_knn(
         py,
         &embd,
@@ -959,7 +968,7 @@ pub fn mc_vision_autocor<'py>(
     let v = verbose;
     let res = py
         .detach(|| {
-            let score = |s: &[SignatureGenes]| calculate_vision_metacells(&m, s, v);
+            let score = |s: &[SignatureGenes]| calculate_vision(&counts.cells(), s, &all, v);
             vision_with_autocorrelation(score, &sigs, &random, &membership, knn, v)
         })
         .map_err(BvErr::from)?;
@@ -1011,7 +1020,8 @@ pub fn lm_activity<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR normalised counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -1023,11 +1033,12 @@ pub fn lm_activity<'py>(
 ///
 /// See [lm_dict].
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, net, params, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, net, params, verbose = 1))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_lm_activity<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -1037,9 +1048,10 @@ pub fn mc_lm_activity<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let params: LmActivityParams = from_py(params, "lm activity params")?;
     let net = feature_sets(&net, shape.1)?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let all: Vec<usize> = (0..shape.0).collect();
     let res = py
-        .detach(|| calculate_lm_activity_metacells(&m, &net, Some(params), verbose))
+        .detach(|| calculate_lm_activity(&counts.cells(), &net, &all, Some(params), verbose))
         .map_err(BvErr::from)?;
     lm_dict(py, res)
 }
@@ -1223,12 +1235,12 @@ pub fn hotspot_gene_cor<'py>(
 
 /// HotSpot gene autocorrelation over meta cells
 ///
-/// The twin of `rs_mc_hotspot_autocor`; the raw counts, truncated to integers
-/// as R hands them over.
+/// The twin of `rs_mc_hotspot_autocor`; models the raw counts.
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -1247,13 +1259,14 @@ pub fn hotspot_gene_cor<'py>(
 /// See [hotspot_gene_dict].
 #[pyfunction]
 #[pyo3(signature = (
-    data, indices, indptr, shape, embd, knn_indices, knn_dist, params, cells_to_keep,
+    raw, norm, indices, indptr, shape, embd, knn_indices, knn_dist, params, cells_to_keep,
     genes_to_use, seed = 42, verbose = 1
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_hotspot_autocor<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -1283,20 +1296,29 @@ pub fn mc_hotspot_autocor<'py>(
         seed,
         verbose > 0,
     )?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
     let res = py
-        .detach(|| hotspot_autocor_metacells(&m, &knn, &dist, &cells, &genes, &params, verbose))
+        .detach(|| {
+            let (g, c) = (counts.genes(), counts.cells());
+            Hotspot::new(&g, &c, &cells, &knn, &dist, Some(params.graph_params))?.compute_all_genes(
+                &genes,
+                &params.model,
+                params.normalise,
+                verbose,
+            )
+        })
         .map_err(BvErr::from)?;
     hotspot_gene_dict(py, res)
 }
 
 /// HotSpot pairwise local correlations over meta cells
 ///
-/// The twin of `rs_mc_hotspot_gene_cor`; the raw counts.
+/// The twin of `rs_mc_hotspot_gene_cor`; models the raw counts.
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -1315,13 +1337,14 @@ pub fn mc_hotspot_autocor<'py>(
 /// See [hotspot_pair_dict].
 #[pyfunction]
 #[pyo3(signature = (
-    data, indices, indptr, shape, embd, knn_indices, knn_dist, params, cells_to_keep,
+    raw, norm, indices, indptr, shape, embd, knn_indices, knn_dist, params, cells_to_keep,
     genes_to_use, seed = 42, verbose = 1
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_hotspot_gene_cor<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -1351,9 +1374,16 @@ pub fn mc_hotspot_gene_cor<'py>(
         seed,
         verbose > 0,
     )?;
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
     let res = py
-        .detach(|| hotspot_gene_cor_metacells(&m, &knn, &dist, &cells, &genes, &params, verbose))
+        .detach(|| {
+            let (g, c) = (counts.genes(), counts.cells());
+            Hotspot::new(&g, &c, &cells, &knn, &dist, Some(params.graph_params))?.compute_gene_cor(
+                &genes,
+                &params.model,
+                verbose,
+            )
+        })
         .map_err(BvErr::from)?;
     hotspot_pair_dict(py, res)
 }
@@ -1478,44 +1508,64 @@ pub fn scenic_grn<'py>(
 
 /// SCENIC GRN inference over meta cells
 ///
-/// The twin of `rs_mc_scenic`; the raw counts of the target genes, truncated
-/// to integers as R hands them over.
+/// The twin of `rs_mc_scenic`: [run_scenic_grn] over the meta cells. The
+/// learners fit the `norm` layer, so pass the raw counts there to fit on them,
+/// as R does for meta cells.
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts, columns the target genes
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR layer the learners fit, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
-/// * `shape` - `(n_metacells, n_targets)`
-/// * `tf_indices` - 0-based TF columns of the matrix
+/// * `shape` - `(n_metacells, n_genes)`
+/// * `cell_indices` - 0-based meta cells
+/// * `gene_indices` - 0-based target genes
+/// * `tf_indices` - 0-based TF genes
 /// * `params` - `to_rust(ScenicParams)`
 /// * `seed` - Seed for the learners
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
 ///
-/// `(n_targets, n_tfs)` `float64` importances.
+/// `(n_targets, n_tfs)` `float64` importances, rows in `gene_indices` order.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, tf_indices, params, seed = 42, verbose = 1))]
+#[pyo3(signature = (
+    raw, norm, indices, indptr, shape, cell_indices, gene_indices, tf_indices, params,
+    seed = 42, verbose = 1
+))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_scenic_grn<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
+    cell_indices: PyReadonlyArray1<'py, u32>,
+    gene_indices: PyReadonlyArray1<'py, u32>,
     tf_indices: PyReadonlyArray1<'py, u32>,
     params: &Bound<'py, PyAny>,
     seed: usize,
     verbose: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let params: ScenicParams = from_py(params, "SCENIC params")?;
+    let cells = index_vec(&cell_indices)?;
+    let genes = index_vec(&gene_indices)?;
     let tfs = index_vec(&tf_indices)?;
-    // by design, as in R: the meta cell raw counts go into both layers, so the
-    // regressors (which read `data_2`) fit on raw rather than normalised counts
-    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
     let res = py
-        .detach(|| run_scenic_grn_in_memory(&m, &tfs, &params, seed, verbose))
+        .detach(|| {
+            run_scenic_grn(
+                &counts.genes(),
+                &cells,
+                &genes,
+                &tfs,
+                &params,
+                seed,
+                verbose,
+            )
+        })
         .map_err(BvErr::from)?;
     mat_f64(py, &res)
 }
@@ -1619,7 +1669,8 @@ pub fn pairwise_gene_cors<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR normalised counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -1632,11 +1683,12 @@ pub fn pairwise_gene_cors<'py>(
 ///
 /// One `float64` correlation per pair.
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, genes_1, genes_2, spearman, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, genes_1, genes_2, spearman, verbose = 1))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_pairwise_gene_cors<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -1651,9 +1703,10 @@ pub fn mc_pairwise_gene_cors<'py>(
             "genes_1 and genes_2 need the same length",
         ));
     }
-    let csc = csr_from_parts((&data, &indices, &indptr, shape), |x| x)?.transform();
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let all: Vec<usize> = (0..shape.0).collect();
     let res = py
-        .detach(|| pairwise_gene_correlations_in_memory(&csc, &g1, &g2, spearman, verbose))
+        .detach(|| pairwise_gene_correlations(&counts.genes(), &g1, &g2, &all, spearman, verbose))
         .map_err(BvErr::from)?;
     Ok(f64_array(py, &res))
 }

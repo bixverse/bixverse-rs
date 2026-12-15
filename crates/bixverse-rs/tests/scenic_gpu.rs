@@ -24,7 +24,6 @@ use rand::rngs::SmallRng;
 
 use bixverse_rs::gpu::sc_gpu::scenic_gpu::{
     ScenicGpuParams, fit_extra_trees_gpu_single, fit_multi_trees_gpu, run_scenic_grn_gpu,
-    run_scenic_grn_in_memory_gpu,
 };
 use bixverse_rs::prelude::*;
 use bixverse_rs::single_cell::sc_analysis::scenic::{
@@ -36,7 +35,6 @@ use bixverse_rs::single_cell::sc_utils::utils_tree::QuantisedStore;
 #[cfg(feature = "large-test")]
 use bixverse_rs::{
     gpu::sc_gpu::scenic_gpu::run_scenic_grn_streaming_gpu,
-    single_cell::mc_analysis::scenic_metacells::run_scenic_grn_in_memory,
     single_cell::sc_analysis::scenic::run_scenic_grn,
 };
 
@@ -1484,129 +1482,8 @@ fn test_run_scenic_grn_streaming_gpu_roundtrip() {
     );
 }
 
-/// Small in-memory CSC for the metacell round trip. Same design as the disk
-/// fixture: TF `t % RT_TFS` drives target `t`, so the top-TF-per-target signal
-/// is stable and the Pearson threshold clears in seconds.
-///
-/// ### Returns
-///
-/// A `RT_CELLS x RT_TOTAL_GENES` CSC matrix with raw u16 and f32 layers.
-fn build_synthetic_scenic_csc() -> CompressedSparseData2<u16, f32> {
-    let mut rng = SmallRng::seed_from_u64(0xC0FFEE);
-    let mut data: Vec<u16> = Vec::new();
-    let mut data_2: Vec<f32> = Vec::new();
-    let mut indices: Vec<usize> = Vec::new();
-    let mut indptr: Vec<usize> = vec![0];
-
-    // TF cell profiles, retained so target columns can be derived from them.
-    let mut tf_cell_vals: Vec<Vec<f32>> = vec![vec![0.0f32; RT_CELLS]; RT_TFS];
-    for tf in 0..RT_TFS {
-        for c in 0..RT_CELLS {
-            let v: f32 = rng.random_range(0.0..10.0);
-            if v > 0.5 {
-                indices.push(c);
-                data.push(v as u16);
-                data_2.push(v);
-                tf_cell_vals[tf][c] = v;
-            }
-        }
-        indptr.push(data.len());
-    }
-
-    for tg in 0..RT_TARGETS {
-        let driver_tf = tg % RT_TFS;
-        for c in 0..RT_CELLS {
-            let driver = tf_cell_vals[driver_tf][c];
-            let noise: f32 = rng.random_range(-1.0..1.0);
-            let v = (2.0 * driver + noise).max(0.0);
-            if v > 0.5 {
-                indices.push(c);
-                data.push(v as u16);
-                data_2.push(v);
-            }
-        }
-        indptr.push(data.len());
-    }
-
-    CompressedSparseData2 {
-        data,
-        indices: indices.index_cast(),
-        indptr: indptr.index_cast(),
-        cs_type: CompressedSparseFormat::Csc,
-        data_2: Some(data_2),
-        shape: (RT_CELLS, RT_TOTAL_GENES),
-    }
-}
-
-/// Same gate for the in-memory CSC path, comparing the target rows only.
-#[test]
-#[cfg(feature = "large-test")]
-// Heavy: 200 x 32 full in-memory pipeline, CPU and GPU.
-fn test_run_scenic_grn_in_memory_gpu_roundtrip() {
-    let Some(device) = try_device() else { return };
-
-    let csc = build_synthetic_scenic_csc();
-    let tf_indices: Vec<usize> = (0..RT_TFS).collect();
-
-    let params = scenic_params_for_roundtrip();
-
-    let cpu = run_scenic_grn_in_memory(&csc, &tf_indices, &params, 42, 0)
-        .expect("CPU run_scenic_grn_in_memory failed");
-
-    let gpu = run_scenic_grn_in_memory_gpu::<u16>(
-        &csc,
-        &tf_indices,
-        &params,
-        &ScenicGpuParams::default(),
-        42,
-        device.clone().into(),
-        0,
-    )
-    .expect("GPU run_scenic_grn_in_memory_gpu failed");
-
-    // CPU returns (n_total_genes, n_tfs), so restrict to the target rows.
-    let cpu_targets = cpu.as_ref().submatrix(RT_TFS, 0, RT_TARGETS, RT_TFS);
-    let gpu_targets = gpu.as_ref().submatrix(RT_TFS, 0, RT_TARGETS, RT_TFS);
-    let corrs = pearson_per_target(cpu_targets, gpu_targets);
-    let mean = corrs.iter().sum::<f32>() / corrs.len() as f32;
-    assert!(
-        mean >= 0.85,
-        "mean per-target Pearson {mean:.3} below 0.85 threshold: {corrs:?}"
-    );
-}
-
-/// Gradient boosting has no GPU learner: must error, not fall back.
-#[test]
-fn test_run_scenic_grn_in_memory_gpu_rejects_gbm() {
-    let Some(device) = try_device() else { return };
-
-    let csc = build_synthetic_scenic_csc();
-    let tf_indices: Vec<usize> = (0..RT_TFS).collect();
-
-    let mut params = scenic_params_for_roundtrip();
-    params.regression_learner =
-        RegressionLearner::GradientBoosting(GradientBoostingConfig::default());
-
-    let err = run_scenic_grn_in_memory_gpu::<u16>(
-        &csc,
-        &tf_indices,
-        &params,
-        &ScenicGpuParams::default(),
-        42,
-        device.clone().into(),
-        0,
-    )
-    .expect_err("expected GpuNotSupportedForLearner");
-
-    match err {
-        ScGpuErrors::GpuNotSupportedForLearner { learner } => {
-            assert_eq!(learner, "GradientBoosting");
-        }
-        other => panic!("unexpected error variant: {other:?}"),
-    }
-}
-
-/// The same rejection on the reader path, ahead of any I/O.
+/// Gradient boosting has no GPU learner: the reader path errors ahead of any
+/// I/O rather than falling back.
 #[test]
 fn test_run_scenic_grn_gpu_rejects_gbm() {
     let Some(device) = try_device() else { return };

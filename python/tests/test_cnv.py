@@ -218,13 +218,21 @@ def test_strip_version_only_touches_ensembl_ids():
 
 
 def test_infer_cnv_guards(sc):
-    kw = {"reference_key": "cell_type", "verbose": False}
+    key = "cell_type"
     with pytest.raises(ValueError, match="exactly one"):
-        bv.cnv.infer_cnv(sc, reference_groups=["T"], **kw)
+        bv.cnv.infer_cnv(sc, reference_key=key, reference_groups=["T"], verbose=False)
     with pytest.raises(ValueError, match="No kept cell"):
-        bv.cnv.infer_cnv(sc, reference_groups=["NK"], genes=_loci(), **kw)
+        bv.cnv.infer_cnv(
+            sc,
+            reference_key=key,
+            reference_groups=["NK"],
+            genes=_loci(),
+            verbose=False,
+        )
     with pytest.raises(ValueError, match="wrap a single one"):
-        bv.cnv.infer_cnv(sc, reference_groups="T", genes=_loci(), **kw)
+        bv.cnv.infer_cnv(
+            sc, reference_key=key, reference_groups="T", genes=_loci(), verbose=False
+        )
     with pytest.raises(ValueError, match="no column"):
         bv.cnv.infer_cnv(
             sc,

@@ -15,7 +15,6 @@
 #![cfg(feature = "single-cell")]
 
 use bixverse_rs::prelude::*;
-use bixverse_rs::single_cell::mc_analysis::nebula_mc::nebula_metacells;
 use bixverse_rs::single_cell::sc_analysis::nebula::{NebulaScParams, NebulaScRes, run_nebula};
 use bixverse_rs::single_cell::sc_data::store::in_memory::InMemoryCounts;
 
@@ -438,41 +437,32 @@ fn test_no_offset_uses_the_library_sizes() {
     assert_eq!(implicit.coefficients, explicit.coefficients);
 }
 
-/// The metacell shim only coerces the layout.
-///
-/// Feeding it the CSR twin exercises `as_csc`, which is the one thing the shim
-/// does beyond building a reader.
+/// The in-memory reader serves CSC and CSR alike, so a metacell matrix in
+/// either layout fits the same model.
 #[test]
-fn test_metacell_shim_accepts_either_orientation() {
+fn test_in_memory_either_orientation() {
     let f = build(SEED);
     let cells: Vec<usize> = (0..N_CELLS).collect();
     let genes: Vec<usize> = (0..N_GENES).collect();
 
-    let csc = nebula_metacells(
-        &f.matrix,
-        &cells,
-        &genes,
-        &f.subject_ids,
-        &f.design,
-        N_COEF,
-        Some(&f.offset),
-        &params(),
-        0,
-    )
-    .expect("nebula_metacells failed");
-
-    let csr = nebula_metacells(
-        &f.matrix.transform(),
-        &cells,
-        &genes,
-        &f.subject_ids,
-        &f.design,
-        N_COEF,
-        Some(&f.offset),
-        &params(),
-        0,
-    )
-    .expect("nebula_metacells failed");
+    let fit = |matrix: &CompressedSparseData2<u32, f32>| {
+        let counts = InMemoryCounts::from_sparse(matrix, None).expect("reader failed");
+        run_nebula(
+            &counts.genes(),
+            &counts.cells(),
+            &cells,
+            &genes,
+            &f.subject_ids,
+            &f.design,
+            N_COEF,
+            Some(&f.offset),
+            &params(),
+            0,
+        )
+        .expect("run_nebula failed")
+    };
+    let csc = fit(&f.matrix);
+    let csr = fit(&f.matrix.transform());
 
     assert_eq!(csc.gene_idx, csr.gene_idx);
     assert_eq!(csc.coefficients, csr.coefficients);

@@ -33,7 +33,7 @@ from beartype import beartype
 from bixverse import _bixverse
 from bixverse._core import db
 from bixverse._core.ingest import _prepare
-from bixverse._core.metacells import MetaCells, csr_args
+from bixverse._core.metacells import MetaCells, mc_args
 from bixverse._core.multimodal import Modality, modality_cache, require_fresh, stamp
 from bixverse._core.qc import _auto_streaming
 from bixverse._core.repr import compact_repr
@@ -376,7 +376,7 @@ def _find_hvg_mc(
     if params.method == "residual":
         fit = _fit_usable_mc(mc)
         _, _, hvg = _bixverse.mc_residual_variance(
-            *csr_args(mc.raw), fit.model, hvg_no, verbose
+            *mc_args(mc), fit.model, hvg_no, verbose
         )
         if verbose and fit.n_groups > 1:
             logger.info(
@@ -386,8 +386,8 @@ def _find_hvg_mc(
             )
         mc.hvg = hvg
         return
-    m = mc.raw if params.method == "vst" else mc.norm
-    res = _bixverse.mc_hvg(*csr_args(m), to_rust(params))
+    all_cells = np.arange(mc.n_cells, dtype=np.uint32)
+    res = _bixverse.mc_hvg(*mc_args(mc), all_cells, to_rust(params))
     mc.add_var(pl.DataFrame(res))
     mc.hvg = _top(res[HVG_RANK_COL[params.method]], hvg_no)
 
@@ -493,11 +493,12 @@ def get_hvg_data(
         "Use fit_residuals() followed by find_hvg().",
     )
     if isinstance(sc, MetaCells):
-        rows = None if cell_ids is None else sc.cell_indices(list(cell_ids))
-        layer = "raw" if params.method == "vst" else "norm"
-        res = _bixverse.mc_hvg(
-            *csr_args(sc.counts(cells=rows, layer=layer)), to_rust(params)
+        rows = (
+            np.arange(sc.n_cells)
+            if cell_ids is None
+            else sc.cell_indices(list(cell_ids))
         )
+        res = _bixverse.mc_hvg(*mc_args(sc), rows.astype(np.uint32), to_rust(params))
     else:
         cells = (
             sc.cells_to_keep if cell_ids is None else sc.cell_indices(list(cell_ids))
@@ -747,13 +748,14 @@ def _calculate_pca_mc(
                 selected.size,
             )
         scores, loadings, sv = _bixverse.mc_pca_residuals(
-            *csr_args(mc.raw), fit.model, genes, no_pcs, to_rust(params), seed, verbose
+            *mc_args(mc), fit.model, genes, no_pcs, to_rust(params), seed, verbose
         )
         _set_pca(mc, scores, loadings, sv[:no_pcs], genes, parents=("residuals",))
         return
     offsets = _clr_offsets(mc) if params.clr else None
     scores, loadings, sv = _bixverse.mc_pca(
-        *csr_args(mc.counts(genes=selected, layer="norm")),
+        *mc_args(mc),
+        selected.astype(np.uint32),
         no_pcs,
         to_rust(params),
         offsets,
@@ -952,7 +954,7 @@ def _fit_residuals_mc(
         groups, _ = _factor_codes(obs[group_column], group_column)
     covariates = _covariates(obs, covariate_columns, method)
     model = _bixverse.mc_fit_residuals(
-        *csr_args(mc.raw),
+        *mc_args(mc),
         method,
         groups,
         covariates,

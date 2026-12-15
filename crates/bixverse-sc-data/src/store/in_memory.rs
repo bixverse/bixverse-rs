@@ -9,14 +9,19 @@
 //! compressed axis slice it directly. Reads along the other axis transpose only
 //! the requested block: each run is binary searched to the span of the
 //! requested indices, so a contiguous batch of genes touches only its own
-//! entries, and no full transpose is ever held. One index at a time along the
-//! other axis (a `read_cell` loop over a gene-major matrix) pays that binary
-//! search per run on every call, so hand such callers the layout they read
-//! along.
+//! entries, and no full transpose is held. Each call pays a binary search per
+//! run, so many calls along the other axis are slow; hand such callers the
+//! layout they read along, or switch on
+//! [`InMemoryCounts::with_minor_cache`], which transposes the whole matrix on
+//! the first such read and keeps it, at the cost of roughly doubling its
+//! memory.
 //!
 //! [`InMemoryCounts::cells`] and [`InMemoryCounts::genes`] hand out the two
 //! views. Both are the same type and serve both kinds of read; they differ only
 //! in the orientation they report, which is what the drivers check.
+
+use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use indexmap::IndexSet;
 use num_traits::{FromPrimitive, ToPrimitive};
@@ -73,6 +78,10 @@ pub struct InMemoryCounts<'a, T = u32, I = u32> {
     /// Per-cell f32 totals, summed sequentially in gene order as the store
     /// does. Only filled for [`NormLayer::Derived`].
     norm_totals: Vec<f32>,
+    /// Keep the full minor-axis transpose after the first minor read.
+    cache_minor: bool,
+    /// The full minor-axis transpose, when `cache_minor` is set and built.
+    minor: OnceLock<MinorBlock>,
 }
 
 impl<'a, T, I> InMemoryCounts<'a, T, I>
@@ -169,12 +178,30 @@ where
             },
             library_sizes: Vec::new(),
             norm_totals: Vec::new(),
+            cache_minor: false,
+            minor: OnceLock::new(),
         };
         counts.library_sizes = counts.cell_library_sizes();
         if matches!(norm, NormLayer::Derived { .. }) {
             counts.norm_totals = counts.cell_norm_totals();
         }
         Ok(counts)
+    }
+
+    /// Keep the minor-axis transpose once built.
+    ///
+    /// The first read along the minor axis (genes of a CSR, cells of a CSC)
+    /// then transposes the whole matrix, both layers, and later reads along
+    /// it are slices. Costs 12 bytes per stored entry for the lifetime of the
+    /// counts, so use it for small matrices read along both axes, such as
+    /// meta cells, not for a full single-cell dataset.
+    ///
+    /// ### Returns
+    ///
+    /// The counts with the cache switched on.
+    pub fn with_minor_cache(mut self) -> Self {
+        self.cache_minor = true;
+        self
     }
 
     /// Cell-major view, for drivers that want the cell orientation.
@@ -327,6 +354,41 @@ where
             lo: self.indptr[run],
             hi: self.indptr[run + 1],
         })
+    }
+
+    /// The requested minor-axis runs: a slice of the cached transpose when
+    /// [`Self::with_minor_cache`] is on, else a block transposed for this call.
+    ///
+    /// ### Params
+    ///
+    /// * `wanted` - Minor-axis indices, any order, duplicates allowed
+    /// * `with_norm` - The normalised layer is needed as well
+    ///
+    /// ### Returns
+    ///
+    /// The runs, or [`ScDataErrors::ChunkIndexNotFound`] for an index past the
+    /// minor axis. An out-of-range request never builds the cache.
+    fn minor_runs(
+        &self,
+        wanted: &[usize],
+        with_norm: bool,
+    ) -> Result<Cow<'_, MinorBlock>, ScDataErrors> {
+        if !self.cache_minor {
+            return self.minor_block(wanted, with_norm).map(Cow::Owned);
+        }
+        if let Some(past) = wanted
+            .iter()
+            .copied()
+            .filter(|&m| m >= self.n_minor())
+            .max()
+        {
+            return Err(ScDataErrors::ChunkIndexNotFound(past));
+        }
+        Ok(Cow::Borrowed(self.minor.get_or_init(|| {
+            let all: Vec<usize> = (0..self.n_minor()).collect();
+            self.minor_block(&all, true)
+                .expect("every minor index is in range")
+        })))
     }
 
     /// Transpose the requested minor-axis runs out of the matrix.
@@ -492,7 +554,10 @@ where
     }
 }
 
-impl<'a> InMemoryCounts<'a, u32, u32> {
+impl<'a, T> InMemoryCounts<'a, T, u32>
+where
+    T: Copy + ToPrimitive + Send + Sync,
+{
     /// Wrap a [`CompressedSparseData2`] of either layout.
     ///
     /// ### Params
@@ -507,7 +572,7 @@ impl<'a> InMemoryCounts<'a, u32, u32> {
     /// The counts, [`SparseErrors::Data2NotAvailable`] when the normalised
     /// layer is missing, or whatever [`Self::new`] refuses.
     pub fn from_sparse(
-        matrix: &'a CompressedSparseData2<u32, f32>,
+        matrix: &'a CompressedSparseData2<T, f32>,
         target_size: Option<f32>,
     ) -> Result<Self, ScDataErrors> {
         let norm = matrix
@@ -643,6 +708,7 @@ fn split_parts<'b, X>(mut buf: &'b mut [X], sizes: &[usize]) -> Vec<&'b mut [X]>
 }
 
 /// Minor-axis runs transposed out of an [`InMemoryCounts`].
+#[derive(Clone)]
 struct MinorBlock {
     /// The runs held, sorted and deduplicated minor-axis indices.
     ids: Vec<usize>,
@@ -662,11 +728,12 @@ impl MinorBlock {
     /// ### Params
     ///
     /// * `m` - A minor-axis index passed to [`InMemoryCounts::minor_block`]
+    /// * `with_norm` - Hand out the normalised layer
     ///
     /// ### Returns
     ///
-    /// The run, its norm slice empty when the layer was not built.
-    fn run(&self, m: usize) -> SliceRun<'_> {
+    /// The run, its norm slice empty when not asked for or not built.
+    fn run(&self, m: usize, with_norm: bool) -> SliceRun<'_> {
         let s = self
             .ids
             .binary_search(&m)
@@ -675,7 +742,11 @@ impl MinorBlock {
         SliceRun {
             indices: &self.indices[lo..hi],
             raw: &self.raw[lo..hi],
-            norm: self.norm.get(lo..hi).unwrap_or_default(),
+            norm: if with_norm {
+                self.norm.get(lo..hi).unwrap_or_default()
+            } else {
+                &[]
+            },
         }
     }
 }
@@ -800,8 +871,11 @@ where
                 .map(|&r| Ok(counts.major_run(r)?.parts(with_norm)))
                 .collect();
         }
-        let block = counts.minor_block(wanted, with_norm)?;
-        Ok(wanted.par_iter().map(|&m| block.run(m).parts()).collect())
+        let block = counts.minor_runs(wanted, with_norm)?;
+        Ok(wanted
+            .par_iter()
+            .map(|&m| block.run(m, with_norm).parts())
+            .collect())
     }
 
     /// A cell chunk from its layers.
@@ -864,9 +938,9 @@ where
             data_layer,
             DataLayerReturn::Norm | DataLayerReturn::BothLayers
         );
-        let block = counts.minor_block(wanted, with_norm)?;
+        let block = counts.minor_runs(wanted, with_norm)?;
         read_fused(wanted, data_layer, cs_type, shape, |m, _, fragment| {
-            fragment.push_run(&block.run(m), row_map)
+            fragment.push_run(&block.run(m, with_norm), row_map)
         })
     }
 }
@@ -912,7 +986,10 @@ where
         let parts = if self.counts.cell_major {
             self.counts.major_run(index)?.parts(true)
         } else {
-            self.counts.minor_block(&[index], true)?.run(index).parts()
+            self.counts
+                .minor_runs(&[index], true)?
+                .run(index, true)
+                .parts()
         };
         Ok(self.cell_chunk(index, parts))
     }
@@ -931,7 +1008,10 @@ where
         let parts = if self.counts.cell_major {
             self.counts.major_run(index)?.parts(false)
         } else {
-            self.counts.minor_block(&[index], false)?.run(index).parts()
+            self.counts
+                .minor_runs(&[index], false)?
+                .run(index, false)
+                .parts()
         };
         Ok(self.cell_chunk(index, parts))
     }
@@ -1388,6 +1468,62 @@ mod tests {
             assert_eq!(cells.indices, csr.indices);
             assert_eq!(cells.data, csr.data);
             assert_eq!(cells.data_2, csr.data_2);
+        }
+    }
+
+    /// The minor-axis cache returns what the per-call transpose does, for
+    /// every layer, twice over, and still refuses an index past the axis.
+    #[test]
+    fn test_minor_cache_matches_per_call_transpose() {
+        let keep: IndexSet<u32> = [3_u32, 0, 2].into_iter().collect();
+        for matrix in both_layouts() {
+            let plain = InMemoryCounts::from_sparse(&matrix, None).unwrap();
+            let cached = InMemoryCounts::from_sparse(&matrix, None)
+                .unwrap()
+                .with_minor_cache();
+            assert!(cached.genes().read_gene_parallel(&[0, 3]).is_err());
+            for _ in 0..2 {
+                for layer in [
+                    DataLayerReturn::Raw,
+                    DataLayerReturn::Norm,
+                    DataLayerReturn::BothLayers,
+                ] {
+                    for filter in [None, Some(&keep)] {
+                        let want = plain
+                            .genes()
+                            .read_genes_sparse::<u32>(&[2, 0], filter, &layer)
+                            .unwrap();
+                        let got = cached
+                            .genes()
+                            .read_genes_sparse::<u32>(&[2, 0], filter, &layer)
+                            .unwrap();
+                        assert_eq!(got.indptr, want.indptr);
+                        assert_eq!(got.indices, want.indices);
+                        assert_eq!(got.data, want.data);
+                        assert_eq!(got.data_2, want.data_2);
+                    }
+                    let want = plain
+                        .cells()
+                        .read_cells_sparse::<u32>(&[3, 1], &layer)
+                        .unwrap();
+                    let got = cached
+                        .cells()
+                        .read_cells_sparse::<u32>(&[3, 1], &layer)
+                        .unwrap();
+                    assert_eq!(got.indices, want.indices);
+                    assert_eq!(got.data, want.data);
+                    assert_eq!(got.data_2, want.data_2);
+                }
+                let raw = |c: &InMemoryCounts| {
+                    let ch = c.cells().read_cell_raw(2).unwrap();
+                    (
+                        ch.indices,
+                        ch.data_raw.iter().collect::<Vec<u32>>(),
+                        ch.data_norm,
+                    )
+                };
+                assert_eq!(raw(&cached), raw(&plain));
+            }
         }
     }
 

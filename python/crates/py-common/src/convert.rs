@@ -7,6 +7,7 @@ use std::path::Path;
 
 use bixverse_sc_data::prelude::{BixverseNumeric, CompressedSparseData2, CompressedSparseFormat};
 use bixverse_sc_data::store::gene_file::GENE_FILE_BYTES_PER_NNZ;
+use bixverse_sc_data::store::in_memory::{InMemoryCounts, NormLayer};
 use faer::{Mat, MatRef};
 use numpy::{
     IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
@@ -23,6 +24,17 @@ use serde::de::DeserializeOwned;
 /// The CSR parts of a meta cell matrix: data, column indices, row pointers and
 /// shape.
 pub type CsrParts<'a, 'py> = (
+    &'a PyReadonlyArray1<'py, f32>,
+    &'a PyReadonlyArray1<'py, u32>,
+    &'a PyReadonlyArray1<'py, i64>,
+    (usize, usize),
+);
+
+/// Meta cell counts as NumPy buffers: the summed raw counts and the normalised
+/// counts over one shared CSR structure, then column indices, row pointers and
+/// shape.
+pub type McParts<'a, 'py> = (
+    &'a PyReadonlyArray1<'py, f32>,
     &'a PyReadonlyArray1<'py, f32>,
     &'a PyReadonlyArray1<'py, u32>,
     &'a PyReadonlyArray1<'py, i64>,
@@ -245,6 +257,37 @@ pub fn csr_from_parts<T: BixverseNumeric>(
     csr.validate()
         .map_err(|e| PyValueError::new_err(format!("invalid CSR matrix: {e}")))?;
     Ok(csr)
+}
+
+/// Meta cell counts behind the single-cell reader interface, without a copy
+///
+/// Borrows the NumPy buffers, so the meta cell entry points run the
+/// single-cell drivers over `counts.cells()` / `counts.genes()` directly.
+/// Gene-major reads go through a cached transpose
+/// (`InMemoryCounts::with_minor_cache`), freed when the call returns.
+///
+/// ### Params
+///
+/// * `parts` - The raw and normalised layers with their CSR structure
+///
+/// ### Returns
+///
+/// The counts, or a `ValueError` when the buffers disagree, an index is out of
+/// range or out of order, or a raw count is not a non-negative integer.
+pub fn mc_counts<'a>(parts: McParts<'a, '_>) -> PyResult<InMemoryCounts<'a, f32, u32>> {
+    let (raw, norm, indices, indptr, shape) = parts;
+    let indptr: Vec<usize> = indptr_in(indptr)?.into_iter().map(|p| p as usize).collect();
+    InMemoryCounts::new(
+        raw.c_slice()?,
+        indices.c_slice()?,
+        indptr,
+        true,
+        shape,
+        NormLayer::Stored(norm.c_slice()?),
+        None,
+    )
+    .map(InMemoryCounts::with_minor_cache)
+    .map_err(|e| PyValueError::new_err(format!("invalid meta cell counts: {e}")))
 }
 
 /// Row pointers from NumPy `int64`, the scipy and anndata dtype

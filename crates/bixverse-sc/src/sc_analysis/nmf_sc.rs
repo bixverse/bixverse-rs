@@ -27,8 +27,8 @@ use bixverse_methods::methods::nmf_hals::*;
 ///
 /// ### Params
 ///
-/// * `data` - The data on which to run a single NMF run. Assumes samples x
-///   features and [CompressedSparseFormat::Csc] in terms of storage format.
+/// * `data` - The data on which to run a single NMF run, samples x features,
+///   CSR or CSC.
 /// * `k` - Number of k to return
 /// * `use_second_layer` - Shall the layer in data_2 in the
 ///   [CompressedSparseData2] be used. Needs to be filled out or will error.
@@ -73,8 +73,8 @@ where
 ///
 /// ### Params
 ///
-/// * `data` - The data on which to run a single NMF run. Assumes samples x
-///   features and [CompressedSparseFormat::Csc] in terms of storage format.
+/// * `data` - The data on which to run a single NMF run, samples x features,
+///   CSR or CSC.
 /// * `k` - Number of k to return
 /// * `use_second_layer` - Shall the layer in data_2 in the
 ///   [CompressedSparseData2] be used. Needs to be filled out or will error.
@@ -119,7 +119,7 @@ where
 /// Run consensus NMF at a single k (sparse)
 ///
 /// Sparse inputs (think single cell or spatial transcriptomics). Assumes
-/// samples x features and [CompressedSparseFormat::Csc] storage. Runs `n_runs`
+/// samples x features, CSR or CSC. Runs `n_runs`
 /// random restarts, clusters the pooled components and refits the partner
 /// factor against the consensus one. See [nmf_consensus] for the scale
 /// convention of the returned factors, which depends on the [ConsensusTarget].
@@ -229,9 +229,13 @@ where
 
 /// Pre-process a sparse matrix and wrap it as an NMF input.
 ///
+/// CSR input is transposed to CSC first: [nmf_process_sparse] indexes `indptr`
+/// per column, so a CSR matrix would scale the wrong axis and return quiet
+/// nonsense rather than an error.
+///
 /// ### Params
 ///
-/// * `data` - The source sparse matrix.
+/// * `data` - The source sparse matrix, samples x features, either layout.
 /// * `preprocessing` - String, see [parse_nmf_processing]. Unknown input warns
 ///   and falls back to no pre-processing.
 /// * `use_second_layer` - Shall the layer in data_2 be used.
@@ -255,6 +259,13 @@ where
         NmfPreprocessing::default()
     });
 
+    let csc;
+    let data = if data.cs_type.is_csr() {
+        csc = data.transform();
+        &csc
+    } else {
+        data
+    };
     let data_processed = nmf_process_sparse(data, &nmf_preprocessing, use_second_layer)?;
 
     if use_second_layer {
@@ -620,4 +631,242 @@ pub fn nmf_k_sweep_run_sc<S: SingleCellReading>(
     }
 
     Ok(res)
+}
+
+///////////
+// Tests //
+///////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_relative_eq;
+
+    /// Block-structured samples x genes counts as CSR.
+    ///
+    /// Two clean gene programmes, so a k of 2 has an unambiguous answer and the
+    /// restarts land in the same place regardless of initialisation.
+    fn fixture_csr(n_cells: usize, n_genes: usize) -> CompressedSparseData2<f32> {
+        let half_genes = n_genes / 2;
+        let mut data: Vec<f32> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut indptr: Vec<u64> = vec![0];
+
+        for cell in 0..n_cells {
+            let block = if cell < n_cells / 2 {
+                0..half_genes
+            } else {
+                half_genes..n_genes
+            };
+            for gene in block {
+                // A little per-cell and per-gene variation so the columns do
+                // not all share one standard deviation.
+                data.push(4.0 + (cell % 3) as f32 + (gene % 2) as f32 * 0.5);
+                indices.push(gene as u32);
+            }
+            indptr.push(data.len() as u64);
+        }
+
+        CompressedSparseData2::<f32>::new_csr(&data, &indices, &indptr, None, (n_cells, n_genes))
+    }
+
+    /// Filter off, so the tests exercise the clustering rather than the density
+    /// heuristic, which needs more restarts than a unit test should pay for.
+    fn test_consensus_params() -> ConsensusParams<f32> {
+        ConsensusParams::new(ConsensusTarget::HRows, None, None, 3, 42)
+    }
+
+    fn test_hals_opts() -> HalsOpts<f32> {
+        HalsOpts::<f32>::new(200, 1e-6, 1e-10, 10, NmfInit::Nndsvd)
+    }
+
+    /// CSR input must be transposed to CSC before pre-processing.
+    ///
+    /// This is the test that actually guards the CSC coercion in [sparse_nmf_input]. With `sd` scaling the
+    /// pre-processing walks `indptr` per column, so a CSR matrix that slips
+    /// through scales the wrong axis and returns quiet nonsense. Drop the guard
+    /// and the two paths diverge.
+    #[test]
+    fn csr_and_csc_inputs_agree_under_scaling() {
+        let (k, n_runs) = (2, 3);
+        let csr = fixture_csr(20, 10);
+        let csc = csr.transform();
+        assert!(csr.cs_type.is_csr());
+        assert!(!csc.cs_type.is_csr());
+
+        let from_csr = nmf_consensus_run_sparse(
+            csr,
+            k,
+            "sd",
+            false,
+            Some(test_hals_opts()),
+            Some(test_consensus_params()),
+            n_runs,
+            42,
+            0,
+        )
+        .unwrap();
+        let from_csc = nmf_consensus_run_sparse(
+            csc,
+            k,
+            "sd",
+            false,
+            Some(test_hals_opts()),
+            Some(test_consensus_params()),
+            n_runs,
+            42,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(from_csr.w.shape(), from_csc.w.shape());
+        assert_eq!(from_csr.h.shape(), from_csc.h.shape());
+        for i in 0..from_csr.h.nrows() {
+            for j in 0..from_csr.h.ncols() {
+                assert_relative_eq!(from_csr.h[(i, j)], from_csc.h[(i, j)], epsilon = 1e-5);
+            }
+        }
+        assert_relative_eq!(from_csr.error, from_csc.error, epsilon = 1e-5);
+    }
+
+    /// The factors come back samples x k and k x genes, non-negative, with
+    /// one pooled label per restart component.
+    #[test]
+    fn consensus_shapes_and_diagnostics() {
+        let (n_cells, n_genes, k, n_runs) = (20, 10, 2, 3);
+        let res = nmf_consensus_run_sparse(
+            fixture_csr(n_cells, n_genes),
+            k,
+            "none",
+            false,
+            Some(test_hals_opts()),
+            Some(test_consensus_params()),
+            n_runs,
+            42,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(res.w.shape(), (n_cells, k));
+        assert_eq!(res.h.shape(), (k, n_genes));
+        assert_eq!(res.clusters.labels.len(), k * n_runs);
+        assert_eq!(res.clusters.local_density.len(), k * n_runs);
+        assert_eq!(res.clusters.sizes.len(), k);
+        assert_eq!(res.run_errors.len(), n_runs);
+        assert!(res.error.is_finite() && res.error >= 0.0);
+        assert!(res.clusters.stability.is_finite());
+
+        for i in 0..res.w.nrows() {
+            for j in 0..res.w.ncols() {
+                assert!(res.w[(i, j)] >= 0.0);
+            }
+        }
+    }
+
+    /// A k below 2 is refused before any restart runs.
+    #[test]
+    fn consensus_rejects_k_below_two() {
+        let err = nmf_consensus_run_sparse(
+            fixture_csr(20, 10),
+            1,
+            "none",
+            false,
+            Some(test_hals_opts()),
+            Some(test_consensus_params()),
+            3,
+            42,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ScErrors::Methods(MethodsErrors::NmfConsensusInvalidK { k: 1 })
+        ));
+    }
+
+    /// One entry per requested k, in the order asked for.
+    #[test]
+    fn k_sweep_returns_one_entry_per_k() {
+        let k_range = [2_usize, 3, 4];
+        let res = nmf_k_sweep_run_sparse(
+            fixture_csr(24, 12),
+            &k_range,
+            "none",
+            false,
+            Some(test_hals_opts()),
+            Some(test_consensus_params()),
+            3,
+            42,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(res.len(), k_range.len());
+        for (entry, &k) in res.iter().zip(k_range.iter()) {
+            assert_eq!(entry.k, k);
+            assert!(entry.best_error.is_finite());
+            assert!(entry.median_error.is_finite());
+            assert!(entry.n_converged <= 3);
+        }
+    }
+
+    /// The sweep takes CSR the same way the consensus entry point does.
+    #[test]
+    fn k_sweep_csr_and_csc_inputs_agree_under_scaling() {
+        let k_range = [2_usize, 3];
+        let csr = fixture_csr(20, 10);
+        let csc = csr.transform();
+
+        let from_csr = nmf_k_sweep_run_sparse(
+            csr,
+            &k_range,
+            "sd",
+            false,
+            Some(test_hals_opts()),
+            Some(test_consensus_params()),
+            3,
+            42,
+            0,
+        )
+        .unwrap();
+        let from_csc = nmf_k_sweep_run_sparse(
+            csc,
+            &k_range,
+            "sd",
+            false,
+            Some(test_hals_opts()),
+            Some(test_consensus_params()),
+            3,
+            42,
+            0,
+        )
+        .unwrap();
+
+        for (a, b) in from_csr.iter().zip(from_csc.iter()) {
+            assert_eq!(a.k, b.k);
+            assert_relative_eq!(a.best_error, b.best_error, epsilon = 1e-5);
+        }
+    }
+
+    /// An empty k range is an error, not an empty result the caller has to
+    /// notice.
+    #[test]
+    fn k_sweep_rejects_empty_range() {
+        let err = nmf_k_sweep_run_sparse(
+            fixture_csr(20, 10),
+            &[],
+            "none",
+            false,
+            Some(test_hals_opts()),
+            Some(test_consensus_params()),
+            3,
+            42,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ScErrors::Methods(MethodsErrors::NmfKSweepEmptyRange)
+        ));
+    }
 }

@@ -15,8 +15,13 @@
 //!
 //! Everything the expression matrix is asked for is per-gene, so one
 //! implementation bounded on [SingleCellReading] serves both streamed single
-//! cells and in-memory metacells. See
-//! [crate::mc_analysis::dialogue_mc] for the metacell entry point.
+//! cells and in-memory metacells, the latter through an
+//! [`InMemoryCounts`](bixverse_sc_data::store::in_memory::InMemoryCounts).
+//!
+//! Metacells are aggregates, so the sample a metacell belongs to has to be
+//! unambiguous: build them within samples, not across them. The random
+//! intercept in stage two is over samples, and a metacell straddling two of
+//! them has no well-defined level.
 //!
 //! ### References
 //!

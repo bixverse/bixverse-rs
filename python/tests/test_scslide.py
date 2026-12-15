@@ -2,6 +2,8 @@
 custom-embedding entry point on synthetic multi-sample data.
 """
 
+from dataclasses import replace
+
 import numpy as np
 import polars as pl
 import pytest
@@ -9,7 +11,7 @@ import pytest
 import bixverse as bv
 from bixverse import pp, traj
 from bixverse._core.scslide import _phenotype_matrix
-from bixverse.params import MinQualityParams, SyntheticDataParams, to_rust
+from bixverse.params import MinQualityParams, SyntheticDataParams
 
 QC = MinQualityParams(min_unique_genes=1, min_lib_size=1, min_cells=1)
 N_SAMPLES = 12
@@ -75,7 +77,7 @@ def test_scslide_shapes_and_bookkeeping(sc, res):
 
 
 def test_scslide_cross_fitting(sc):
-    params = traj.ScSlideParams(**{**to_rust(PARAMS), "n_folds": 3})
+    params = replace(PARAMS, n_folds=3)
     res = traj.run_scslide(
         sc, "sample_id", "condition", scslide_params=params, verbose=False
     )
@@ -133,18 +135,29 @@ def test_landmark_counts_reproduces_run(sc, res):
 
 
 def test_landmark_counts_guards(sc, res):
-    kw = {"embd_two": res.pls_embedding, "scslide_params": PARAMS}
+    emb = res.pls_embedding
     ids = list(res.landmark_ids)
     with pytest.raises(ValueError, match="not kept cells"):
-        traj.scslide_landmark_counts(sc, "sample_id", [*ids[:-1], "nope"], **kw)
+        traj.scslide_landmark_counts(
+            sc, "sample_id", [*ids[:-1], "nope"], embd_two=emb, scslide_params=PARAMS
+        )
     with pytest.raises(ValueError, match="repeats"):
-        traj.scslide_landmark_counts(sc, "sample_id", [*ids[:-1], ids[0]], **kw)
+        traj.scslide_landmark_counts(
+            sc, "sample_id", [*ids[:-1], ids[0]], embd_two=emb, scslide_params=PARAMS
+        )
     with pytest.raises(ValueError, match="one row per kept cell"):
         traj.scslide_landmark_counts(
             sc, "sample_id", ids, embd_two=res.pls_embedding[:-1], scslide_params=PARAMS
         )
     with pytest.raises(ValueError, match="no embedding"):
-        traj.scslide_landmark_counts(sc, "sample_id", ids, embd_one="harmony", **kw)
+        traj.scslide_landmark_counts(
+            sc,
+            "sample_id",
+            ids,
+            embd_one="harmony",
+            embd_two=emb,
+            scslide_params=PARAMS,
+        )
 
 
 def test_sample_diffusion_map(res):

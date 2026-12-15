@@ -1,6 +1,7 @@
 //! SEACells with both Frank-Wolfe solves on the GPU, the twin of
 //! `rs_seacells_gpu`, and Bonsai with Sanity on the GPU, the twins of
-//! `rs_sc_bonsai_gpu` and `rs_mc_bonsai_gpu`.
+//! `rs_sc_bonsai_gpu` and `rs_mc_bonsai_gpu`, meta cells as an
+//! `InMemoryCounts`.
 //!
 //! Same signatures as the CPU twins. Cell mapping, the kNN, the archetype
 //! bookkeeping and the aggregation are the CPU code via
@@ -12,10 +13,10 @@ use bixverse_sc::prelude::parse_verbosity_level;
 use bixverse_sc::sc_analysis::bonsai::BonsaiScParams;
 use bixverse_sc_data::store::reader::ParallelSparseReader;
 use bixverse_sc_gpu::errors::ScGpuErrors;
-use bixverse_sc_gpu::sanity_bonsai_gpu::{sanity_bonsai_mc_gpu, sanity_bonsai_sc_gpu};
+use bixverse_sc_gpu::sanity_bonsai_gpu::sanity_bonsai_sc_gpu;
 use bixverse_sc_gpu::seacells_gpu::seacells_fit_gpu;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
-use py_common::convert::{csr_from_parts, from_py, index_vec, knn_pair, mat_view};
+use py_common::convert::{from_py, index_vec, knn_pair, mat_view, mc_counts};
 use py_common::error::BvErr;
 use py_common::results::{bonsai_dict, seacells_dict};
 use pyo3::prelude::*;
@@ -142,7 +143,8 @@ pub fn sc_bonsai<'py>(
 ///
 /// ### Params
 ///
-/// * `data` - CSR raw counts
+/// * `raw` - CSR summed raw counts
+/// * `norm` - CSR normalised counts, sharing `raw`'s structure
 /// * `indices` - CSR column indices
 /// * `indptr` - CSR row pointers
 /// * `shape` - `(n_metacells, n_genes)`
@@ -154,11 +156,12 @@ pub fn sc_bonsai<'py>(
 ///
 /// See [`bonsai_dict`].
 #[pyfunction]
-#[pyo3(signature = (data, indices, indptr, shape, gene_indices, params, verbose = 1))]
+#[pyo3(signature = (raw, norm, indices, indptr, shape, gene_indices, params, verbose = 1))]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_bonsai<'py>(
     py: Python<'py>,
-    data: PyReadonlyArray1<'py, f32>,
+    raw: PyReadonlyArray1<'py, f32>,
+    norm: PyReadonlyArray1<'py, f32>,
     indices: PyReadonlyArray1<'py, u32>,
     indptr: PyReadonlyArray1<'py, i64>,
     shape: (usize, usize),
@@ -169,12 +172,15 @@ pub fn mc_bonsai<'py>(
     ensure_plane_ops()?;
     let params: BonsaiScParams = from_py(params, "Bonsai params")?;
     let genes = index_vec(&gene_indices)?;
-    let counts = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let counts = mc_counts((&raw, &norm, &indices, &indptr, shape))?;
+    let cells: Vec<usize> = (0..shape.0).collect();
     let res = py
         .detach(|| {
             on_device(|device| {
-                sanity_bonsai_mc_gpu(
-                    &counts,
+                sanity_bonsai_sc_gpu(
+                    &counts.genes(),
+                    &counts.cells(),
+                    &cells,
                     &genes,
                     &params,
                     device,

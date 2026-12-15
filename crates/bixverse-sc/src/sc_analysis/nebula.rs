@@ -11,6 +11,13 @@
 //! sparse row over cells, so the CSR the kernels want is a concatenation rather
 //! than a conversion.
 //!
+//! Metacells run through the same driver over an
+//! [`InMemoryCounts`](bixverse_sc_data::store::in_memory::InMemoryCounts). The
+//! arithmetic is unchanged, the interpretation is not: the cell-level
+//! overdispersion becomes the spread between aggregates within a subject, so it
+//! is smaller and absorbs whatever the aggregation smoothed away. Do not compare
+//! it against a single-cell run. The subject-level term keeps its meaning.
+//!
 //! Cells have to arrive grouped by subject, because `edge-rs` reads the subject
 //! labels as a run encoding. The caller does not: this module sorts
 //! `cells_to_keep` and permutes the design and offsets to match.
