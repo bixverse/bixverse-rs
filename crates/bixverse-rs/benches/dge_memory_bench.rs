@@ -46,6 +46,7 @@ use bixverse_rs::single_cell::sc_analysis::dge_pathway_scores::{
 };
 use bixverse_rs::single_cell::sc_data::store::gene_file::write_gene_file;
 use bixverse_rs::single_cell::sc_data::store::reader::ParallelSparseReader;
+use bixverse_rs::single_cell::sc_data::store::v4::ChunkCodec;
 use bixverse_rs::single_cell::sc_data::store::{chunk::DataLayerReturn, plan_nnz_ranges};
 
 ///////////////
@@ -309,6 +310,7 @@ fn main() {
             cell_path.to_str().expect("utf-8"),
             gene_path.to_str().expect("utf-8"),
             Some(500_000_000),
+            ChunkCodec::Lz4,
             true,
         )
         .expect("write_gene_file");

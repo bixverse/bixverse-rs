@@ -18,7 +18,7 @@ use std::time::Instant;
 use thousands::Separable;
 
 use crate::prelude::*;
-use crate::store::{chunk::*, writer::*};
+use crate::store::{chunk::*, v4::ChunkCodec, writer::*};
 use bixverse_sparse::sparse::ScatterPtr;
 
 /// Cells decoded per read inside one worker's chunk.
@@ -140,6 +140,9 @@ fn count_gene_nnz(
 /// * `gene_path` - Path of the gene-based binary to write
 /// * `max_nnz_in_memory` - Non-zeros held per phase. `None` converts in a
 ///   single phase.
+/// * `codec` - Body codec of the gene chunks. `ChunkCodec::Lz4` matches the
+///   writers' default; zstd is smaller and slower to decode, which pays off
+///   when the store is read over the network.
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
@@ -149,9 +152,17 @@ pub fn write_gene_file(
     cell_path: &str,
     gene_path: &str,
     max_nnz_in_memory: Option<usize>,
+    codec: ChunkCodec,
     verbose: bool,
 ) -> Result<(), ScDataErrors> {
-    write_gene_file_impl(cell_path, gene_path, max_nnz_in_memory, verbose, false)
+    write_gene_file_impl(
+        cell_path,
+        gene_path,
+        max_nnz_in_memory,
+        codec,
+        verbose,
+        false,
+    )
 }
 
 /// [`write_gene_file`] in the legacy v3 format.
@@ -176,7 +187,14 @@ pub fn write_gene_file_v3(
     max_nnz_in_memory: Option<usize>,
     verbose: bool,
 ) -> Result<(), ScDataErrors> {
-    write_gene_file_impl(cell_path, gene_path, max_nnz_in_memory, verbose, true)
+    write_gene_file_impl(
+        cell_path,
+        gene_path,
+        max_nnz_in_memory,
+        ChunkCodec::Lz4,
+        verbose,
+        true,
+    )
 }
 
 /// Body of [`write_gene_file`] and [`write_gene_file_v3`].
@@ -186,6 +204,7 @@ pub fn write_gene_file_v3(
 /// * `cell_path` - Path to the cell-based binary
 /// * `gene_path` - Path of the gene-based binary to write
 /// * `max_nnz_in_memory` - Non-zeros held per phase
+/// * `codec` - Body codec of the gene chunks (v4 and v5 only)
 /// * `verbose` - Controls verbosity
 /// * `legacy` - Write the v3 format
 ///
@@ -196,6 +215,7 @@ fn write_gene_file_impl(
     cell_path: &str,
     gene_path: &str,
     max_nnz_in_memory: Option<usize>,
+    codec: ChunkCodec,
     verbose: bool,
     legacy: bool,
 ) -> Result<(), ScDataErrors> {
@@ -272,7 +292,7 @@ fn write_gene_file_impl(
         _ => CellGeneSparseWriter::new,
     };
     let target_size = reader.header_scales().0;
-    let mut writer = ctor(gene_path, false, n_cells, n_genes, target_size)?;
+    let mut writer = ctor(gene_path, false, n_cells, n_genes, target_size)?.with_codec(codec);
     if writer.format().norm_f32() {
         writer.inherit_from(&reader)?;
     }
@@ -596,6 +616,7 @@ mod tests {
             cells.to_str().unwrap(),
             genes.to_str().unwrap(),
             None,
+            ChunkCodec::Lz4,
             false,
         )
         .unwrap();
@@ -634,6 +655,7 @@ mod tests {
             cells.to_str().unwrap(),
             genes.to_str().unwrap(),
             Some(20),
+            ChunkCodec::Lz4,
             false,
         )
         .unwrap();
@@ -657,6 +679,7 @@ mod tests {
             cells.to_str().unwrap(),
             single.to_str().unwrap(),
             None,
+            ChunkCodec::Lz4,
             false,
         )
         .unwrap();
@@ -665,6 +688,7 @@ mod tests {
             cells.to_str().unwrap(),
             multi.to_str().unwrap(),
             Some(1),
+            ChunkCodec::Lz4,
             false,
         )
         .unwrap();
@@ -672,6 +696,34 @@ mod tests {
         assert_eq!(
             read_genes(single.to_str().unwrap()),
             read_genes(multi.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_write_gene_file_zstd_codec() {
+        let cells = NamedTempFile::with_suffix(".bin").unwrap().into_temp_path();
+        let genes = NamedTempFile::with_suffix(".bin").unwrap().into_temp_path();
+        // enough cells that every non-empty gene chunk shrinks under zstd
+        write_cells(cells.to_str().unwrap(), 2000, 4);
+
+        write_gene_file(
+            cells.to_str().unwrap(),
+            genes.to_str().unwrap(),
+            None,
+            ChunkCodec::Zstd,
+            false,
+        )
+        .unwrap();
+
+        let reader = ParallelSparseReader::new(genes.to_str().unwrap()).unwrap();
+        for g in 0..3 {
+            // byte 26 of the chunk header is the codec
+            let (chunk, _) = reader.chunk_bytes(g).unwrap();
+            assert_eq!(chunk[26], ChunkCodec::Zstd as u8, "gene {g}");
+        }
+        assert_eq!(
+            read_genes(genes.to_str().unwrap()),
+            reference(cells.to_str().unwrap())
         );
     }
 
@@ -685,6 +737,7 @@ mod tests {
             cells.to_str().unwrap(),
             genes.to_str().unwrap(),
             Some(15),
+            ChunkCodec::Lz4,
             false,
         )
         .unwrap();

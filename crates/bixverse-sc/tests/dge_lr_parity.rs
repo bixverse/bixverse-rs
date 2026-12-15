@@ -10,6 +10,7 @@ use bixverse_sc::sc_analysis::dge_lr::{
 };
 use bixverse_sc_data::prelude::*;
 use bixverse_sc_data::store::gene_file::write_gene_file;
+use bixverse_sc_data::store::v4::ChunkCodec;
 use bixverse_sc_data::store::writer::CellGeneSparseWriter;
 use dge_lr_fixtures::*;
 use tempfile::{NamedTempFile, TempPath};
@@ -97,6 +98,7 @@ fn gene_reader(cells: &TempPath, genes: &TempPath, counts: &[Vec<u32>]) -> Paral
         cells.to_str().unwrap(),
         genes.to_str().unwrap(),
         None,
+        ChunkCodec::Lz4,
         false,
     )
     .expect("gene file");

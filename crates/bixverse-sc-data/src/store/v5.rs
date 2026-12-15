@@ -1542,7 +1542,7 @@ mod tests {
             w.write_cell_chunk(clean).unwrap();
         }
         w.finalise().unwrap();
-        write_gene_file(cell, gene, None, false).unwrap();
+        write_gene_file(cell, gene, None, ChunkCodec::Lz4, false).unwrap();
     }
 
     /// Edit the bytes of a file in place.
@@ -2009,7 +2009,7 @@ mod tests {
         w.write_cell_layers(1, &[2, 1], &[&[1, 2]], true).unwrap();
         w.finalise().unwrap();
         assert!(matches!(
-            write_gene_file(&s[0], &s[1], None, false),
+            write_gene_file(&s[0], &s[1], None, ChunkCodec::Lz4, false),
             Err(ScDataErrors::InvalidArgument(m)) if m.contains("cell 1")
         ));
     }

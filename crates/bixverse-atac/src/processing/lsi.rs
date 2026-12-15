@@ -400,6 +400,7 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
     use bixverse_sc_data::store::gene_file::write_gene_file;
+    use bixverse_sc_data::store::v4::ChunkCodec;
     use bixverse_sc_data::store::writer::CellGeneSparseWriter;
     use tempfile::TempDir;
 
@@ -470,7 +471,7 @@ mod tests {
                 .expect("write cell chunk");
         }
         writer.finalise().expect("finalise");
-        write_gene_file(&files[0], &files[1], None, false).expect("gene file");
+        write_gene_file(&files[0], &files[1], None, ChunkCodec::Lz4, false).expect("gene file");
     }
 
     /// Z-score one column (n - 1).

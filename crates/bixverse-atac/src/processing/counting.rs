@@ -12,9 +12,11 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use bixverse_sc_data::store::gene_file::write_gene_file;
+
 use bixverse_sc_data::store::interval_index::{
     FeatureInterval, GenomeIntervals, attach_interval_index,
 };
+use bixverse_sc_data::store::v4::ChunkCodec;
 use bixverse_sc_data::store::v5::{FeatureKind, set_cell_ids, set_feature_kind};
 use bixverse_sc_data::store::writer::CellGeneSparseWriter;
 
@@ -282,7 +284,13 @@ pub(crate) fn finish_feature_store(
     verbose: usize,
 ) -> Result<(), AtacErrors> {
     let verbose = parse_verbosity_level(verbose).normal_verbosity();
-    write_gene_file(cell_path, gene_path, max_nnz_in_memory, verbose)?;
+    write_gene_file(
+        cell_path,
+        gene_path,
+        max_nnz_in_memory,
+        ChunkCodec::Lz4,
+        verbose,
+    )?;
     let paths = [cell_path, gene_path];
     set_feature_kind(&paths, kind)?;
     attach_interval_index(&paths, &GenomeIntervals::new(features)?)?;

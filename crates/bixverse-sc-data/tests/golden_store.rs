@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use bixverse_sc_data::store::chunk::CsrCellChunk;
 use bixverse_sc_data::store::gene_file::write_gene_file;
 use bixverse_sc_data::store::reader::{ParallelSparseReader, SingleCellReading};
+use bixverse_sc_data::store::v4::ChunkCodec;
 use bixverse_sc_data::store::v5::{
     FeatureKind, NormKind, set_cell_ids, set_store_metadata, verify_store,
 };
@@ -127,7 +128,7 @@ fn regenerate_golden_fixtures() {
                 .unwrap();
         }
         w.finalise().unwrap();
-        write_gene_file(&cells, &genes, None, false).unwrap();
+        write_gene_file(&cells, &genes, None, ChunkCodec::Lz4, false).unwrap();
         if version == 5 {
             let ids = ["c0", "c1", "c2", "c3", "c4"];
             set_cell_ids(&[&cells, &genes], &ids).unwrap();

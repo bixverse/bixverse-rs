@@ -73,6 +73,7 @@ use rayon::prelude::*;
 
 use bixverse_rs::prelude::*;
 use bixverse_rs::single_cell::sc_data::store::gene_file::write_gene_file;
+use bixverse_rs::single_cell::sc_data::store::v4::ChunkCodec;
 use bixverse_rs::single_cell::sc_data::store::{
     chunk::{CscGeneChunk, CsrCellChunk, DataLayerReturn, RawCounts},
     reader::{ParallelSparseReader, SingleCellReading},
@@ -1055,6 +1056,7 @@ fn main() {
                 cell_path.to_str().expect("utf-8"),
                 gene_path.to_str().expect("utf-8"),
                 max_nnz,
+                ChunkCodec::Lz4,
                 true,
             )
         });

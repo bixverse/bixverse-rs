@@ -18,7 +18,10 @@ use bixverse_sc::sc_processing::{
 };
 use bixverse_sc_data::{
     mtx::MtxReader,
-    store::{gene_file::write_gene_file, quality::MinCellQuality, reader::ParallelSparseReader},
+    store::{
+        gene_file::write_gene_file, quality::MinCellQuality, reader::ParallelSparseReader,
+        v4::ChunkCodec,
+    },
 };
 use edge_rs::glm::test::Tested;
 
@@ -62,7 +65,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut mtx = MtxReader::new(dir.join("counts.mtx"), quality, false)?;
     let quality = mtx.parse_mtx_quality(false)?;
     mtx.process_mtx_and_write_bin(cell_path, &quality, false)?;
-    write_gene_file(cell_path, gene_path, None, false)?;
+    write_gene_file(cell_path, gene_path, None, ChunkCodec::Lz4, false)?;
     let cells = ParallelSparseReader::new(cell_path)?;
     let genes = ParallelSparseReader::new(gene_path)?;
     let sample_ids: Vec<_> = quality

@@ -286,6 +286,7 @@ pub fn run_cnv_sc<R: SingleCellReading>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bixverse_sc_data::store::v4::ChunkCodec;
     use bixverse_sc_data::store::writer::CellGeneSparseWriter;
     use tempfile::{NamedTempFile, TempPath};
 
@@ -473,6 +474,7 @@ mod tests {
             path.to_str().unwrap(),
             gene_path.to_str().unwrap(),
             None,
+            ChunkCodec::Lz4,
             false,
         )
         .unwrap();

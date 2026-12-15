@@ -455,6 +455,7 @@ impl StoreChunkIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::v4::ChunkCodec;
     use crate::store::v4::tests::{
         N_CELLS, N_GENES, TARGET, assert_genes_equal, scratch, synthetic_cells,
     };
@@ -548,7 +549,14 @@ mod tests {
     /// The gene store path.
     fn write_gene_store(cell_path: &str) -> String {
         let gene_path = format!("{cell_path}.genes");
-        crate::store::gene_file::write_gene_file(cell_path, &gene_path, None, false).unwrap();
+        crate::store::gene_file::write_gene_file(
+            cell_path,
+            &gene_path,
+            None,
+            ChunkCodec::Lz4,
+            false,
+        )
+        .unwrap();
         gene_path
     }
 

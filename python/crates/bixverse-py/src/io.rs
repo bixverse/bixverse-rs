@@ -30,6 +30,7 @@ use bixverse_sc_data::store::archive::{archive_cell_file, restore_archive};
 use bixverse_sc_data::store::convert::{upgrade_store_to_v5, upgrade_store_to_v5_with_target};
 use bixverse_sc_data::store::gene_file::write_gene_file;
 use bixverse_sc_data::store::merge::{BinMergeTask, merge_sc_bin_files};
+use bixverse_sc_data::store::v4::ChunkCodec;
 use bixverse_sc_data::store::v4::parse_chunk_codec;
 use bixverse_sc_data::store::v5::{
     check_store_pair_paths, peek_store_info, set_cell_ids as v5_set_cell_ids,
@@ -828,8 +829,16 @@ pub fn generate_gene_based_data(
 ) -> PyResult<()> {
     let cells = path_str(&f_path_cells)?;
     let genes = path_str(&f_path_genes)?;
-    py.detach(|| write_gene_file(cells, genes, max_nnz(max_mem_gb), verbose > 0))
-        .map_err(BvErr::from)?;
+    py.detach(|| {
+        write_gene_file(
+            cells,
+            genes,
+            max_nnz(max_mem_gb),
+            ChunkCodec::Lz4,
+            verbose > 0,
+        )
+    })
+    .map_err(BvErr::from)?;
     Ok(())
 }
 

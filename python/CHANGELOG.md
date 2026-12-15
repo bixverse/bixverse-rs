@@ -5,7 +5,7 @@ reports the crate it vendored as `bixverse.__core_version__`.
 
 ## 0.5.2
 
-Builds against the `bixverse-rs` workspace at 0.14.1.
+Builds against the `bixverse-rs` workspace at 0.15.0.
 
 **Features**
 

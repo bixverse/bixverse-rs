@@ -40,6 +40,8 @@ use rand_distr::{Distribution, LogNormal, Poisson};
 use rayon::prelude::*;
 
 use bixverse_rs::single_cell::sc_data::store::gene_file::write_gene_file;
+
+use bixverse_rs::single_cell::sc_data::store::v4::ChunkCodec;
 use bixverse_rs::single_cell::sc_data::store::{
     chunk::{CsrCellChunk, DataLayerReturn, from_cell_chunks, from_gene_chunks},
     reader::{ParallelSparseReader, SingleCellReading},
@@ -139,6 +141,7 @@ fn ensure_stores(n_cells: usize, n_genes: usize) -> (PathBuf, PathBuf) {
         cell_path.to_str().expect("utf-8 path"),
         gene_path.to_str().expect("utf-8 path"),
         None,
+        ChunkCodec::Lz4,
         false,
     )
     .expect("gene file");

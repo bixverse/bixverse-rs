@@ -539,7 +539,7 @@ fn upgrade_store_impl(
         } else if let (Some(g), Some(v)) = (gene_path, gene_version)
             && v != SC_FILE_VERSION
         {
-            write_gene_file(cell_path, &tmp(g), None, verbose)?;
+            write_gene_file(cell_path, &tmp(g), None, codec, verbose)?;
             verify_conversion(g, &tmp(g))?;
             staged.push((g, v));
         }
@@ -796,7 +796,8 @@ mod tests {
         let (_dir, s) = scratch(4);
         write_legacy_store(SC_FILE_VERSION_V3, &s[0], &s[1], TARGET);
         convert_cell_file_to_v5(&s[0], &s[2], ChunkCodec::Lz4, false).unwrap();
-        crate::store::gene_file::write_gene_file(&s[2], &s[3], Some(500), false).unwrap();
+        crate::store::gene_file::write_gene_file(&s[2], &s[3], Some(500), ChunkCodec::Lz4, false)
+            .unwrap();
         assert_eq!(peek_file_version(&s[3]).unwrap(), SC_FILE_VERSION);
 
         let (v3, v5) = (

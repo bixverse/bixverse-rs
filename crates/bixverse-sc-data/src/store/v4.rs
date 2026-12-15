@@ -1572,8 +1572,14 @@ pub(crate) mod tests {
             crate::store::gene_file::write_gene_file_v3(cell_path, gene_path, Some(500), false)
                 .unwrap();
         } else {
-            crate::store::gene_file::write_gene_file(cell_path, gene_path, Some(500), false)
-                .unwrap();
+            crate::store::gene_file::write_gene_file(
+                cell_path,
+                gene_path,
+                Some(500),
+                ChunkCodec::Lz4,
+                false,
+            )
+            .unwrap();
         }
     }
 
@@ -1829,7 +1835,14 @@ pub(crate) mod tests {
             w.write_cell_layers(c, &idx, &refs, true).unwrap();
         }
         w.finalise().unwrap();
-        crate::store::gene_file::write_gene_file(cell_path, gene_path, Some(37), false).unwrap();
+        crate::store::gene_file::write_gene_file(
+            cell_path,
+            gene_path,
+            Some(37),
+            ChunkCodec::Lz4,
+            false,
+        )
+        .unwrap();
     }
 
     /// Every layer reads back from both orientations, the norm is refused and
@@ -2058,7 +2071,8 @@ pub(crate) mod tests {
             w.write_cell_layers(c, &idx, &[&vals], true).unwrap();
         }
         w.finalise().unwrap();
-        crate::store::gene_file::write_gene_file(&s[0], &s[1], None, false).unwrap();
+        crate::store::gene_file::write_gene_file(&s[0], &s[1], None, ChunkCodec::Lz4, false)
+            .unwrap();
 
         let genes = ParallelSparseReader::new(&s[1]).unwrap();
         let idf = crate::store::v5::tf_idf_weights(&genes, None).unwrap();

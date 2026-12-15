@@ -34,6 +34,7 @@ use bixverse_sc::sc_batch_correction::seurat_anchors::AnchorSet;
 use bixverse_sc::sc_processing::pca::PcaSolver;
 use bixverse_sc_data::store::gene_file::write_gene_file;
 use bixverse_sc_data::store::interval_index::FeatureInterval;
+use bixverse_sc_data::store::v4::ChunkCodec;
 use bixverse_sc_data::store::v5::{FeatureKind, tf_idf_weights};
 use bixverse_sc_data::store::{
     chunk::CsrCellChunk, reader::ParallelSparseReader, writer::CellGeneSparseWriter,
@@ -696,7 +697,7 @@ fn triplet_store(dir: &TempDir, tag: &str, rel: &str, n_features: usize, target:
             .unwrap();
     }
     w.finalise().unwrap();
-    write_gene_file(&cf, &gf, None, false).unwrap();
+    write_gene_file(&cf, &gf, None, ChunkCodec::Lz4, false).unwrap();
     gf
 }
 

@@ -33,7 +33,7 @@ use thousands::Separable;
 use crate::prelude::*;
 use crate::store::gene_file::write_gene_file;
 use crate::store::v5::{FeatureKind, NormKind};
-use crate::store::{chunk::*, writer::*};
+use crate::store::{chunk::*, v4::ChunkCodec, writer::*};
 
 ////////////
 // Consts //
@@ -695,7 +695,13 @@ pub fn restore_archive(
         );
     }
 
-    write_gene_file(cell_path, gene_path, max_nnz_in_memory, verbose)?;
+    write_gene_file(
+        cell_path,
+        gene_path,
+        max_nnz_in_memory,
+        ChunkCodec::Lz4,
+        verbose,
+    )?;
 
     if verbose {
         println!("  Restore finished in {:.2?}.", start.elapsed());
@@ -841,6 +847,7 @@ mod tests {
             cells.to_str().unwrap(),
             genes.to_str().unwrap(),
             None,
+            ChunkCodec::Lz4,
             false,
         )
         .unwrap();

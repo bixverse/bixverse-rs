@@ -1,6 +1,6 @@
 # News
 
-## 0.14.1
+## 0.15.0
 
 Native MiloDE per-neighbourhood differential expression, neighbourhood grouping
 and the sc_analysis::milo module layout. Outside MiloDE, results are unchanged
@@ -21,6 +21,8 @@ at the same seed.
 - `SparseErrors` and `CoreErrors` gain `MajorRunExceedsBlock`.
 - The GPU kernels `spmm_csr_forward` and `spmm_csc_transpose_reduce` take a
   `row_lo` argument, the first row of the block they work on.
+- `store::gene_file::write_gene_file` takes a `codec: ChunkCodec` after
+  `max_nnz_in_memory`. `ChunkCodec::Lz4` writes the same bytes as before.
 
 ### Features
 
@@ -43,6 +45,8 @@ at the same seed.
 
 - The two-group Wilcoxon DGE and the one-vs-rest marker scan use much less
   memory on large stores.
+- `upgrade_store_to_v5` writes a gene file it rebuilds from a v5 cell file
+  with the requested codec instead of always lz4. Reads are unchanged.
 
 ## 0.14.0
 

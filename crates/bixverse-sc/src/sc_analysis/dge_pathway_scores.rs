@@ -1866,6 +1866,7 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
     use bixverse_sc_data::store::gene_file::write_gene_file;
+    use bixverse_sc_data::store::v4::ChunkCodec;
     use bixverse_sc_data::store::writer::CellGeneSparseWriter;
     use tempfile::{NamedTempFile, TempPath};
 
@@ -2293,6 +2294,7 @@ mod tests {
             cells.to_str().unwrap(),
             genes.to_str().unwrap(),
             None,
+            ChunkCodec::Lz4,
             false,
         )
         .expect("gene file");
