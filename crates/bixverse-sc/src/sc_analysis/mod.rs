@@ -32,4 +32,5 @@ pub mod regulon_binarise;
 pub mod scenic;
 #[cfg(feature = "multi-modal")]
 pub mod scslide;
+pub mod ucell;
 pub mod vision;

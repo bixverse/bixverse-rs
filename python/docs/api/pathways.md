@@ -17,7 +17,9 @@ Worked through in [Gene set analysis and GRN inference on PBMCs](../vignettes/ba
       heading_level: 3
       members:
         - aucell
+        - ucell
         - module_scores
+        - smooth_scores
         - ScMatrixRes
         - get_data
 

@@ -1081,14 +1081,50 @@ class AucellParams:
             following Aibar, et al. Ignored by the other two statistics.
         standardise: Shall each gene set's scores be z-scored across the cells. This
             is what makes `"ap"` comparable across gene sets of different size.
+        w_neg: Weight of the negative half of a signed signature: the score is
+            `max(0, auc(pos) - w_neg * auc(neg))`, the delta score of UCell v2.
+            Only read for signed signatures, which refuse `standardise`.
     """
 
     auc_type: Literal["recovery", "wilcox", "ap"] = "recovery"
     max_rank: float | None = None
     standardise: bool = False
+    w_neg: float = 1.0
 
     def __post_init__(self) -> None:
         check_range("max_rank", self.max_rank, 1, None, False, True)
+        check_range("w_neg", self.w_neg, 0, None, False, True)
+        _extras.run(self)
+
+
+@beartype(conf=_CONF)
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UcellParams:
+    """Wrapper function for parameters for UCell
+
+    UCell is a Mann-Whitney U over the within-cell ranks, capped at `max_rank`
+    and normalised to [0, 1]. Only detected genes are ranked; every undetected
+    gene sits at the cap. Ties take midranks, as pyUCell does by default.
+
+    Attributes:
+        max_rank: The rank cap. Set it to about the median number of detected
+            genes per cell: 1500 suits 10x Chromium, targeted panels (Xenium,
+            CosMx) and ADT data want it far lower. Keep it the same across
+            samples you want to compare.
+        w_neg: Weight of the negative half of a signed signature: the score is
+            `max(0, ucell(pos) - w_neg * ucell(neg))`.
+        missing_genes: Signature genes absent from the data. `"impute"` counts
+            them as undetected (filtered processed data), `"skip"` drops them
+            (targeted panels, where the gene was never measured).
+    """
+
+    max_rank: int = 1500
+    w_neg: float = 1.0
+    missing_genes: Literal["impute", "skip"] = "impute"
+
+    def __post_init__(self) -> None:
+        check_range("max_rank", self.max_rank, 1, None, False, True)
+        check_range("w_neg", self.w_neg, 0, None, False, True)
         _extras.run(self)
 
 
@@ -4223,6 +4259,7 @@ __all__ = [
     "SyntheticDataAdtParams",
     "SyntheticDataParams",
     "SyntheticDialogueParams",
+    "UcellParams",
     "VisionParams",
     "WnnParams",
 ]

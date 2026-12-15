@@ -1,5 +1,6 @@
-"""Pathway activity and HotSpot: module scores, AUCell, VISION, ULM / MLM
-and HotSpot gene autocorrelation and modules.
+"""Pathway activity and HotSpot: module scores, AUCell, UCell, VISION, ULM / MLM,
+kNN smoothing of any of those scores and HotSpot gene autocorrelation and
+modules.
 
 The work runs in Rust; results come back as `ScMatrixRes`, `LmActivityRes`,
 `VisionAutocorRes` and `Hotspot` records.
@@ -42,6 +43,7 @@ from bixverse.params import (
     AucellParams,
     HotspotParams,
     LmActivityParams,
+    UcellParams,
     VisionParams,
     to_rust,
 )
@@ -52,6 +54,7 @@ from bixverse.params import (
 
 GeneSets = Mapping[str, Sequence[str]]
 Signatures = Mapping[str, Mapping[str, Sequence[str]]]
+SignedGeneSets = Mapping[str, Sequence[str] | Mapping[str, Sequence[str]]]
 
 _CONF = BeartypeConf(is_pep484_tower=True)
 
@@ -254,6 +257,31 @@ def _signatures(sc: ScOrMc, gs_list: Signatures) -> list[tuple[np.ndarray, np.nd
 
 
 @beartype
+def _split_signed(
+    gs: Sequence[str] | Mapping[str, Sequence[str]],
+) -> tuple[list[str], list[str]]:
+    """Positive and negative gene ids of a plain or signed gene set.
+
+    Raises:
+        ValueError: If a signed set has keys other than `"pos"` and `"neg"`.
+    """
+    if not isinstance(gs, Mapping):
+        return list(gs), []
+    extra = set(gs) - {"pos", "neg"}
+    if extra:
+        raise ValueError(
+            f"A signed gene set takes the keys 'pos' and 'neg', got {sorted(extra)}."
+        )
+    return list(gs.get("pos", [])), list(gs.get("neg", []))
+
+
+@beartype
+def _is_signed(gs_list: SignedGeneSets) -> bool:
+    """Whether any gene set is given as `{"pos": ..., "neg": ...}`."""
+    return any(isinstance(gs, Mapping) for gs in gs_list.values())
+
+
+@beartype
 def _check_named(gs_list: Mapping[str, object]) -> None:
     """Check for a non-empty mapping of gene sets.
 
@@ -351,7 +379,7 @@ def module_scores(
 @beartype
 def aucell(
     sc: ScOrMc,
-    gs_list: GeneSets,
+    gs_list: SignedGeneSets,
     *,
     aucell_params: AucellParams | None = None,
     streaming: bool | None = None,
@@ -361,11 +389,14 @@ def aucell(
 
     Ranks the genes within each cell and scores how high a gene set sits;
     see `AucellParams` for the three statistics. Meta cells rank their raw
-    counts.
+    counts. A signed gene set, `{"pos": [...], "neg": [...]}`, returns the
+    delta score `max(0, auc(pos) - w_neg * auc(neg))` (UCell v2), which needs
+    `standardise` off.
 
     Args:
         sc: The experiment, a subset or meta cells.
-        gs_list: Gene set name to gene ids. Unknown ids warn and drop.
+        gs_list: Gene set name to gene ids, or to `{"pos": [...], "neg":
+            [...]}` (either key may be left out). Unknown ids warn and drop.
         aucell_params: The parameters. `None` uses the defaults.
         streaming: Read the cells in chunks. `None` decides by size; unused
             for meta cells.
@@ -385,7 +416,24 @@ def aucell(
     check_rna_counts(sc, "aucell", refuse=False)
     _check_named(gs_list)
     params = to_rust(aucell_params or AucellParams())
-    sets = [_gene_idx(sc, list(g)) for g in gs_list.values()]
+    if _is_signed(gs_list):
+        sigs = []
+        for gs in gs_list.values():
+            pos, neg = _split_signed(gs)
+            sigs.append((_gene_idx(sc, pos), _gene_idx(sc, neg)))
+        if isinstance(sc, MetaCells):
+            res = _bixverse.mc_aucell_signed(*csr_args(sc.raw), sigs, params, verbose)
+        else:
+            res = _bixverse.aucell_signed(
+                str(sc.cells_path),
+                sigs,
+                np.asarray(sc.cells_to_keep, dtype=np.uint32),
+                params,
+                _streaming(sc.n_cells, streaming, verbose),
+                verbose,
+            )
+        return _matrix_res(sc, res, list(gs_list))
+    sets = [_gene_idx(sc, _split_signed(g)[0]) for g in gs_list.values()]
     if isinstance(sc, MetaCells):
         res = _bixverse.mc_aucell(*csr_args(sc.raw), sets, params, verbose)
     else:
@@ -398,6 +446,131 @@ def aucell(
             verbose,
         )
     return _matrix_res(sc, res, list(gs_list))
+
+
+#########
+# UCell #
+#########
+
+
+@beartype
+def ucell(
+    sc: ScOrMc,
+    gs_list: SignedGeneSets,
+    *,
+    ucell_params: UcellParams | None = None,
+    streaming: bool | None = None,
+    verbose: Verbose = True,
+) -> ScMatrixRes:
+    """UCell scores.
+
+    A Mann-Whitney U over the within-cell gene ranks, capped at `max_rank` and
+    normalised to [0, 1]. Ranks the raw counts, which within a cell order the
+    genes as the normalised ones do. A signed gene set, `{"pos": [...], "neg":
+    [...]}`, returns `max(0, ucell(pos) - w_neg * ucell(neg))`.
+
+    Args:
+        sc: The experiment, a subset or meta cells.
+        gs_list: Gene set name to gene ids, or to `{"pos": [...], "neg":
+            [...]}` (either key may be left out). Unknown ids warn and are
+            imputed or dropped per `UcellParams.missing_genes`.
+        ucell_params: The parameters. `None` uses the defaults.
+        streaming: Read the cells in chunks. `None` decides by size; unused
+            for meta cells.
+        verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
+            method has it.
+
+    Returns:
+        The `ScMatrixRes`.
+
+    References:
+        Andreatta and Carmona, Comput. Struct. Biotechnol. J., 2021;
+        Andreatta and Carmona, Bioinformatics, 2026.
+
+    Examples:
+        >>> res = bv.pathways.ucell(sc, {"t_cells": {"pos": ["CD3E"], "neg": ["CD19"]}})
+        >>> sc.add_obs(bv.pathways.get_data(res))
+    """
+    check_rna_counts(sc, "ucell", refuse=False)
+    _check_named(gs_list)
+    params = to_rust(ucell_params or UcellParams())
+    sigs = []
+    for gs in gs_list.values():
+        pos, neg = _split_signed(gs)
+        pos_idx, neg_idx = _gene_idx(sc, pos), _gene_idx(sc, neg)
+        sigs.append(
+            (pos_idx, neg_idx, len(pos) - len(pos_idx), len(neg) - len(neg_idx))
+        )
+    if isinstance(sc, MetaCells):
+        res = _bixverse.mc_ucell(*csr_args(sc.raw), sigs, params, verbose)
+    else:
+        res = _bixverse.ucell(
+            str(sc.cells_path),
+            sigs,
+            np.asarray(sc.cells_to_keep, dtype=np.uint32),
+            params,
+            _streaming(sc.n_cells, streaming, verbose),
+            verbose,
+        )
+    return _matrix_res(sc, res, list(gs_list))
+
+
+@beartype
+def smooth_scores(
+    sc: ScOrMc,
+    res: ScMatrixRes,
+    *,
+    k: int = 10,
+    decay: float = 0.1,
+    up_only: bool = False,
+    suffix: str = "_knn",
+) -> ScMatrixRes:
+    """Smooth per-cell scores over the cached kNN.
+
+    UCell v2's kNN smoothing, for any `ScMatrixRes` (UCell, AUCell, VISION,
+    module scores, ULM): each cell becomes the weighted mean of itself and its
+    `k` nearest neighbours, the r-th neighbour weighted `(1 - decay)^r` and the
+    cell itself 1. Run `bv.graph.find_neighbours` first.
+
+    Args:
+        sc: The experiment, subset or meta cells the scores came from.
+        res: The scores.
+        k: Neighbours to use, at most the `k` of the cached kNN.
+        decay: Weight decay per neighbour rank, in [0, 1]. `0` is the plain
+            mean over the neighbourhood, `1` leaves the scores alone.
+        up_only: Keep the larger of the original and the smoothed score.
+        suffix: Appended to every column name, so both versions can sit in
+            obs.
+
+    Returns:
+        The smoothed `ScMatrixRes`, same rows.
+
+    Raises:
+        ValueError: If there is no cached kNN, it is stale, or `res` does not
+            cover the current cells of `sc`.
+
+    References:
+        Andreatta and Carmona, Bioinformatics, 2026.
+
+    Examples:
+        >>> bv.graph.find_neighbours(sc)
+        >>> smooth = bv.pathways.smooth_scores(sc, bv.pathways.ucell(sc, gene_sets))
+    """
+    _, idx, col = _rows(sc)
+    if res.index_col != col or not np.array_equal(res.cell_indices, idx):
+        raise ValueError(
+            "The scores do not cover the current cells of sc. Score again after "
+            "changing the cell filter."
+        )
+    knn, _ = _knn_for(sc, True, res.shape[0])
+    if knn is None:
+        raise ValueError("No cached kNN found. Run bv.graph.find_neighbours first.")
+    values = _bixverse.smooth_scores(
+        np.ascontiguousarray(res.values, dtype=np.float64), knn, k, decay, up_only
+    )
+    return dataclasses.replace(
+        res, values=values, columns=tuple(f"{c}{suffix}" for c in res.columns)
+    )
 
 
 @beartype

@@ -176,6 +176,7 @@ module that takes them; `Shared` goes to more than one.
         - ScenicGradientBoostingDefaults
         - ScenicParams
         - ScenicRandomForestDefaults
+        - UcellParams
         - VisionParams
 
 ## NMF

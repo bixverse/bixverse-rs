@@ -7,6 +7,7 @@ use std::time::Instant;
 use crate::prelude::*;
 use crate::sc_analysis::dge_pathway_scores::*;
 use crate::sc_analysis::fast_ranking::rank_within_rows_f32;
+use crate::sc_analysis::vision::SignatureGenes;
 
 //////////
 // Main //
@@ -86,4 +87,36 @@ where
     }
 
     Ok(all_results)
+}
+
+/// Calculate AUCell delta scores of signed signatures on metacell data
+///
+/// The meta cell twin of
+/// [crate::sc_analysis::dge_pathway_scores::calculate_aucell_signed].
+///
+/// ### Params
+///
+/// * `matrix` - Sparse matrix in CSR or CSC format, shape (cells, genes).
+///   `data_2` holds the counts to rank.
+/// * `sigs` - The signed signatures.
+/// * `params` - Optional [AucellParams]; `w_neg` weighs the negative half.
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// Delta scores in the form signatures x cells.
+pub fn calculate_aucell_signed_metacells<T>(
+    matrix: &CompressedSparseData2<T, f32>,
+    sigs: &[SignatureGenes],
+    params: Option<AucellParams>,
+    verbose: usize,
+) -> Result<Vec<Vec<f32>>, ScErrors>
+where
+    T: BixverseNumeric,
+{
+    let params = params.unwrap_or_default();
+    let sets = flatten_signed(sigs, &params)?;
+    let scores = calculate_aucell_metacells(matrix, &sets, Some(params), verbose)?;
+    Ok(combine_signed(scores, sigs, params.w_neg))
 }

@@ -1,11 +1,14 @@
 """Gene set scores, HotSpot gene modules and SCENIC regulons.
 
-Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).
+Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).
 
-Start with `aucell` for gene sets; `vision` takes signed signatures,
-`lm_activity` a weighted TF-target network. For modules call `hotspot_autocor`,
+Start with `aucell` or `ucell` for gene sets. Both also take signed sets,
+`{"pos": [...], "neg": [...]}`, and return the delta score
+`max(0, score(pos) - w_neg * score(neg))`; `vision` takes the same signed
+shape, `lm_activity` a weighted TF-target network. `smooth_scores` averages
+any of these scores over the cached kNN. For modules call `hotspot_autocor`,
 then `hotspot_gene_cor` on the genes that score, then
 `generate_hotspot_membership`. For regulons run `scenic_grn`,
 `identify_tf_to_genes`, `tf_to_genes_correlations`, optionally
@@ -83,6 +86,8 @@ from bixverse._core.pathways import (
     lm_activity,
     module_scores,
     prep_lm_network,
+    smooth_scores,
+    ucell,
     vision,
     vision_w_autocor,
 )
@@ -128,8 +133,10 @@ __all__ = [
     "run_cistarget",
     "scenic_gene_filter",
     "scenic_grn",
+    "smooth_scores",
     "tf_to_genes_correlations",
     "tf_to_genes_motif_enrichment",
+    "ucell",
     "vision",
     "vision_w_autocor",
 ]

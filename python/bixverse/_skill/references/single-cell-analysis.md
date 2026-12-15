@@ -301,7 +301,8 @@ prio = bv.lr.prioritise_interactions(
 | Method | Function | Input |
 |---|---|---|
 | Seurat module scores | `module_scores(sc, gs)` | name -> gene ids |
-| AUCell | `aucell(sc, gs, aucell_params=...)` | name -> gene ids |
+| AUCell | `aucell(sc, gs, aucell_params=...)` | name -> gene ids, or `{"pos", "neg"}` |
+| UCell | `ucell(sc, gs, ucell_params=...)` | name -> gene ids, or `{"pos", "neg"}` |
 | VISION | `vision(sc, sigs)`, `vision_w_autocor(sc, sigs, "pca")` | name -> `{"pos": [...], "neg": [...]}` |
 | ULM / MLM | `lm_activity(sc, net, lm_params=...)` | `source`, `target`, `weight` |
 
@@ -310,6 +311,13 @@ res = bv.pathways.aucell(sc, {"hypoxia": [...], "mes_like": [...]})
 sc.add_obs(bv.pathways.get_data(res))  # cell_idx + one column per set
 ```
 
+- Signed sets in `aucell` and `ucell` return `max(0, score(pos) - w_neg *
+  score(neg))`; `w_neg` sits on `AucellParams` / `UcellParams`. Signed AUCell
+  refuses `standardise=True`. UCell's `max_rank` (default 1500) wants to be
+  about the median detected genes per cell, far lower for panels and ADT.
+- `smooth_scores(sc, res, k=10, decay=0.1)` averages any `ScMatrixRes` over
+  the cached kNN (`find_neighbours` first) and suffixes the columns `_knn`.
+  It refuses scores computed before a change of the cell filter.
 - `lm_activity` returns `ScMatrixRes`, or `LmActivityRes` (`es`, `pvals`,
   `fdr`) with `p_values=True`, or `None` when no source keeps `tmin` targets.
 

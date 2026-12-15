@@ -2,6 +2,7 @@
 hand-written `ScenicParams` and the object plumbing on synthetic data.
 """
 
+import dataclasses
 from dataclasses import fields
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from bixverse.params import (
     ScenicParams,
     ScenicRandomForestDefaults,
     SyntheticDataParams,
+    UcellParams,
     VisionParams,
     to_rust,
 )
@@ -260,6 +262,63 @@ def test_subset_scores_equal_the_parent_rows(sc):
     np.testing.assert_array_equal(got.values, parent.values[idx])
 
 
+def test_signed_aucell_is_the_delta_of_two_runs(sc):
+    for auc_type in ("recovery", "wilcox", "ap"):
+        p = AucellParams(auc_type=auc_type, w_neg=0.5)
+        got = pathways.aucell(sc, VGS, aucell_params=p)
+        pos = pathways.aucell(sc, GS, aucell_params=p).values
+        expected = np.column_stack(
+            [pos[:, 0], np.maximum(pos[:, 0] - 0.5 * pos[:, 1], 0.0)]
+        )
+        np.testing.assert_allclose(got.values, expected, atol=1e-7)
+
+
+def test_signed_aucell_refuses_standardise(sc):
+    with pytest.raises(bv.BixverseError, match="standardise"):
+        pathways.aucell(sc, VGS, aucell_params=AucellParams(standardise=True))
+    with pytest.raises(ValueError, match="'pos' and 'neg'"):
+        pathways.aucell(sc, {"bad": {"up": GS["type_1"]}})
+
+
+def test_ucell_subset_rows_equal_the_parent_rows(sc):
+    sub = bv.SingleCellsSubset(sc, "cell_grp", "cell_type_1")
+    parent = pathways.ucell(sc, VGS)
+    got = pathways.ucell(sub, VGS)
+    rows = {c: i for i, c in enumerate(parent.cell_ids.tolist())}
+    idx = [rows[c] for c in got.cell_ids.tolist()]
+    np.testing.assert_array_equal(got.values, parent.values[idx])
+    assert np.all((parent.values >= 0) & (parent.values <= 1))
+
+
+def test_smooth_scores_round_trip(sc):
+    res = pathways.ucell(sc, GS)
+    smooth = pathways.smooth_scores(sc, res, k=5)
+    assert smooth.columns == ("type_1_knn", "type_2_knn")
+    assert smooth.shape == res.shape
+    np.testing.assert_array_equal(smooth.cell_indices, res.cell_indices)
+    same = pathways.smooth_scores(sc, res, decay=1.0)
+    np.testing.assert_array_equal(same.values, res.values)
+    up = pathways.smooth_scores(sc, res, up_only=True)
+    assert np.all(up.values >= res.values)
+    # works on any score, signed or not
+    assert pathways.smooth_scores(sc, pathways.vision(sc, VGS)).shape == (
+        sc.n_cells,
+        2,
+    )
+
+
+def test_smooth_scores_refuses_bad_input(sc):
+    res = pathways.ucell(sc, GS)
+    with pytest.raises(ValueError, match="current cells"):
+        pathways.smooth_scores(
+            sc, dataclasses.replace(res, cell_indices=res.cell_indices[::-1])
+        )
+    with pytest.raises(bv.BixverseError, match="exceeds"):
+        pathways.smooth_scores(sc, res, k=11)
+    with pytest.raises(bv.BixverseError, match="decay"):
+        pathways.smooth_scores(sc, res, decay=1.5)
+
+
 def test_vision_w_autocor_cached_and_searched_knn(sc):
     vp = VisionParams(n_perm=20, k=10, knn_method="exhaustive")
     a = pathways.vision_w_autocor(sc, VGS, "pca", vision_params=vp)
@@ -347,6 +406,10 @@ def test_binarise_regulon_activity(sc):
 
 def test_meta_cell_twins_run(mc):
     assert pathways.aucell(mc, GS).index_col == "meta_cell_idx"
+    assert pathways.aucell(mc, VGS).shape == (mc.n_cells, 2)
+    ucell = pathways.ucell(mc, VGS)
+    assert ucell.index_col == "meta_cell_idx"
+    assert pathways.smooth_scores(mc, ucell, k=6).shape == (mc.n_cells, 2)
     assert pathways.vision(mc, VGS).shape == (mc.n_cells, 2)
     auto = pathways.hotspot_autocor(
         mc,
@@ -400,3 +463,65 @@ def test_aucell_recovery_matches_pyscenic(tmp_path):
     res = pathways.aucell(sc, sets)
     assert res.cell_ids.tolist() == [f"cell_{i}" for i in range(n)]
     np.testing.assert_allclose(res.values, f["auc"], atol=1e-6)
+
+
+def _ucell_fixture(tmp_path):
+    """The pyUCell fixture and a store over its counts."""
+    import scipy.sparse as sp
+
+    f = np.load(Path(__file__).parent / "fixtures" / "ucell_pyucell.npz")
+    n, g = f["counts"].shape
+    sc = bv.io.load_csr(
+        tmp_path / "sc",
+        sp.csr_matrix(f["counts"]),
+        pl.DataFrame({"cell_id": [f"cell_{i}" for i in range(n)]}),
+        pl.DataFrame({"gene_id": [f"gene_{j}" for j in range(g)]}),
+        qc=QC,
+    )
+    return f, sc
+
+
+@pytest.mark.parametrize("missing", ["impute", "skip"])
+def test_ucell_matches_pyucell(tmp_path, missing):
+    # dev/gen_ucell_fixture.py: pyUCell 0.8.0, max_rank 12, w_neg 0.7
+    f, sc = _ucell_fixture(tmp_path)
+    genes = [f"gene_{j}" for j in range(60)]
+    sigs = {
+        "plain": genes[0:5],
+        "missing": [*genes[5:11], "absent_1", "absent_2"],
+        "signed": {"pos": genes[11:17], "neg": genes[17:21]},
+        "signed_missing": {
+            "pos": [*genes[21:25], "absent_3"],
+            "neg": [*genes[25:28], "absent_4"],
+        },
+        "neg_only": {"neg": genes[28:31]},
+        "wide": genes[31:41],
+    }
+    params = UcellParams(max_rank=12, w_neg=0.7, missing_genes=missing)
+    with pytest.warns(UserWarning, match="could not be matched"):
+        res = pathways.ucell(sc, sigs, ucell_params=params)
+    assert res.cell_ids.tolist() == [f"cell_{i}" for i in range(40)]
+    np.testing.assert_allclose(res.values, f[f"ucell_{missing}"], atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("up_only", "key"), [(False, "smoothed"), (True, "smoothed_up")]
+)
+def test_smooth_scores_matches_pyucell(up_only, key):
+    # dev/gen_ucell_fixture.py: pyUCell's smooth_knn_scores, decay 0.25, k 6
+    f = np.load(Path(__file__).parent / "fixtures" / "ucell_pyucell.npz")
+    got = bv._bixverse.smooth_scores(
+        np.ascontiguousarray(f["ucell_impute"]), f["knn"], 6, 0.25, up_only
+    )
+    np.testing.assert_allclose(got, f[key], atol=1e-6)
+
+
+def test_ucell_params_reject_bad_values():
+    with pytest.raises(ValueError):
+        UcellParams(max_rank=0)
+    with pytest.raises(ValueError):
+        UcellParams(w_neg=-0.1)
+    with pytest.raises(BeartypeCallHintParamViolation):
+        UcellParams(missing_genes="drop")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError):
+        AucellParams(w_neg=-1.0)

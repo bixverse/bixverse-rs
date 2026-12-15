@@ -266,8 +266,8 @@ Catching `bv.BixverseError` does not catch the Python-side `ValueError`s.
 ## Streaming
 
 `streaming: bool | None = None` on the count-reading methods (`find_hvg`,
-`gene_set_proportions`, `scrublet`, `scdblfinder`, `aucell`, `module_scores`,
-`vision`, `hotspot_*`, ...). `None` streams above
+`gene_set_proportions`, `scrublet`, `scdblfinder`, `aucell`, `ucell`,
+`module_scores`, `vision`, `hotspot_*`, ...). `None` streams above
 `bv.qc.N_CELLS_STREAMING_THRESHOLD` (100,000) kept cells; pass `True` to cap
 memory on smaller data. The loaders take `csc_mem_gb` for the CSR to CSC
 conversion buffers; `None` converts in one pass.

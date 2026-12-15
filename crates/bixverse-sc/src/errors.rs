@@ -244,6 +244,18 @@ pub enum ScErrors {
         minimum_mean: f64,
     },
 
+    // -- Gene set scoring --
+    /// The scores to smooth and the kNN graph cover a different number of cells
+    #[error(
+        "The scores cover {n_cells} cells but the kNN graph {n_knn_rows}; they must describe the same cells"
+    )]
+    ScoreKnnRowMismatch {
+        /// Rows of the score matrix
+        n_cells: usize,
+        /// Rows of the kNN graph
+        n_knn_rows: usize,
+    },
+
     // -- Hotspot --
     /// Invalid model chosen for Hotspot
     #[error("Invalid model type: {0}")]

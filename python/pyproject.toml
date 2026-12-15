@@ -130,7 +130,7 @@ exclude = ["**/*.ipynb"]
 # Optional extras and dev-only tooling that the type-check environment does not
 # install: mlx (Apple Silicon only), the torch and jax backends of `bixverse.nn`,
 # the scVI validation scripts in `dev/` and `tests/test_scvi_parity.py`, and
-# the fixture generators in `dev/` (anndata, pySCENIC).
+# the fixture generators in `dev/` (anndata, pySCENIC, pyUCell).
 allowed-unresolved-imports = [
     "mlx.**",
     "torch.**",
@@ -142,6 +142,7 @@ allowed-unresolved-imports = [
     "sklearn.**",
     "pyscenic.**",
     "ctxcore.**",
+    "pyucell.**",
 ]
 
 [tool.ty.rules]

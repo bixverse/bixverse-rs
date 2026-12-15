@@ -16,6 +16,8 @@ use crate::prelude::*;
 use crate::sc_analysis::fast_ranking::{
     GeneGroupStats, NO_GROUP, pack_two_group, rank_cell_into, rank_sum_two_groups, split_by_offsets,
 };
+use crate::sc_analysis::ucell::signed_delta;
+use crate::sc_analysis::vision::SignatureGenes;
 use bixverse_core::core::math::stats::{p_adjust_fdr, z_scores_to_pval};
 
 /////////
@@ -1346,11 +1348,10 @@ const AUC_MAX_RANK_FRAC: f64 = 0.05;
 
 /// Parameters for the AUCell-type scoring functions
 ///
-/// The default is the recovery-curve AUC, i.e. AUCell as published. Derived
-/// rather than hand-written so it cannot drift away from [AucType]'s default.
+/// The default is the recovery-curve AUC, i.e. AUCell as published.
 /// Deserialises from the R `params_sc_aucell()` list; missing keys take the
 /// defaults.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default)]
 pub struct AucellParams {
     /// Which statistic to compute.
@@ -1367,6 +1368,27 @@ pub struct AucellParams {
     /// sets: its set-size dependency is a constant shift and scale per gene
     /// set, so standardising the row removes it exactly.
     pub standardise: bool,
+    /// Weight of the negative half of a signed signature in the delta score,
+    /// see [signed_delta]. Only read by [calculate_aucell_signed] and its meta
+    /// cell twin.
+    pub w_neg: f32,
+}
+
+impl Default for AucellParams {
+    /// The recovery-curve AUC, auto-picked cutoff, no standardisation,
+    /// `w_neg = 1`.
+    ///
+    /// ### Returns
+    ///
+    /// The default [AucellParams]
+    fn default() -> Self {
+        Self {
+            auc_type: AucType::default(),
+            max_rank: None,
+            standardise: false,
+            w_neg: 1.0,
+        }
+    }
 }
 
 impl AucellParams {
@@ -1377,15 +1399,17 @@ impl AucellParams {
     /// * `auc_type` - Which statistic to compute.
     /// * `max_rank` - Rank cutoff for the recovery-curve AUC. `None` auto-picks.
     /// * `standardise` - Z-score each gene set's scores across cells.
+    /// * `w_neg` - Weight of the negative half of a signed signature.
     ///
     /// ### Returns
     ///
     /// The populated [AucellParams]
-    pub fn new(auc_type: AucType, max_rank: Option<usize>, standardise: bool) -> Self {
+    pub fn new(auc_type: AucType, max_rank: Option<usize>, standardise: bool, w_neg: f32) -> Self {
         Self {
             auc_type,
             max_rank,
             standardise,
+            w_neg,
         }
     }
 }
@@ -1855,6 +1879,122 @@ pub fn calculate_aucell_streaming<S: SingleCellReading>(
     }
 
     Ok(all_results)
+}
+
+////////////
+// Signed //
+////////////
+
+/// Flatten signed signatures into AUCell gene sets
+///
+/// Positive halves first, then the negative ones, so signature `i` reads rows
+/// `i` and `m + i` of the scores.
+///
+/// ### Params
+///
+/// * `sigs` - The signed signatures
+/// * `params` - The AUCell parameters; standardised scores leave `[0, 1]`, so
+///   the delta score refuses them
+///
+/// ### Returns
+///
+/// The `2 m` gene sets, or [CoreErrors::InvalidArgument].
+pub(crate) fn flatten_signed(
+    sigs: &[SignatureGenes],
+    params: &AucellParams,
+) -> Result<Vec<Vec<usize>>, ScErrors> {
+    if params.standardise {
+        return Err(CoreErrors::InvalidArgument(
+            "the signed AUCell delta needs scores in [0, 1]; switch standardise off".into(),
+        )
+        .into());
+    }
+    if params.w_neg.is_nan() || params.w_neg < 0.0 {
+        return Err(CoreErrors::InvalidArgument("w_neg must be non-negative".into()).into());
+    }
+    Ok(sigs
+        .iter()
+        .map(|s| s.positive.clone())
+        .chain(sigs.iter().map(|s| s.negative.clone()))
+        .collect())
+}
+
+/// Combine the flattened AUCell rows into delta scores
+///
+/// An empty half counts as `0`, which also keeps the Mann-Whitney AUC of an
+/// empty set (`0 / 0`) out of the result.
+///
+/// ### Params
+///
+/// * `scores` - The `2 m` rows from the gene sets of [flatten_signed]
+/// * `sigs` - The signed signatures
+/// * `w_neg` - Weight of the negative half
+///
+/// ### Returns
+///
+/// One row of delta scores per signature.
+pub(crate) fn combine_signed(
+    scores: Vec<Vec<f32>>,
+    sigs: &[SignatureGenes],
+    w_neg: f32,
+) -> Vec<Vec<f32>> {
+    let m = sigs.len();
+    let (pos, neg) = scores.split_at(m);
+    sigs.par_iter()
+        .zip(pos.par_iter().zip(neg))
+        .map(|(sig, (p, n))| {
+            p.iter()
+                .zip(n)
+                .map(|(&p, &n)| {
+                    let p = if sig.positive.is_empty() { 0.0 } else { p };
+                    let n = if sig.negative.is_empty() { 0.0 } else { n };
+                    signed_delta(p, n, w_neg)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Calculate AUCell delta scores of signed signatures
+///
+/// UCell v2's delta score on top of AUCell: each half is scored as its own
+/// gene set in one pass, then combined as `max(0, pos - w_neg * neg)`, see
+/// [signed_delta]. Every [AucType] works; `standardise` does not.
+///
+/// ### Params
+///
+/// * `reader` - Reader over the cell-based count store.
+/// * `sigs` - The signed signatures.
+/// * `cells_to_keep` - Indices of the cells to score.
+/// * `params` - Optional [AucellParams]; `w_neg` weighs the negative half.
+/// * `streaming` - Read the cells in chunks, see [calculate_aucell_streaming].
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// Delta scores in the form signatures x cells.
+///
+/// ### References
+///
+/// Aibar, et al., Nat Methods, 2017; Andreatta and Carmona, Bioinformatics,
+/// 2026
+pub fn calculate_aucell_signed<S: SingleCellReading>(
+    reader: &S,
+    sigs: &[SignatureGenes],
+    cells_to_keep: &[usize],
+    params: Option<AucellParams>,
+    streaming: bool,
+    verbose: usize,
+) -> Result<Vec<Vec<f32>>, ScErrors> {
+    let params = params.unwrap_or_default();
+    let sets = flatten_signed(sigs, &params)?;
+    let scores = if streaming {
+        calculate_aucell_streaming(reader, &sets, cells_to_keep, Some(params), verbose)?
+    } else {
+        calculate_aucell(reader, &sets, cells_to_keep, Some(params), verbose)?
+    };
+    Ok(combine_signed(scores, sigs, params.w_neg))
 }
 
 ///////////
@@ -2537,5 +2677,75 @@ mod tests {
             Some(AucType::AveragePrecision)
         ));
         assert!(parse_auc_type("nonsense").is_none());
+    }
+
+    /// The signed path equals two plain AUCell runs combined by hand, for
+    /// every statistic, streaming or not; an empty half counts as zero.
+    #[test]
+    fn test_aucell_signed_matches_two_runs() {
+        let dense: Vec<Vec<u32>> = vec![
+            vec![5, 0, 3, 0, 11, 0, 2, 1],
+            vec![0, 7, 0, 1, 0, 4, 0, 9],
+            vec![1, 1, 0, 0, 6, 0, 0, 2],
+            vec![3, 2, 8, 0, 0, 1, 4, 0],
+        ];
+        let temp = NamedTempFile::new().unwrap().into_temp_path();
+        let reader = reader_for(&temp, &dense);
+        let cells: Vec<usize> = (0..dense.len()).collect();
+
+        let sigs = vec![
+            SignatureGenes {
+                positive: vec![0, 4],
+                negative: vec![1, 7],
+            },
+            SignatureGenes {
+                positive: vec![2, 6],
+                negative: vec![],
+            },
+            SignatureGenes {
+                positive: vec![],
+                negative: vec![3],
+            },
+        ];
+
+        for auc_type in [
+            AucType::Recovery,
+            AucType::MannWhitney,
+            AucType::AveragePrecision,
+        ] {
+            let params = AucellParams::new(auc_type, Some(3), false, 0.5);
+            let pos: Vec<Vec<usize>> = sigs.iter().map(|s| s.positive.clone()).collect();
+            let neg: Vec<Vec<usize>> = sigs.iter().map(|s| s.negative.clone()).collect();
+            let p = calculate_aucell(&reader, &pos, &cells, Some(params), 0).unwrap();
+            let n = calculate_aucell(&reader, &neg, &cells, Some(params), 0).unwrap();
+
+            for streaming in [false, true] {
+                let got =
+                    calculate_aucell_signed(&reader, &sigs, &cells, Some(params), streaming, 0)
+                        .unwrap();
+                for (i, sig) in sigs.iter().enumerate() {
+                    for c in 0..cells.len() {
+                        let pv = if sig.positive.is_empty() {
+                            0.0
+                        } else {
+                            p[i][c]
+                        };
+                        let nv = if sig.negative.is_empty() {
+                            0.0
+                        } else {
+                            n[i][c]
+                        };
+                        assert_relative_eq!(got[i][c], (pv - 0.5 * nv).max(0.0), epsilon = 1e-7);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Standardised scores leave [0, 1], so the delta refuses them.
+    #[test]
+    fn test_aucell_signed_refuses_standardise() {
+        let params = AucellParams::new(AucType::Recovery, None, true, 1.0);
+        assert!(flatten_signed(&[], &params).is_err());
     }
 }

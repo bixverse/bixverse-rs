@@ -15,9 +15,10 @@
 #
 # The methods fall into three broad categories:
 #
-# - The first, module scores, AUCell and VISION, takes *pre-defined* gene sets
-#   and scores them per cell. ULM and MLM do the same for signed networks and
-#   show up after SCENIC, scoring its TF-to-gene links.
+# - The first, module scores, AUCell, UCell and VISION, takes *pre-defined*
+#   gene sets and scores them per cell, optionally smoothed over the kNN. ULM
+#   and MLM do the same for signed networks and show up after SCENIC, scoring
+#   its TF-to-gene links.
 # - The second, Hotspot and SCENIC, *discovers* gene programmes and regulatory
 #   relationships from the data itself.
 # - The third, NMF, also *discovers* gene programmes, via matrix factorisation,
@@ -48,6 +49,7 @@ from bixverse.params import (
     NeighboursParams,
     NmfConsensusParams,
     ScenicParams,
+    UcellParams,
     VisionParams,
 )
 
@@ -228,6 +230,97 @@ auc_scores = bv.pathways.aucell(
 )
 
 plot_scores_on_umap(auc_scores, "AUC")
+plt.show()
+
+# %% [markdown]
+# ### UCell
+#
+# [UCell](https://doi.org/10.1093/bioinformatics/btag055) is a close cousin of
+# the `"wilcox"` AUC: a Mann-Whitney U over the within-cell gene ranks, scaled
+# to [0, 1]. The twist is the rank cap `max_rank`. Only detected genes get a
+# rank; anything past the cap, and every undetected gene, sits at the cap. So
+# the long tail of zeros can't wash out the signal, and the score of a cell
+# doesn't depend on what else is in the data. The authors suggest setting
+# `max_rank` to about the median number of detected genes per cell. The
+# default of 1500 is meant for deeper 10x data than PBMC3k, so we take the
+# median from the QC columns instead.
+
+# %%
+median_nnz = int(sc.obs(filtered=True, cols=["nnz"])["nnz"].median())
+ucell_params = UcellParams(max_rank=median_nnz)
+
+ucell_scores = bv.pathways.ucell(sc, lineage_sets, ucell_params=ucell_params)
+
+print(f"max_rank: {median_nnz}")
+plot_scores_on_umap(ucell_scores, "UCell")
+plt.show()
+
+# %% [markdown]
+# #### Signed gene sets
+#
+# Since v2 UCell takes positive and negative genes in one signature and
+# returns the delta score `max(0, score(pos) - w_neg * score(neg))`. That's
+# handy when two populations share a programme: the cytotoxic NK markers also
+# pick up cytotoxic T cells, and subtracting the T cell genes should leave the
+# NK cells. The same `{"pos": ..., "neg": ...}` shape works in `aucell()`,
+# with `w_neg` on `AucellParams` (as long as `standardise` stays off, the
+# delta needs scores in [0, 1]).
+
+# %%
+signed_sets = {
+    "Cytotoxic NK": {"pos": lineage_sets["Cytotoxic NK"]},
+    "Cytotoxic NK, not T": {
+        "pos": lineage_sets["Cytotoxic NK"],
+        "neg": lineage_sets["T cell"],
+    },
+}
+
+signed_scores = bv.pathways.ucell(sc, signed_sets, ucell_params=ucell_params)
+
+plot_scores_on_umap(signed_scores, "UCell")
+plt.show()
+
+# %% [markdown]
+# The cytotoxic T cells on the way into the T cell island drop out, the NK tip
+# stays.
+
+# %% [markdown]
+# ### Smoothing scores over the kNN
+#
+# Single cell data are sparse, so per-cell scores are noisy and small marker
+# sets leave plenty of cells at exactly zero. UCell v2 smooths the scores over
+# the k nearest neighbours: each cell becomes the weighted mean of itself and
+# its neighbours, the r-th neighbour weighted `(1 - decay)^r`. `decay = 0` is
+# the plain neighbourhood mean, `decay = 1` does nothing. In `bixverse` this
+# lives in `smooth_scores()` and takes any score matrix (UCell, AUCell,
+# VISION, module scores), using the kNN that `find_neighbours()` cached. The
+# columns come back with a `_knn` suffix, so both versions can sit in obs.
+
+# %%
+ucell_smoothed = bv.pathways.smooth_scores(sc, ucell_scores, k=10, decay=0.1)
+
+plot_scores_on_umap(ucell_smoothed, "UCell, kNN smoothed")
+plt.show()
+
+# %% [markdown]
+# How many cells sit at exactly zero, before and after:
+
+# %%
+pl.DataFrame(
+    {
+        "gene_set": list(ucell_scores.columns),
+        "zero_raw": (ucell_scores.values == 0).mean(axis=0),
+        "zero_smoothed": (ucell_smoothed.values == 0).mean(axis=0),
+    }
+)
+
+# %% [markdown]
+# Same thing for the module scores from above:
+
+# %%
+module_smoothed = bv.pathways.smooth_scores(sc, module_scores)
+
+plot_scores_on_umap(module_smoothed, "Module score, kNN smoothed (scaled)", scale=True)
 plt.show()
 
 # %% [markdown]

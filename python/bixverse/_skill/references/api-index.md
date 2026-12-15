@@ -286,8 +286,10 @@ Gene set scores, HotSpot gene modules and SCENIC regulons.
 - `run_cistarget`: CisTarget motif enrichment of gene sets.
 - `scenic_gene_filter`: Genes with enough counts and enough expressing cells.
 - `scenic_grn`: GRN inference, the GENIE3 / GRNBoost2 step of SCENIC.
+- `smooth_scores`: Smooth per-cell scores over the cached kNN.
 - `tf_to_genes_correlations`: Sign the TF to gene links by correlation.
 - `tf_to_genes_motif_enrichment`: Motif support for the TF to gene links.
+- `ucell`: UCell scores.
 - `vision`: VISION signature scores.
 - `vision_w_autocor`: VISION scores with their local autocorrelation.
 
@@ -570,6 +572,7 @@ Parameter bundles for the single cell suite.
 - `SyntheticDataAdtParams`: Default parameters for generation of synthetic single cell data (ADT)
 - `SyntheticDataParams`: Default parameters for generation of synthetic single cell data (RNA)
 - `SyntheticDialogueParams`: Default parameters for generation of synthetic DIALOGUE data
+- `UcellParams`: Wrapper function for parameters for UCell
 - `VisionParams`: Wrapper function for parameters for VISION with auto-correlation
 - `WnnParams`: Wrapper function for WNN parameters
 - `ScenicParams`: Constructor for SCENIC parameters.

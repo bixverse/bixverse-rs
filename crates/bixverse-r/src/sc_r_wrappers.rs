@@ -3448,6 +3448,7 @@ impl FromRList for AucellParams {
             auc_type,
             max_rank,
             standardise,
+            w_neg: defaults.w_neg,
         })
     }
 }

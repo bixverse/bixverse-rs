@@ -1006,6 +1006,43 @@ def mc_aucell(
     params: dict[str, object],
     verbose: int = 1,
 ) -> np.ndarray: ...
+def aucell_signed(
+    f_path: str,
+    sigs: list[tuple[np.ndarray, np.ndarray]],
+    cells_to_keep: np.ndarray,
+    params: dict[str, object],
+    streaming: bool,
+    verbose: int = 1,
+) -> np.ndarray: ...
+def mc_aucell_signed(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    shape: tuple[int, int],
+    sigs: list[tuple[np.ndarray, np.ndarray]],
+    params: dict[str, object],
+    verbose: int = 1,
+) -> np.ndarray: ...
+def ucell(
+    f_path: str,
+    sigs: list[tuple[np.ndarray, np.ndarray, int, int]],
+    cells_to_keep: np.ndarray,
+    params: dict[str, object],
+    streaming: bool,
+    verbose: int = 1,
+) -> np.ndarray: ...
+def mc_ucell(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    shape: tuple[int, int],
+    sigs: list[tuple[np.ndarray, np.ndarray, int, int]],
+    params: dict[str, object],
+    verbose: int = 1,
+) -> np.ndarray: ...
+def smooth_scores(
+    scores: np.ndarray, knn: np.ndarray, k: int, decay: float, up_only: bool
+) -> np.ndarray: ...
 def regulon_thresholds(
     auc: np.ndarray, params: dict[str, object]
 ) -> dict[str, Any]: ...

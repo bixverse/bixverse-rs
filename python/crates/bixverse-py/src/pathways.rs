@@ -4,7 +4,8 @@
 //! `rs_hotspot_autocor`, `rs_hotspot_gene_cor`, `rs_hotspot_cluster_genes`,
 //! `rs_scenic_gene_filter`, `rs_scenic_grn(_streaming)`, `rs_top_k_targets`,
 //! `rs_importance_threshold`, `rs_pairwise_gene_cors`, `rs_cistarget` and
-//! their `rs_mc_*` meta cell siblings.
+//! their `rs_mc_*` meta cell siblings, plus UCell, signed AUCell and the kNN
+//! score smoothing, which have no R twin yet.
 //!
 //! The numerics live in `bixverse-sc` and `bixverse-methods`; this only moves
 //! buffers. Every index is 0-based. A meta cell matrix crosses as its CSR
@@ -15,7 +16,9 @@ use bixverse_methods::enrichment::lm_activity::{
     FeatureSetWeights, LmActivityParams, LmActivityRes,
 };
 use bixverse_methods::methods::cis_target::{cistarget_gene_sets, parse_rcc_type};
-use bixverse_sc::mc_analysis::aucell::calculate_aucell_metacells;
+use bixverse_sc::mc_analysis::aucell::{
+    calculate_aucell_metacells, calculate_aucell_signed_metacells,
+};
 use bixverse_sc::mc_analysis::hotspot_mc::{hotspot_autocor_metacells, hotspot_gene_cor_metacells};
 use bixverse_sc::mc_analysis::lm_activity_mc::calculate_lm_activity_metacells;
 use bixverse_sc::mc_analysis::metrics::pairwise_gene_correlations_in_memory;
@@ -23,7 +26,7 @@ use bixverse_sc::mc_analysis::scenic_metacells::run_scenic_grn_in_memory;
 use bixverse_sc::mc_analysis::vision_mc::calculate_vision_metacells;
 use bixverse_sc::prelude::{KnnParams, ScErrors};
 use bixverse_sc::sc_analysis::dge_pathway_scores::{
-    AucellParams, calculate_aucell, calculate_aucell_streaming,
+    AucellParams, calculate_aucell, calculate_aucell_signed, calculate_aucell_streaming,
 };
 use bixverse_sc::sc_analysis::hotspot::{
     HotSpotGeneRes, HotSpotPairRes, HotSpotParams, Hotspot, PAIR_STREAM_BATCH_SIZE,
@@ -35,6 +38,9 @@ use bixverse_sc::sc_analysis::regulon_binarise::{BinariseParams, derive_regulon_
 use bixverse_sc::sc_analysis::scenic::{
     ImportanceLink, ScenicParams, importance_threshold_links, run_scenic_grn,
     run_scenic_grn_streaming, scenic_gene_filter, top_k_links,
+};
+use bixverse_sc::sc_analysis::ucell::{
+    UcellParams, UcellSignature, calculate_ucell, calculate_ucell_in_memory, smooth_scores_knn,
 };
 use bixverse_sc::sc_analysis::vision::{
     SignatureGenes, VisionAutocorRes, calculate_vision, calculate_vision_streaming,
@@ -61,6 +67,15 @@ use pyo3::types::{PyDict, PyList};
 
 /// A signature as its positive and negative 0-based gene indices.
 type PySignature<'py> = (PyReadonlyArray1<'py, u32>, PyReadonlyArray1<'py, u32>);
+
+/// A UCell signature: positive and negative 0-based gene indices, then the
+/// number of positive and negative gene ids the store does not have.
+type PyUcellSignature<'py> = (
+    PyReadonlyArray1<'py, u32>,
+    PyReadonlyArray1<'py, u32>,
+    usize,
+    usize,
+);
 
 /// A weighted feature set: 0-based gene indices and their weights.
 type PyFeatureSet<'py> = (PyReadonlyArray1<'py, u32>, PyReadonlyArray1<'py, f64>);
@@ -97,6 +112,29 @@ fn signatures(sigs: &[PySignature<'_>]) -> PyResult<Vec<SignatureGenes>> {
             Ok(SignatureGenes {
                 positive: index_vec(pos)?,
                 negative: index_vec(neg)?,
+            })
+        })
+        .collect()
+}
+
+/// UCell signatures as [UcellSignature]
+///
+/// ### Params
+///
+/// * `sigs` - `(positive, negative, n_missing_pos, n_missing_neg)` per
+///   signature
+///
+/// ### Returns
+///
+/// The signatures, or an error on a non-contiguous index array.
+fn ucell_signatures(sigs: &[PyUcellSignature<'_>]) -> PyResult<Vec<UcellSignature>> {
+    sigs.iter()
+        .map(|(pos, neg, n_missing_pos, n_missing_neg)| {
+            Ok(UcellSignature {
+                positive: index_vec(pos)?,
+                negative: index_vec(neg)?,
+                n_missing_pos: *n_missing_pos,
+                n_missing_neg: *n_missing_neg,
             })
         })
         .collect()
@@ -469,6 +507,190 @@ pub fn mc_aucell<'py>(
         .detach(|| calculate_aucell_metacells(&m, &sets, Some(params), verbose))
         .map_err(BvErr::from)?;
     by_set_array(py, &res)
+}
+
+/// Signed AUCell delta scores over the store
+///
+/// ### Params
+///
+/// * `f_path` - The cell-based binary
+/// * `sigs` - `(positive, negative)` 0-based gene indices per signature
+/// * `cells_to_keep` - 0-based cells to score
+/// * `params` - `to_rust(AucellParams)`
+/// * `streaming` - Read the cells in chunks
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// `(n_cells, n_signatures)` `float64` scores.
+#[pyfunction]
+#[pyo3(signature = (f_path, sigs, cells_to_keep, params, streaming, verbose = 1))]
+pub fn aucell_signed<'py>(
+    py: Python<'py>,
+    f_path: &str,
+    sigs: Vec<PySignature<'py>>,
+    cells_to_keep: PyReadonlyArray1<'py, u32>,
+    params: &Bound<'py, PyAny>,
+    streaming: bool,
+    verbose: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let params: AucellParams = from_py(params, "AUCell params")?;
+    let sigs = signatures(&sigs)?;
+    let cells = index_vec(&cells_to_keep)?;
+    let reader = ParallelSparseReader::new(f_path).map_err(BvErr::from)?;
+    let res = py
+        .detach(|| {
+            calculate_aucell_signed(&reader, &sigs, &cells, Some(params), streaming, verbose)
+        })
+        .map_err(BvErr::from)?;
+    by_set_array(py, &res)
+}
+
+/// Signed AUCell delta scores over meta cells
+///
+/// ### Params
+///
+/// * `data` - CSR raw counts
+/// * `indices` - CSR column indices
+/// * `indptr` - CSR row pointers
+/// * `shape` - `(n_metacells, n_genes)`
+/// * `sigs` - `(positive, negative)` 0-based gene indices per signature
+/// * `params` - `to_rust(AucellParams)`
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// `(n_metacells, n_signatures)` `float64` scores.
+#[pyfunction]
+#[pyo3(signature = (data, indices, indptr, shape, sigs, params, verbose = 1))]
+#[allow(clippy::too_many_arguments)]
+pub fn mc_aucell_signed<'py>(
+    py: Python<'py>,
+    data: PyReadonlyArray1<'py, f32>,
+    indices: PyReadonlyArray1<'py, u32>,
+    indptr: PyReadonlyArray1<'py, i64>,
+    shape: (usize, usize),
+    sigs: Vec<PySignature<'py>>,
+    params: &Bound<'py, PyAny>,
+    verbose: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let params: AucellParams = from_py(params, "AUCell params")?;
+    let sigs = signatures(&sigs)?;
+    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let res = py
+        .detach(|| calculate_aucell_signed_metacells(&m, &sigs, Some(params), verbose))
+        .map_err(BvErr::from)?;
+    by_set_array(py, &res)
+}
+
+///////////
+// UCell //
+///////////
+
+/// UCell scores over the store
+///
+/// ### Params
+///
+/// * `f_path` - The cell-based binary
+/// * `sigs` - `(positive, negative, n_missing_pos, n_missing_neg)` per
+///   signature
+/// * `cells_to_keep` - 0-based cells to score
+/// * `params` - `to_rust(UcellParams)`
+/// * `streaming` - Read the cells in chunks
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// `(n_cells, n_signatures)` `float64` scores.
+#[pyfunction]
+#[pyo3(signature = (f_path, sigs, cells_to_keep, params, streaming, verbose = 1))]
+pub fn ucell<'py>(
+    py: Python<'py>,
+    f_path: &str,
+    sigs: Vec<PyUcellSignature<'py>>,
+    cells_to_keep: PyReadonlyArray1<'py, u32>,
+    params: &Bound<'py, PyAny>,
+    streaming: bool,
+    verbose: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let params: UcellParams = from_py(params, "UCell params")?;
+    let sigs = ucell_signatures(&sigs)?;
+    let cells = index_vec(&cells_to_keep)?;
+    let reader = ParallelSparseReader::new(f_path).map_err(BvErr::from)?;
+    let res = py
+        .detach(|| calculate_ucell(&reader, &sigs, &cells, Some(params), streaming, verbose))
+        .map_err(BvErr::from)?;
+    by_set_array(py, &res)
+}
+
+/// UCell scores over meta cells
+///
+/// ### Params
+///
+/// * `data` - CSR raw counts
+/// * `indices` - CSR column indices
+/// * `indptr` - CSR row pointers
+/// * `shape` - `(n_metacells, n_genes)`
+/// * `sigs` - `(positive, negative, n_missing_pos, n_missing_neg)` per
+///   signature
+/// * `params` - `to_rust(UcellParams)`
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// `(n_metacells, n_signatures)` `float64` scores.
+#[pyfunction]
+#[pyo3(signature = (data, indices, indptr, shape, sigs, params, verbose = 1))]
+#[allow(clippy::too_many_arguments)]
+pub fn mc_ucell<'py>(
+    py: Python<'py>,
+    data: PyReadonlyArray1<'py, f32>,
+    indices: PyReadonlyArray1<'py, u32>,
+    indptr: PyReadonlyArray1<'py, i64>,
+    shape: (usize, usize),
+    sigs: Vec<PyUcellSignature<'py>>,
+    params: &Bound<'py, PyAny>,
+    verbose: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let params: UcellParams = from_py(params, "UCell params")?;
+    let sigs = ucell_signatures(&sigs)?;
+    let m = csr_from_parts((&data, &indices, &indptr, shape), |x| x as u32)?;
+    let res = py
+        .detach(|| calculate_ucell_in_memory(&m, &sigs, Some(params), verbose))
+        .map_err(BvErr::from)?;
+    by_set_array(py, &res)
+}
+
+/// Smooth per-cell scores over the kNN
+///
+/// ### Params
+///
+/// * `scores` - `(n_cells, n_cols)` `float64` scores, C-contiguous
+/// * `knn` - `(n_cells, k_knn)` `uint32` neighbours, nearest first, self
+///   excluded, C-contiguous
+/// * `k` - Neighbours to use
+/// * `decay` - Weight decay per neighbour rank
+/// * `up_only` - Keep the larger of the original and the smoothed score
+///
+/// ### Returns
+///
+/// `(n_cells, n_cols)` `float64` smoothed scores.
+#[pyfunction]
+pub fn smooth_scores<'py>(
+    py: Python<'py>,
+    scores: PyReadonlyArray2<'py, f64>,
+    knn: PyReadonlyArray2<'py, u32>,
+    k: usize,
+    decay: f64,
+    up_only: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (n_cells, n_cols) = (scores.shape()[0], scores.shape()[1]);
+    let k_knn = knn.shape()[1];
+    let (s, nn) = (scores.c_slice()?, knn.c_slice()?);
+    let res = py
+        .detach(|| smooth_scores_knn(s, n_cols, nn, k_knn, k, decay, up_only))
+        .map_err(BvErr::from)?;
+    flat_array(py, res, n_cells, n_cols)
 }
 
 /// On/off thresholds per regulon
