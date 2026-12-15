@@ -203,14 +203,18 @@ Batch correction and integration metrics.
 Marker genes, donor-aware differential expression and differential abundance.
 
 - `MeldRes`: MELD densities.
+- `MiloDe`: MiloDE: differential expression within each neighbourhood.
 - `MiloR`: Milo neighbourhoods and their test.
 - `MiloRParams`: Parameters for the Milo neighbourhoods.
 - `PseudoBulked`: Pseudobulked counts.
 - `ScNebula`: NEBULA fits.
 - `ScSpecificMarkers`: One-vs-many specific markers.
 - `add_nhoods_info`: The majority cell type of each neighbourhood.
+- `de_nhoods`: MiloDE: differential expression within each neighbourhood.
+- `filter_nhoods`: A redundancy-free subset of the neighbourhoods.
 - `find_all_markers`: One-vs-rest Wilcoxon or logistic regression DGE for every group.
 - `find_markers`: Wilcoxon or logistic regression DGE between two groups of cells.
+- `find_nhood_group_markers`: Marker genes of one neighbourhood group, replicated by sample.
 - `find_specific_markers`: Markers that hold up against every rival group separately.
 - `get_differential_abundance_res`: The differential abundance table; warns and returns `None` if untested.
 - `get_index_cells`: The neighbourhood index cells, 0-based positions among the kept cells.
@@ -219,11 +223,14 @@ Marker genes, donor-aware differential expression and differential abundance.
 - `get_milor_abundances`: Milo neighbourhoods and their cell counts per sample.
 - `get_params`: The parameters of the run.
 - `get_pseudobulked`: Pseudobulk groups of cells.
+- `group_nhoods`: Group differentially abundant neighbourhoods into communities.
 - `meld`: MELD sample densities over the kNN graph.
 - `nebula`: NEBULA's negative binomial gamma mixed model.
 - `pseudobulk_dge`: edgeR quasi-likelihood DGE on pseudobulked cells.
 - `run_edger_ql`: edgeR's quasi-likelihood chain.
+- `test_nhood_group_dge`: Differential expression between samples within one neighbourhood group.
 - `test_nhoods`: Differential abundance of the neighbourhoods.
+- `test_proportions`: Differential abundance of cell populations between samples.
 
 ## bv.annotate
 

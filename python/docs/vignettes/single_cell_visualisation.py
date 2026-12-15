@@ -338,6 +338,42 @@ for ax, embd in zip(axes.flat, ["umap", "densmap", "tsne", "densne"], strict=Tru
 plt.show()
 
 # %% [markdown]
+# ### ibUMAP
+#
+# Negative sampling is where UMAP burns its epochs: every positive edge drags
+# in a handful of random cells to push against.
+# [ibUMAP](https://arxiv.org/abs/2610.01445) drops it. Each epoch every cell
+# feels the repulsion of every other cell, evaluated on an FFT grid the way
+# FFT t-SNE does it, and the step is plain gradient descent with no random
+# numbers. Same kNN graph, same attraction, same spectral init: only the
+# optimiser changes, so it's one `set_params` away. `"ibumap_moments"` is the
+# paper's own form of the field, `"ibumap"` the cheaper one. 2D only, and no
+# density term, so it does not mix with densMAP. On Apple Silicon,
+# `"ibumap_mlx"` runs the same optimiser on MLX, but only with a `manifolds-rs`
+# built from source with its `mlx` feature (`brew install mlx-c` first); the
+# PyPI wheel refuses it.
+
+# %%
+bv.embed.umap(
+    sc,
+    slot_name="ibumap",
+    params=bv.embed.umap_defaults().set_params(optimiser="ibumap"),  # ty: ignore[invalid-argument-type] # manifolds-rs types set_params as BaseEmbedding
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 5), layout="constrained")
+
+for ax, embd in zip(axes, ["umap", "ibumap"], strict=True):
+    bv.pl.embedding_plot(sc, embd, "sc_type", discrete=True, ax=ax)
+    ax.set_title(embd)
+
+plt.show()
+
+# %% [markdown]
+# Same neighbourhoods, same global layout. ibUMAP packs the small populations
+# tighter: the platelets end up as a dot of their own instead of a smear at the
+# edge of the monocytes.
+
+# %% [markdown]
 # ### ForceAtlas2
 #
 # ForceAtlas2 is a force-directed layout of the neighbour graph: edges pull,

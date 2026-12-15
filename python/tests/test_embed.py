@@ -66,6 +66,13 @@ def test_umap_writes_and_stamps(sc):
     assert sc.cache.stamps["umap"].parents == (sc.cache.stamps["pca"].id, knn_id)
 
 
+def test_ibumap_runs_through_umap(sc):
+    params = _fast_umap().set_params(optimiser="ibumap")
+    embed.umap(sc, slot_name="umap_ib", params=params)
+    out = sc.cache.embeddings["umap_ib"]
+    assert out.shape == (sc.n_cells, 2) and np.isfinite(out).all()
+
+
 def test_without_knn_only_the_embedding_is_a_parent(sc):
     embed.umap(sc, use_knn=False, params=_fast_umap())
     assert sc.cache.stamps["umap"].parents == (sc.cache.stamps["pca"].id,)

@@ -1,7 +1,8 @@
 """Differential expression, markers and differential abundance.
 
 Wilcoxon and logistic regression markers (also on ATAC peaks), pseudobulk
-edgeR, NEBULA, Milo neighbourhoods and MELD. The work runs in Rust.
+edgeR, NEBULA, Milo neighbourhoods with MiloDE and neighbourhood groups,
+population proportions and MELD. The work runs in Rust.
 
 Marker tests return polars frames; the specific markers, NEBULA, Milo and
 MELD return frozen records. Nothing is written to obs.
@@ -65,6 +66,7 @@ Method = Literal["wilcox", "lr"]
 Coef = int | str | Sequence[int] | Sequence[str]
 MiloNorm = Literal["TMM", "TMMwsp", "RLE", "upperquartile", "logMS"]
 FdrWeighting = Literal["k-distance", "graph-overlap", "none"]
+NhoodOrder = Literal["first", "second"]
 
 _CONF = BeartypeConf(is_pep484_tower=True)
 
@@ -222,9 +224,13 @@ class MiloR:
             neighbour, the `"k-distance"` weighting.
         nhood_overlap: Cells each neighbourhood shares with all the others,
             the `"graph-overlap"` weighting.
-        params: The parameters, plus `used_emb`, `no_embd_to_use` and
-            `index_cell`, the 0-based positions among the kept cells.
-        nhoods_info: The differential abundance table once `test_nhoods` ran.
+        params: The parameters, plus `used_emb`, `no_embd_to_use`, `order`,
+            `index_cell` (the 0-based positions among the kept cells),
+            `cell_idx` (the store cell of each kept cell) and `sample_codes`
+            (the 0-based sample of each kept cell). `group_nhoods` adds
+            `nhood_groups`, the settings that reproduce its groups.
+        nhoods_info: The differential abundance table once `test_nhoods` ran,
+            plus `NhoodGroup` once `group_nhoods` ran.
     """
 
     nhoods: CsrMatrix
@@ -242,6 +248,34 @@ class MiloR:
             n_nhoods=self.nhoods.shape[1],
             n_samples=len(self.samples),
             tested=self.nhoods_info is not None,
+        )
+
+
+@beartype
+@dataclass(frozen=True, repr=False)
+class MiloDe:
+    """MiloDE: differential expression within each neighbourhood.
+
+    Attributes:
+        results: One row per tested neighbourhood and gene: `Nhood`,
+            `gene_id`, `logFC`, `F`, `PValue`, `FDR` (BH across the genes of
+            the neighbourhood) and `SpatialFDR` (overlap-weighted across the
+            neighbourhoods testing the gene).
+        nhoods: One row per requested neighbourhood: `Nhood`, `status`
+            (`"tested"`, `"empty"`, `"insufficient_samples"`,
+            `"rank_deficient"`, `"zero_library"` or `"no_genes"`) and
+            `n_samples`, the samples left in the fit.
+    """
+
+    results: pl.DataFrame
+    nhoods: pl.DataFrame
+
+    def __repr__(self) -> str:
+        return compact_repr(
+            "MiloDe",
+            n_nhoods=self.nhoods.height,
+            n_tested=int((self.nhoods["status"] == "tested").sum()),
+            n_tests=self.results.height,
         )
 
 
@@ -1250,6 +1284,61 @@ def _nhood_csr(i: np.ndarray, j: np.ndarray, n_cells: int, n_nhoods: int) -> Csr
 
 
 @beartype(conf=_CONF)
+def _sample_design(
+    x: MiloR, design: str, design_df: pl.DataFrame, sample_col: str
+) -> tuple[np.ndarray, list[str]]:
+    """The design over the samples of `x`, rows in `x.samples` order.
+
+    Raises:
+        ValueError: If the design rows and the samples do not match.
+    """
+    mm, names = _model_matrix(design_df, design)
+    rows = _as_character(design_df[sample_col]).to_list()
+    if len(rows) != len(x.samples):
+        raise ValueError(
+            f"Design matrix ({len(rows)}) and sample counts ({len(x.samples)}) "
+            "dimensions don't match."
+        )
+    if rows != list(x.samples):
+        if not set(x.samples) <= set(rows):
+            raise ValueError("Sample names in counts and design matrix don't match.")
+        warnings.warn("Reordering design matrix to match sample counts.", stacklevel=2)
+        mm = mm[[rows.index(s) for s in x.samples]]
+    return np.ascontiguousarray(mm), names
+
+
+@beartype(conf=_CONF)
+def _milo_arrays(x: MiloR) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The membership as COO rows and columns, neighbourhood-major as Rust
+    builds it, and the index cells, all `uint32`."""
+    rows = np.repeat(
+        np.arange(x.nhoods.shape[0], dtype=np.uint32),
+        np.diff(x.nhoods.indptr).astype(np.int64),
+    )
+    cols = np.asarray(x.nhoods.indices, dtype=np.uint32)
+    order = np.lexsort((rows, cols))
+    return (
+        np.ascontiguousarray(rows[order]),
+        np.ascontiguousarray(cols[order]),
+        np.ascontiguousarray(get_index_cells(x), dtype=np.uint32),
+    )
+
+
+@beartype(conf=_CONF)
+def _milo_store_axis(x: MiloR) -> tuple[np.ndarray, np.ndarray]:
+    """The store cell and the sample code of each membership row.
+
+    Raises:
+        ValueError: If `x` predates the fields, i.e. was not built by this
+            version.
+    """
+    cells, codes = x.params.get("cell_idx"), x.params.get("sample_codes")
+    if not isinstance(cells, np.ndarray) or not isinstance(codes, np.ndarray):
+        raise ValueError("Rebuild the MiloR with get_milor_abundances().")
+    return cells, np.ascontiguousarray(codes, dtype=np.uint32)
+
+
+@beartype(conf=_CONF)
 def get_milor_abundances(
     sc: SingleCells,
     sample_id_col: str,
@@ -1257,6 +1346,7 @@ def get_milor_abundances(
     embd_to_use: str = "pca",
     no_embd_to_use: int | None = None,
     milor_params: MiloRParams | None = None,
+    order: NhoodOrder = "first",
     seed: int = 42,
     verbose: Verbose = True,
 ) -> MiloR | None:
@@ -1264,7 +1354,14 @@ def get_milor_abundances(
 
     Samples a share of the cells, moves each towards the median of its kNN
     neighbourhood, and counts the cells of every sample in the neighbourhood
-    of each refined index. Test them with `test_nhoods`.
+    of each refined index. Test them with `test_nhoods`, or their expression
+    with `de_nhoods`.
+
+    `order="second"` grows each neighbourhood to every cell within two edges
+    of its index on the symmetrised kNN graph, as MiloDE does: bigger and more
+    overlapping neighbourhoods, so more cells per sample for the expression
+    tests. The index cells and their k-distances are the same under either
+    order.
 
     Args:
         sc: The experiment, with an embedding and the kNN built on it.
@@ -1273,6 +1370,7 @@ def get_milor_abundances(
         no_embd_to_use: Leading embedding dimensions to use. `None` for all.
         milor_params: The parameters. `None` uses the defaults; a `k_refine`
             above the embedding width is lowered to it with a warning.
+        order: `"first"` (Milo) or `"second"` (MiloDE) order neighbourhoods.
         seed: Seed.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
@@ -1285,11 +1383,13 @@ def get_milor_abundances(
             kept cell has no sample.
 
     References:
-        Dann, et al., Nat Biotechnol, 2022.
+        Dann, et al., Nat Biotechnol, 2022; Missarova, et al., Genome Biol,
+        2024.
 
     Examples:
         >>> params = bv.de.MiloRParams(prop=0.1)
         >>> milo = bv.de.get_milor_abundances(sc, "sample_id", milor_params=params)
+        >>> milo_de = bv.de.get_milor_abundances(sc, "sample_id", order="second")
     """
     params = milor_params or MiloRParams()
     _hard_state(sc, [embd_to_use, "knn"])
@@ -1325,7 +1425,7 @@ def get_milor_abundances(
         params = dataclasses.replace(params, k_refine=embd.shape[1])
 
     res = _bixverse.milor_nhoods(
-        embd, knn.indices, codes, len(samples), to_rust(params), seed, verbose
+        embd, knn.indices, codes, len(samples), to_rust(params), order, seed, verbose
     )
     n_nhoods = len(res["index_cell"])
     return MiloR(
@@ -1338,7 +1438,10 @@ def get_milor_abundances(
             **to_rust(params),
             "used_emb": embd_to_use,
             "no_embd_to_use": no_embd_to_use,
+            "order": order,
             "index_cell": res["index_cell"],
+            "cell_idx": np.ascontiguousarray(obs["cell_idx"], dtype=np.uint32),
+            "sample_codes": codes,
         },
     )
 
@@ -1357,6 +1460,8 @@ def test_nhoods(
     robust: bool = True,
     legacy: bool = True,
     fdr_weighting: FdrWeighting = "k-distance",
+    lfc: float = 0.0,
+    upshot: bool = True,
 ) -> MiloR:
     """Differential abundance of the neighbourhoods.
 
@@ -1378,6 +1483,8 @@ def test_nhoods(
         legacy: edgeR's pre-4.0 pipeline, which is what Milo itself runs.
         fdr_weighting: Spatial FDR weights: the k-th neighbour distance, the
             overlap with other neighbourhoods, or none.
+        lfc: Log2 fold-change threshold of the test, see `EdgerQlParams`.
+        upshot: Under a threshold, UPSHOT rather than TREAT.
 
     Returns:
         A new `MiloR` with `nhoods_info`: `Nhood` (0-based), `logFC`,
@@ -1396,25 +1503,15 @@ def test_nhoods(
         >>> milo = bv.de.test_nhoods(milo, "~ condition", design_df)
     """
     check_range("min_mean", min_mean, 0, None, False, True)
-    mm, names = _model_matrix(design_df, design)
-    rows = _as_character(design_df[sample_col]).to_list()
-    if len(rows) != len(x.samples):
-        raise ValueError(
-            f"Design matrix ({len(rows)}) and sample counts ({len(x.samples)}) "
-            "dimensions don't match."
-        )
-    if rows != list(x.samples):
-        if not set(x.samples) <= set(rows):
-            raise ValueError("Sample names in counts and design matrix don't match.")
-        warnings.warn("Reordering design matrix to match sample counts.", stacklevel=2)
-        mm = mm[[rows.index(s) for s in x.samples]]
-
+    mm, names = _sample_design(x, design, design_df, sample_col)
     params = EdgerQlParams(
         norm_method="none" if norm_method == "logMS" else norm_method,
         filter=False,
         min_mean=min_mean,
         robust=robust,
         legacy=legacy,
+        lfc=lfc,
+        upshot=upshot,
     )
     n_nhoods = x.sample_counts.shape[0]
     res = run_edger_ql(
@@ -1566,6 +1663,585 @@ def get_params(x: MiloR | ScNebula) -> dict[str, object]:
         A copy of the parameters.
     """
     return dict(x.params)
+
+
+@beartype(conf=_CONF)
+def filter_nhoods(x: MiloR) -> np.ndarray:
+    """A redundancy-free subset of the neighbourhoods.
+
+    A greedy set cover: each round keeps the neighbourhood covering the most
+    still uncovered cells, ties to the lowest index, until every cell in a
+    neighbourhood is covered. MiloDE runs this before `de_nhoods` to spend its
+    fits on neighbourhoods that add cells. The tie handling differs from
+    RcppGreedySetCover, so tied inputs can keep a different cover.
+
+    Args:
+        x: The `MiloR`.
+
+    Returns:
+        The kept `Nhood` indices, ascending.
+
+    References:
+        Missarova, et al., Genome Biol, 2024.
+
+    Examples:
+        >>> keep = bv.de.filter_nhoods(milo)
+        >>> res = bv.de.de_nhoods(sc, milo, "~ condition", design_df, nhoods=keep)
+    """
+    rows, cols, index_cell = _milo_arrays(x)
+    return _bixverse.milo_filter_nhoods(rows, cols, index_cell, x.nhoods.shape[0])
+
+
+@beartype(conf=_CONF)
+def _da_stats(x: MiloR) -> tuple[np.ndarray, np.ndarray]:
+    """`logFC` and `SpatialFDR` in neighbourhood order, NaN where untested.
+
+    Raises:
+        ValueError: If `x` was not tested or its spatial FDR is off.
+    """
+    info = x.nhoods_info
+    if info is None:
+        raise ValueError("Run test_nhoods() first.")
+    if info["SpatialFDR"].null_count() == info.height:
+        raise ValueError(
+            "The neighbourhoods have no spatial FDR; run test_nhoods() with a "
+            "`fdr_weighting` other than 'none'."
+        )
+    n_nhoods = x.nhoods.shape[1]
+    nhood = info["Nhood"].to_numpy()
+    log_fc = np.full(n_nhoods, np.nan)
+    spatial = np.full(n_nhoods, np.nan)
+    log_fc[nhood] = info["logFC"].to_numpy()
+    spatial[nhood] = info["SpatialFDR"].fill_null(np.nan).to_numpy()
+    return log_fc, spatial
+
+
+@beartype(conf=_CONF)
+def group_nhoods(
+    x: MiloR,
+    *,
+    da_fdr: float = 0.1,
+    min_overlap: int = 1,
+    max_lfc_delta: float | None = None,
+    seed: int = 42,
+) -> MiloR:
+    """Group differentially abundant neighbourhoods into communities.
+
+    miloR's `groupNhoods`: neighbourhoods with a spatial FDR below `da_fdr`
+    and a non-zero fold change are linked when they share at least
+    `min_overlap` cells and change in the same direction, and seeded Louvain
+    splits that graph. A significant neighbourhood with no such link is a
+    group of its own; the rest stay unassigned and cannot bridge two groups.
+
+    Args:
+        x: A tested `MiloR`.
+        da_fdr: Spatial FDR cut-off, exclusive.
+        min_overlap: Cells two neighbourhoods have to share for a link.
+        max_lfc_delta: Largest absolute log fold change difference along a
+            link. `None` for no limit.
+        seed: Louvain seed.
+
+    Returns:
+        A new `MiloR` whose `nhoods_info` gains `NhoodGroup` (0-based, null
+        where unassigned) and whose `params` record the settings, so the group
+        tests rebuild the same groups.
+
+    Raises:
+        ValueError: If `x` was not tested or has no spatial FDR.
+
+    References:
+        Dann, et al., Nat Biotechnol, 2022.
+
+    Examples:
+        >>> milo = bv.de.test_nhoods(milo, "~ condition", design_df)
+        >>> milo = bv.de.group_nhoods(milo, da_fdr=0.1)
+        >>> milo.nhoods_info.group_by("NhoodGroup").len()
+    """
+    check_range("da_fdr", da_fdr, 0, 1, False, False)
+    check_range("min_overlap", min_overlap, 1, None, False, True)
+    check_range("max_lfc_delta", max_lfc_delta, 0, None, False, True)
+    log_fc, spatial = _da_stats(x)
+    rows, cols, index_cell = _milo_arrays(x)
+    groups = _bixverse.milo_group_nhoods(
+        rows,
+        cols,
+        index_cell,
+        x.nhoods.shape[0],
+        log_fc,
+        spatial,
+        da_fdr,
+        min_overlap,
+        max_lfc_delta,
+        seed,
+    )
+    assert x.nhoods_info is not None
+    labels = groups[x.nhoods_info["Nhood"].to_numpy()]
+    info = x.nhoods_info.drop("NhoodGroup", strict=False).with_columns(
+        pl.Series("NhoodGroup", labels).scatter(np.flatnonzero(labels < 0), None)
+    )
+    grouping = {
+        "da_fdr": da_fdr,
+        "min_overlap": min_overlap,
+        "max_lfc_delta": max_lfc_delta,
+        "seed": seed,
+    }
+    return dataclasses.replace(
+        x, nhoods_info=info, params={**x.params, "nhood_groups": grouping}
+    )
+
+
+@beartype(conf=_CONF)
+def _group_dge(
+    sc: SingleCells,
+    x: MiloR,
+    group: int,
+    *,
+    baseline: int | None,
+    design: np.ndarray | None,
+    tested: tuple[list[int] | None, np.ndarray | None],
+    genes_to_use: Selection | None,
+    edger_params: EdgerQlParams | None,
+    verbose: Verbose,
+) -> pl.DataFrame:
+    """The body of the two neighbourhood group tests.
+
+    Raises:
+        ValueError: If `group_nhoods` has not run on `x`.
+    """
+    grouping = x.params.get("nhood_groups")
+    if not isinstance(grouping, dict):
+        raise ValueError("Run group_nhoods() first.")
+    log_fc, spatial = _da_stats(x)
+    rows, cols, index_cell = _milo_arrays(x)
+    cells, codes = _milo_store_axis(x)
+    genes = (
+        np.arange(sc.n_genes, dtype=np.uint32)
+        if genes_to_use is None
+        else sc._resolve_genes(genes_to_use)
+    )
+    coefs, c = tested
+    res = _bixverse.milo_group_dge(
+        str(sc.genes_path),
+        cells,
+        rows,
+        cols,
+        index_cell,
+        log_fc,
+        spatial,
+        grouping["da_fdr"],
+        grouping["min_overlap"],
+        grouping["max_lfc_delta"],
+        grouping["seed"],
+        genes,
+        group,
+        codes,
+        to_rust(edger_params or EdgerQlParams()),
+        baseline,
+        design,
+        coefs,
+        None if c is None else c.ravel(order="F").tolist(),
+        1 if c is None else c.shape[1],
+        verbose,
+    )
+    return pl.DataFrame(
+        {
+            "gene_id": sc.gene_ids(genes[res["features_to_keep"]]),
+            "log_fc": res["log_fc"],
+            "log_cpm": res["log_cpm"],
+            "f_stat": res["f_stat"],
+            "p_value": res["p_values"],
+            "fdr": res["fdr"],
+        }
+    )
+
+
+@beartype(conf=_CONF)
+def find_nhood_group_markers(
+    sc: SingleCells,
+    x: MiloR,
+    group: int,
+    *,
+    baseline: int | None = None,
+    genes_to_use: Selection | None = None,
+    edger_params: EdgerQlParams | None = None,
+    verbose: Verbose = True,
+) -> pl.DataFrame:
+    """Marker genes of one neighbourhood group, replicated by sample.
+
+    miloR's `findNhoodGroupMarkers`. Within each sample the group's exclusive
+    cells are summed against those of `baseline`, or of every other group,
+    and edgeR's QL test runs with a fixed effect per sample, so sample-level
+    covariates are absorbed. Cells in more than one group sit on neither
+    side, and only samples with cells on both sides count. Positive fold
+    changes favour `group`. The groups came from DA on the same data, so read
+    the p-values as exploratory.
+
+    Args:
+        sc: The experiment `x` was built on.
+        x: A `MiloR` after `group_nhoods`.
+        group: The `NhoodGroup` to test.
+        baseline: The reference `NhoodGroup`. `None` pools the other groups.
+        genes_to_use: Genes to test. `None` for all.
+        edger_params: See `run_edger_ql`. `None` uses the defaults.
+        verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail
+            where the method has it.
+
+    Returns:
+        See `run_edger_ql`, with `gene_id`.
+
+    Raises:
+        ValueError: If `group_nhoods` has not run.
+        BixverseError: If the group does not exist or fewer than two samples
+            have cells on both sides.
+
+    References:
+        Dann, et al., Nat Biotechnol, 2022.
+
+    Examples:
+        >>> markers = bv.de.find_nhood_group_markers(sc, milo, 0)
+    """
+    return _group_dge(
+        sc,
+        x,
+        group,
+        baseline=baseline,
+        design=None,
+        tested=(None, None),
+        genes_to_use=genes_to_use,
+        edger_params=edger_params,
+        verbose=verbose,
+    )
+
+
+@beartype(conf=_CONF)
+def test_nhood_group_dge(
+    sc: SingleCells,
+    x: MiloR,
+    group: int,
+    design: str,
+    design_df: pl.DataFrame,
+    *,
+    sample_col: str = "sample_id",
+    coef: Coef | None = None,
+    contrast: np.ndarray | Sequence[float] | None = None,
+    genes_to_use: Selection | None = None,
+    edger_params: EdgerQlParams | None = None,
+    verbose: Verbose = True,
+) -> pl.DataFrame:
+    """Differential expression between samples within one neighbourhood group.
+
+    The cells of the group are pseudobulked per sample and edgeR's QL test
+    runs on the design, samples without cells in the group dropped. Put
+    blocking terms in the design. The groups came from DA on the same data,
+    so read the p-values as exploratory.
+
+    Args:
+        sc: The experiment `x` was built on.
+        x: A `MiloR` after `group_nhoods`.
+        group: The `NhoodGroup` to test.
+        design: Formula over `design_df`, e.g. `"~ condition"`.
+        design_df: One row per sample.
+        sample_col: The `design_df` column with the sample names.
+        coef: See `run_edger_ql`.
+        contrast: See `run_edger_ql`.
+        genes_to_use: Genes to test. `None` for all.
+        edger_params: See `run_edger_ql`. `None` uses the defaults.
+        verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail
+            where the method has it.
+
+    Returns:
+        See `run_edger_ql`, with `gene_id`.
+
+    Raises:
+        ValueError: If `group_nhoods` has not run, or the design rows and the
+            samples do not match.
+        BixverseError: If the group does not exist or too few samples are
+            left for residual degrees of freedom.
+
+    References:
+        Dann, et al., Nat Biotechnol, 2022.
+
+    Examples:
+        >>> res = bv.de.test_nhood_group_dge(sc, milo, 0, "~ condition", design_df)
+    """
+    mm, names = _sample_design(x, design, design_df, sample_col)
+    return _group_dge(
+        sc,
+        x,
+        group,
+        baseline=None,
+        design=mm,
+        tested=_tested(names, mm.shape[1], coef, contrast),
+        genes_to_use=genes_to_use,
+        edger_params=edger_params,
+        verbose=verbose,
+    )
+
+
+@beartype(conf=_CONF)
+def de_nhoods(
+    sc: SingleCells,
+    x: MiloR,
+    design: str,
+    design_df: pl.DataFrame,
+    *,
+    sample_col: str = "sample_id",
+    nhoods: np.ndarray | Sequence[int] | None = None,
+    coef: Coef | None = None,
+    contrast: np.ndarray | Sequence[float] | None = None,
+    genes_to_use: Selection | None = None,
+    min_cells_per_sample: int = 3,
+    min_count: float = 3.0,
+    edger_params: EdgerQlParams | None = None,
+) -> MiloDe:
+    """MiloDE: differential expression within each neighbourhood.
+
+    For every neighbourhood the cells are pseudobulked per sample, samples
+    with fewer than `min_cells_per_sample` cells dropped, and edgeR's QL test
+    runs on what is left (after `estimateDisp`, as MiloDE's reference call
+    does). `filterByExpr` treats each sample as its own group. Every gene gets
+    a BH correction within its neighbourhood and a spatial FDR across the
+    neighbourhoods that tested it, weighted by their overlap. Build `x` with
+    `order="second"` and thin it with `filter_nhoods` first, as MiloDE does.
+    Fits run one neighbourhood at a time: hand `genes_to_use` a gene set on
+    large data.
+
+    Args:
+        sc: The experiment `x` was built on.
+        x: The `MiloR`.
+        design: Formula over `design_df`, e.g. `"~ condition"`. Paired designs
+            put the donor in here.
+        design_df: One row per sample.
+        sample_col: The `design_df` column with the sample names.
+        nhoods: `Nhood` indices to test, e.g. from `filter_nhoods`. `None`
+            for all.
+        coef: See `run_edger_ql`.
+        contrast: See `run_edger_ql`.
+        genes_to_use: The genes, which are also the library sizes. `None` for
+            all.
+        min_cells_per_sample: Cells a sample needs in a neighbourhood to stay
+            in its fit.
+        min_count: `filterByExpr` minimum count. `0.0` turns the filter off.
+        edger_params: The QL settings; `filter` and `min_mean` apply on top of
+            `min_count`. `None` is `EdgerQlParams(robust=True)`, MiloDE's call.
+
+    Returns:
+        The `MiloDe`.
+
+    Raises:
+        ValueError: If the design rows and the samples do not match, or the
+            design is invalid.
+
+    References:
+        Missarova, et al., Genome Biol, 2024.
+
+    Examples:
+        >>> milo = bv.de.get_milor_abundances(sc, "sample_id", order="second")
+        >>> keep = bv.de.filter_nhoods(milo)
+        >>> res = bv.de.de_nhoods(sc, milo, "~ condition", design_df, nhoods=keep)
+        >>> res.results.filter(pl.col("SpatialFDR") < 0.1)
+    """
+    check_range("min_cells_per_sample", min_cells_per_sample, 1, None, False, True)
+    check_range("min_count", min_count, 0, None, False, True)
+    mm, names = _sample_design(x, design, design_df, sample_col)
+    coefs, c = _tested(names, mm.shape[1], coef, contrast)
+    rows, cols, index_cell = _milo_arrays(x)
+    cells, codes = _milo_store_axis(x)
+    genes = (
+        np.arange(sc.n_genes, dtype=np.uint32)
+        if genes_to_use is None
+        else sc._resolve_genes(genes_to_use)
+    )
+    res = _bixverse.milo_de(
+        str(sc.cells_path),
+        cells,
+        rows,
+        cols,
+        index_cell,
+        None if nhoods is None else np.ascontiguousarray(nhoods, dtype=np.uint32),
+        genes,
+        codes,
+        mm,
+        to_rust(edger_params or EdgerQlParams(robust=True)),
+        min_cells_per_sample,
+        min_count,
+        coefs,
+        None if c is None else c.ravel(order="F").tolist(),
+        1 if c is None else c.shape[1],
+    )
+    results = pl.DataFrame(
+        {
+            "Nhood": res["gene_nhood"].astype(np.int64),
+            "gene_id": sc.gene_ids(res["gene"]),
+            "logFC": res["log_fc"],
+            "F": res["f_stat"],
+            "PValue": res["p_values"],
+            "FDR": res["fdr"],
+            "SpatialFDR": res["spatial_fdr"],
+        }
+    )
+    status = pl.DataFrame(
+        {
+            "Nhood": res["nhood"].astype(np.int64),
+            "status": res["status"],
+            "n_samples": res["n_samples"].astype(np.int64),
+        }
+    )
+    return MiloDe(results=results, nhoods=status)
+
+
+###############
+# Proportions #
+###############
+
+
+@beartype(conf=_CONF)
+def test_proportions(
+    sc: ScOrScSubset,
+    sample_col: str,
+    group_col: str,
+    design: str,
+    design_df: pl.DataFrame | None = None,
+    *,
+    denominator_col: str | None = None,
+    coef: Coef | None = None,
+    contrast: np.ndarray | Sequence[float] | None = None,
+    lor: float = 0.0,
+    upshot: bool = True,
+    robust: bool = True,
+    prior_count: float = 1.0,
+) -> pl.DataFrame:
+    """Differential abundance of cell populations between samples.
+
+    edgeR's quasi-binomial test (`binQLFit`, `binQLFTest`): per sample, the
+    cells of each `group_col` population out of the sample's total, with the
+    samples as replicates. No normalisation, the totals are the binomial
+    weights. The proportions are compositional: when one population grows
+    the others shrink, so a hit is relative to the sample total.
+
+    Args:
+        sc: The experiment.
+        sample_col: obs column with the sample per cell.
+        group_col: obs column with the population per cell.
+        design: Formula, e.g. `"~ condition"`.
+        design_df: One row per sample with `sample_col`. `None` takes the
+            design columns from obs, which then have to be constant within a
+            sample.
+        denominator_col: Column with the total per sample, e.g. every cell
+            before QC. In `design_df` if given, else in obs (constant within a
+            sample). `None` is the sum over the populations.
+        coef: See `run_edger_ql`.
+        contrast: See `run_edger_ql`.
+        lor: Log2 odds-ratio threshold. `0.0` tests the point null.
+        upshot: Under a threshold, UPSHOT (edgeR's default) rather than TREAT.
+        robust: Robust empirical Bayes.
+        prior_count: Shrinks the reported `log_or`; the test does not see it.
+
+    Returns:
+        One row per population: `group`, `log_or` (log2 odds ratio; one
+        `log_or_<k>` per tested coefficient or contrast column when several),
+        `prop` (cells of the population over all totals), `f_stat`,
+        `p_value` and `fdr`.
+
+    Raises:
+        ValueError: On missing columns or values, design columns or a
+            denominator that vary within a sample, a denominator below the
+            cells counted, or design rows that do not match the samples.
+
+    References:
+        Chen and Smyth, edgeR 5.0 (`binQLFit`); McCarthy and Smyth,
+        Bioinformatics, 2009.
+
+    Examples:
+        >>> res = bv.de.test_proportions(sc, "sample_id", "cell_type", "~ condition")
+        >>> res.filter(pl.col("fdr") < 0.05)
+    """
+    check_range("lor", lor, 0, None, False, True)
+    check_range("prior_count", prior_count, 0, None, False, True)
+    from_obs = [] if design_df is not None else _formula_terms(design)
+    if denominator_col is not None and (
+        design_df is None or denominator_col not in design_df.columns
+    ):
+        from_obs.append(denominator_col)
+    from_obs = list(dict.fromkeys(from_obs))
+    _require_columns(sc, [sample_col, group_col, *from_obs])
+    obs = _obs_aligned(sc, [sample_col, group_col, *from_obs])
+    for col in (sample_col, group_col):
+        if obs[col].null_count():
+            raise ValueError(f"Column '{col}' holds missing values.")
+    sample_codes, samples = _factor_codes(_as_character(obs[sample_col]), sample_col)
+    group_codes, groups = _factor_codes(_as_character(obs[group_col]), group_col)
+    table = np.zeros((len(groups), len(samples)))
+    np.add.at(table, (group_codes, sample_codes), 1.0)
+
+    obs = obs.with_columns(_as_character(obs[sample_col]))
+    if from_obs:
+        varying = [
+            c
+            for c in from_obs
+            if (obs.group_by(sample_col).agg(pl.col(c).n_unique())[c] > 1).any()
+        ]
+        if varying:
+            raise ValueError(
+                f"{varying} vary within a sample; the design and the denominator "
+                "are per sample."
+            )
+    sample_frame = (
+        obs.unique(sample_col, keep="first")
+        .select(sample_col, *from_obs)
+        .sort(pl.col(sample_col).replace_strict(samples, range(len(samples))))
+    )
+    if design_df is not None:
+        design_df = design_df.with_columns(_as_character(design_df[sample_col]))
+        missing = set(samples) - set(design_df[sample_col].to_list())
+        if missing:
+            raise ValueError(f"Samples missing from design_df: {sorted(missing)}.")
+        sample_frame = sample_frame.join(
+            design_df.drop(from_obs, strict=False),
+            on=sample_col,
+            how="left",
+            maintain_order="left",
+        )
+    mm, names = _model_matrix(sample_frame, design)
+
+    if denominator_col is None:
+        total = table.sum(axis=0)
+    else:
+        total = sample_frame[denominator_col].cast(pl.Float64).to_numpy()
+        if np.isnan(total).any() or (total < table.sum(axis=0)).any():
+            raise ValueError(
+                "The denominator is missing or below the cells counted for a sample."
+            )
+    coefs, c = _tested(names, mm.shape[1], coef, contrast)
+    res = _bixverse.edger_binomial(
+        np.ascontiguousarray(table),
+        np.ascontiguousarray(total[None, :] - table),
+        mm,
+        coefs,
+        None if c is None else c.ravel(order="F").tolist(),
+        1 if c is None else c.shape[1],
+        False,
+        robust,
+        prior_count,
+        lor,
+        upshot,
+    )
+    log_or = res["log_or"]
+    lor_cols = (
+        {"log_or": log_or[:, 0]}
+        if log_or.shape[1] == 1
+        else {f"log_or_{k}": log_or[:, k] for k in range(log_or.shape[1])}
+    )
+    return pl.DataFrame(
+        {
+            "group": groups,
+            **lor_cols,
+            "prop": res["prop"],
+            "f_stat": res["f_stat"],
+            "p_value": res["p_values"],
+            "fdr": res["fdr"],
+        }
+    )
 
 
 ########

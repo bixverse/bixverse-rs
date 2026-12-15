@@ -6,20 +6,24 @@ for every group of a column (`find_all_markers`), or markers that hold up
 against every rival group separately (`find_specific_markers`). Expression with
 donor structure: pseudobulk edgeR (`get_pseudobulked`, `pseudobulk_dge`,
 `run_edger_ql`) or the mixed model `nebula`. Abundance: Milo neighbourhoods
-(`get_milor_abundances`, `test_nhoods`, `add_nhoods_info`) and `meld` densities.
-Start with `find_all_markers` to look at clusters, `pseudobulk_dge` or `nebula`
-to compare conditions across donors.
+(`get_milor_abundances`, `test_nhoods`, `add_nhoods_info`), their groups
+(`group_nhoods`, `find_nhood_group_markers`, `test_nhood_group_dge`),
+expression within them (MiloDE: `filter_nhoods`, `de_nhoods`), population
+proportions per sample (`test_proportions`) and `meld` densities. Start with
+`find_all_markers` to look at clusters, `pseudobulk_dge` or `nebula` to compare
+conditions across donors, `test_proportions` to compare cell type shares.
 
 **What lands where.** Nothing here writes to obs, var or the cache. The marker
 tests and `pseudobulk_dge` return polars frames; `find_specific_markers`,
 `nebula`, `get_milor_abundances` and `meld` return frozen records
 (`ScSpecificMarkers`, `ScNebula`, `MiloR`, `MeldRes`) with getters for their
-tables. `test_nhoods` and `add_nhoods_info` hand back a new `MiloR` carrying
-`nhoods_info`.
+tables. `test_nhoods`, `add_nhoods_info` and `group_nhoods` hand back a new
+`MiloR` carrying `nhoods_info`; `de_nhoods` returns a `MiloDe`.
 
 **Object types.** The marker functions, `get_pseudobulked`, `pseudobulk_dge` and
 `nebula` take a `SingleCells` or a `SingleCellsSubset`, so a per cell type
-comparison is a subset away. `get_milor_abundances` and `meld` take a
+comparison is a subset away, and so does `test_proportions`.
+`get_milor_abundances`, the group tests, `de_nhoods` and `meld` take a
 `SingleCells` only.
 
 ```python
@@ -56,6 +60,16 @@ design_df = sc.obs().select("sample_id", "condition").unique().sort("sample_id")
 milo = bv.de.get_milor_abundances(sc, "sample_id")
 milo = bv.de.test_nhoods(milo, "~ condition", design_df)
 da = bv.de.get_differential_abundance_res(milo)
+milo = bv.de.group_nhoods(milo, da_fdr=0.1)
+markers = bv.de.find_nhood_group_markers(sc, milo, 0)
+```
+
+MiloDE wants second-order neighbourhoods, thinned to a cover first:
+
+```python
+milo2 = bv.de.get_milor_abundances(sc, "sample_id", order="second")
+keep = bv.de.filter_nhoods(milo2)
+de = bv.de.de_nhoods(sc, milo2, "~ condition", design_df, nhoods=keep)
 ```
 
 **Gotchas.** Designs are additive formulas over a frame, `"~ condition + age"`:
@@ -72,14 +86,18 @@ a design with an intercept and at least one more column.
 
 from bixverse._core.de import (
     MeldRes,
+    MiloDe,
     MiloR,
     MiloRParams,
     PseudoBulked,
     ScNebula,
     ScSpecificMarkers,
     add_nhoods_info,
+    de_nhoods,
+    filter_nhoods,
     find_all_markers,
     find_markers,
+    find_nhood_group_markers,
     find_specific_markers,
     get_differential_abundance_res,
     get_index_cells,
@@ -88,23 +106,30 @@ from bixverse._core.de import (
     get_milor_abundances,
     get_params,
     get_pseudobulked,
+    group_nhoods,
     meld,
     nebula,
     pseudobulk_dge,
     run_edger_ql,
+    test_nhood_group_dge,
     test_nhoods,
+    test_proportions,
 )
 
 __all__ = [
     "MeldRes",
+    "MiloDe",
     "MiloR",
     "MiloRParams",
     "PseudoBulked",
     "ScNebula",
     "ScSpecificMarkers",
     "add_nhoods_info",
+    "de_nhoods",
+    "filter_nhoods",
     "find_all_markers",
     "find_markers",
+    "find_nhood_group_markers",
     "find_specific_markers",
     "get_differential_abundance_res",
     "get_index_cells",
@@ -113,9 +138,12 @@ __all__ = [
     "get_milor_abundances",
     "get_params",
     "get_pseudobulked",
+    "group_nhoods",
     "meld",
     "nebula",
     "pseudobulk_dge",
     "run_edger_ql",
+    "test_nhood_group_dge",
     "test_nhoods",
+    "test_proportions",
 ]

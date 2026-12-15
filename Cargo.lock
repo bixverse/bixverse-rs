@@ -125,18 +125,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
-name = "ann-search-rs"
-version = "0.14.0"
+name = "ann-search-core"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0f08391a3cde49e248d63ec2eb12c6fa3304ae5246f552b5ef0e13f07b67ca9"
+checksum = "30d06335bf1c3250b52841f8f354e8191ee4889a35241507b587856e57891902"
 dependencies = [
+ "ann-search-simd",
  "cubecl",
  "cubecl-utils-rs 0.2.0",
  "document-features",
  "faer",
  "faer-traits",
  "fixedbitset",
- "half",
  "num-traits",
  "rand 0.9.5",
  "rand_distr 0.5.1",
@@ -145,6 +145,80 @@ dependencies = [
  "rustc-hash 2.1.4",
  "thiserror 2.0.21",
  "thousands",
+]
+
+[[package]]
+name = "ann-search-cpu"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1deac71fc2bee7c6a85a672a6b3d2f017fcbbce043643833ad072696918d396"
+dependencies = [
+ "ann-search-core",
+ "document-features",
+ "faer",
+ "fixedbitset",
+ "num-traits",
+ "rand 0.9.5",
+ "rand_distr 0.5.1",
+ "rayon",
+ "thousands",
+]
+
+[[package]]
+name = "ann-search-gpu"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9c7d34bbb6b969d63fa6a70ab17e05a83ccc9afa0cf9109e5d9661f7718264"
+dependencies = [
+ "ann-search-core",
+ "ann-search-cpu",
+ "cubecl",
+ "cubecl-utils-rs 0.2.0",
+ "document-features",
+ "faer",
+ "half",
+ "num-traits",
+ "rand 0.9.5",
+ "rayon",
+ "thousands",
+]
+
+[[package]]
+name = "ann-search-mlx"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9d3669a171ae7c61d716898d3e95883f4f883466503ebdc8006770c4ffb160f"
+dependencies = [
+ "ann-search-core",
+ "ann-search-cpu",
+ "faer",
+ "num-traits",
+ "rand 0.9.5",
+ "rayon",
+ "thousands",
+]
+
+[[package]]
+name = "ann-search-rs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc0380183db2fd2d284e43496926525ad80c7c990b5927c875bc78dbf0afee88"
+dependencies = [
+ "ann-search-core",
+ "ann-search-cpu",
+ "ann-search-gpu",
+ "ann-search-mlx",
+ "document-features",
+]
+
+[[package]]
+name = "ann-search-simd"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ad8d454ad2cb83a65490f49108d3f71cd1f4a32bb279b6e0184230fb5e6f537"
+dependencies = [
+ "document-features",
+ "num-traits",
  "wide 1.8.0",
 ]
 
@@ -888,9 +962,9 @@ dependencies = [
 
 [[package]]
 name = "bonsai-rs"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97bb01f9023518d6b5f9db859418a58c7b9042e9b7ae32b87f23f6f09cafc02e"
+checksum = "81d5ff429d3498e31cc2819826ba533cae1927f7a4471af9532f6789041c90fc"
 dependencies = [
  "ann-search-rs",
  "cubecl",
@@ -1123,9 +1197,8 @@ dependencies = [
 
 [[package]]
 name = "cnv-sc-rs"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "869b6562b92a4a59d5cefe81d46dafff70d7045e9ead72eea4dea5061f409374"
+version = "0.3.0"
+source = "git+https://github.com/bixverse/cnv-sc-rs?branch=feat-ann-search-rs-bump#9e231549dfde970bf4673d3c3ceab2d9d7a10486"
 dependencies = [
  "ann-search-rs",
  "bonsai-rs",
@@ -3967,9 +4040,9 @@ dependencies = [
 
 [[package]]
 name = "manifolds-rs"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "313e3210a43240750aa1e1e269f427cfd194b13ad44d44b511154d4e5da180e3"
+checksum = "caf81a5d167534f48fb2320ec3fde7c510a19c4ca5e0bf7d8f3176a6cb72f7f5"
 dependencies = [
  "ann-search-rs",
  "approx 0.5.1",

@@ -28,6 +28,7 @@
 //! instead, which is what limma recommends when the library sizes are not too
 //! variable. Both then moderate and tabulate.
 
+use edge_rs::binomial::{BinInput, BinQlParams, bin_ql_fit, bin_ql_ftest};
 use edge_rs::core::dgelist::DgeList;
 use edge_rs::core::expression::{ave_log_cpm, cpm};
 use edge_rs::core::filtering::{FilterParams, filter_by_expr};
@@ -35,6 +36,7 @@ use edge_rs::core::normalisation::{NormMethod, calc_norm_factors, parse_norm_met
 use edge_rs::dispersion::estimate::estimate_disp;
 use edge_rs::glm::ql_fit::{QlFitParams, glm_ql_fit};
 use edge_rs::glm::test::{GlmTestInput, Tested, glm_ql_ftest};
+use edge_rs::glm::threshold::FTestThreshold;
 use edge_rs::limma::{
     contrasts::contrasts_fit,
     ebayes::{EBayesParams, EBayesTrend, ebayes},
@@ -173,6 +175,11 @@ pub struct EdgeRQlParams {
     pub robust: bool,
     /// Take edgeR's pre-4.0 quasi-likelihood pipeline.
     pub legacy: bool,
+    /// Log2 fold-change threshold of the F-test (edgeR's `lfc`), recycled over
+    /// the tested coefficients. `0.0` tests the point null.
+    pub lfc: f64,
+    /// Under a threshold, UPSHOT (edgeR's default) rather than TREAT.
+    pub upshot: bool,
 }
 
 impl Default for EdgeRQlParams {
@@ -188,8 +195,25 @@ impl Default for EdgeRQlParams {
             min_mean: 0.0,
             robust: false,
             legacy: false,
+            lfc: 0.0,
+            upshot: true,
         }
     }
+}
+
+/// The F-test threshold, `None` at a zero threshold so the point null takes
+/// edgeR's plain test path.
+///
+/// ### Params
+///
+/// * `lfc` - Log2 threshold, recycled over the tested coefficients
+/// * `upshot` - UPSHOT rather than TREAT
+///
+/// ### Returns
+///
+/// The threshold, or `None` when `lfc` is zero.
+fn ftest_threshold(lfc: f64, upshot: bool) -> Option<FTestThreshold> {
+    (lfc != 0.0).then(|| FTestThreshold::new(vec![lfc], upshot))
 }
 
 /////////////////
@@ -434,7 +458,8 @@ fn run_edger_ql_with_filter_impl(
     // edgeR's `poisson.bound` default. It only bites on the legacy pipeline;
     // `ql_summary` leaves `df_residual_zeros` empty on the current one, which
     // is what switches it off there.
-    let test = glm_ql_ftest(&input, &base, &ql, tested, true, None)?;
+    let threshold = ftest_threshold(params.lfc, params.upshot);
+    let test = glm_ql_ftest(&input, &base, &ql, tested, true, threshold.as_ref())?;
     let fdr = p_adjust_bh(&test.p_value);
 
     Ok(EdgeRDgeRes {
@@ -442,6 +467,145 @@ fn run_edger_ql_with_filter_impl(
         log_fc: test.log_fc,
         log_cpm: test.log_cpm.unwrap_or(abundance),
         f_stat: test.statistic,
+        p_val: test.p_value,
+        fdr,
+    })
+}
+
+////////////////////
+// edgeR binomial //
+////////////////////
+
+/// Parameters for [run_edger_binomial].
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeRBinomialParams {
+    /// Trend the prior quasi-dispersion on the average log-CPM of the
+    /// coverage. Pointless when every feature shares one denominator per
+    /// sample (cell populations), since the coverage is then the same.
+    pub abundance_trend: bool,
+    /// Robust empirical Bayes, so outlier features get their own prior df.
+    pub robust: bool,
+    /// Prior count that shrinks the reported log odds ratios. The test does
+    /// not see it.
+    pub prior_count: f64,
+    /// Log2 odds-ratio threshold of the F-test (edgeR's `lor`), recycled over
+    /// the tested coefficients. `0.0` tests the point null.
+    pub lor: f64,
+    /// Under a threshold, UPSHOT (edgeR's default) rather than TREAT.
+    pub upshot: bool,
+}
+
+impl Default for EdgeRBinomialParams {
+    /// edgeR's `binQLFit` and `binQLFTest` defaults.
+    ///
+    /// ### Returns
+    ///
+    /// The defaults.
+    fn default() -> Self {
+        let fit = BinQlParams::default();
+        Self {
+            abundance_trend: fit.abundance_trend,
+            robust: fit.robust,
+            prior_count: fit.prior_count,
+            lor: 0.0,
+            upshot: true,
+        }
+    }
+}
+
+/// The edgeR quasi-binomial F-test, one row per feature.
+#[derive(Clone, Debug)]
+pub struct EdgeRBinomialRes {
+    /// Log2 odds ratios, row-major `n_features * n_tested`, shrunk by the
+    /// prior count.
+    pub log_or: Vec<f64>,
+    /// Number of tested coefficients or contrasts, the width of `log_or`.
+    pub n_tested: usize,
+    /// Pooled proportion per feature: successes over coverage, summed over
+    /// samples.
+    pub prop: Vec<f64>,
+    /// Quasi-likelihood F statistic.
+    pub f_stat: Vec<f64>,
+    /// Raw p-value.
+    pub p_val: Vec<f64>,
+    /// Benjamini-Hochberg adjusted p-value.
+    pub fdr: Vec<f64>,
+}
+
+/// Runs edgeR's quasi-binomial chain, `binQLFit` then `binQLFTest`.
+///
+/// Differential proportions: each feature is a pair of counts per sample
+/// (cells in a population and outside it, methylated and unmethylated reads),
+/// and the coverage is the binomial weight, so there is no normalisation.
+///
+/// ### Params
+///
+/// * `successes` - First count of each pair, feature-major and row-major,
+///   `n_features * n_samples`
+/// * `failures` - Second count of each pair, same shape
+/// * `n_features` - Number of features
+/// * `n_samples` - Number of samples
+/// * `design` - Predictors, row-major `n_samples * n_coef`, including an
+///   intercept
+/// * `n_coef` - Number of design columns
+/// * `tested` - Coefficients to drop from the null, or a contrast over them
+/// * `params` - See [EdgeRBinomialParams]
+///
+/// ### Returns
+///
+/// The [EdgeRBinomialRes], or an [`edge_rs`] error for bad shapes, negative
+/// counts or a rank deficient design.
+///
+/// ### References
+///
+/// Chen and Smyth, edgeR 5.0 (`binQLFit`, `binQLFTest`); McCarthy and Smyth,
+/// Bioinformatics 25(6), 2009 (TREAT)
+#[allow(clippy::too_many_arguments)]
+pub fn run_edger_binomial(
+    successes: &[f64],
+    failures: &[f64],
+    n_features: usize,
+    n_samples: usize,
+    design: &[f64],
+    n_coef: usize,
+    tested: &Tested,
+    params: &EdgeRBinomialParams,
+) -> Result<EdgeRBinomialRes, MethodsErrors> {
+    let input = BinInput {
+        successes,
+        failures,
+        n_genes: n_features,
+        n_samples,
+        design,
+        n_coef,
+    };
+    let fit = bin_ql_fit(
+        &input,
+        Some(BinQlParams::new(
+            params.abundance_trend,
+            params.robust,
+            params.prior_count,
+        )),
+    )?;
+    let threshold = ftest_threshold(params.lor, params.upshot);
+    let test = bin_ql_ftest(&input, &fit, tested, threshold.as_ref())?;
+    let fdr = p_adjust_bh(&test.p_value);
+
+    let prop = successes
+        .chunks_exact(n_samples)
+        .zip(failures.chunks_exact(n_samples))
+        .map(|(s, f)| {
+            let s: f64 = s.iter().sum();
+            let total = s + f.iter().sum::<f64>();
+            if total > 0.0 { s / total } else { f64::NAN }
+        })
+        .collect();
+
+    Ok(EdgeRBinomialRes {
+        log_or: test.log_or,
+        n_tested: test.df_test,
+        prop,
+        f_stat: test.f_stat,
         p_val: test.p_value,
         fdr,
     })

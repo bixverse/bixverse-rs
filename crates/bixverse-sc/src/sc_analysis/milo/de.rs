@@ -192,8 +192,7 @@ pub fn de_nhoods<S: SingleCellReading>(
         return Err(ScErrors::MiloNhoodCellAxisMismatch {
             nhood_n_cells: nhoods.n_cells,
             n_cells: dims.total_cells,
-        }
-        .into());
+        });
     }
     if sample_ids.len() != nhoods.n_cells {
         return Err(ScErrors::MiloInvalidDesign {
@@ -202,38 +201,33 @@ pub fn de_nhoods<S: SingleCellReading>(
                 sample_ids.len(),
                 nhoods.n_cells
             ),
-        }
-        .into());
+        });
     }
 
     // Gene selection
     if genes.is_empty() {
         return Err(ScErrors::MiloInvalidGeneSelection {
             reason: "no genes supplied".into(),
-        }
-        .into());
+        });
     }
-    if let Some(&bad) = genes.last() {
-        if bad >= dims.total_genes {
-            return Err(ScErrors::MiloInvalidGeneSelection {
-                reason: format!("gene index {bad} is outside 0..{}", dims.total_genes),
-            }
-            .into());
-        }
+    if let Some(&bad) = genes.last()
+        && bad >= dims.total_genes
+    {
+        return Err(ScErrors::MiloInvalidGeneSelection {
+            reason: format!("gene index {bad} is outside 0..{}", dims.total_genes),
+        });
     }
     if genes.windows(2).any(|g| g[0] == g[1]) {
         return Err(ScErrors::MiloInvalidGeneSelection {
             reason: "gene indices contain duplicates".into(),
-        }
-        .into());
+        });
     }
 
     // Design
     if n_coef < 2 {
         return Err(ScErrors::MiloInvalidDesign {
             reason: format!("n_coef is {n_coef}, needs at least 2"),
-        }
-        .into());
+        });
     }
     if !design.design.len().is_multiple_of(n_coef) {
         return Err(ScErrors::MiloInvalidDesign {
@@ -241,14 +235,12 @@ pub fn de_nhoods<S: SingleCellReading>(
                 "design length {} is not a multiple of n_coef {n_coef}",
                 design.design.len()
             ),
-        }
-        .into());
+        });
     }
     if design.design.iter().any(|v| !v.is_finite()) {
         return Err(ScErrors::MiloInvalidDesign {
             reason: "design contains non-finite values".into(),
-        }
-        .into());
+        });
     }
 
     // Contrast / coefficient
@@ -267,28 +259,24 @@ pub fn de_nhoods<S: SingleCellReading>(
     if !valid_test {
         return Err(ScErrors::MiloInvalidDesign {
             reason: "contrast or coefficient specification is invalid".into(),
-        }
-        .into());
+        });
     }
 
     // Parameters
     if params.min_cells_per_sample == 0 {
         return Err(ScErrors::MiloInvalidParameter {
             reason: "min_cells_per_sample must be at least 1".into(),
-        }
-        .into());
+        });
     }
     if params.min_count < 0.0 {
         return Err(ScErrors::MiloInvalidParameter {
             reason: format!("min_count is {}", params.min_count),
-        }
-        .into());
+        });
     }
     if !params.edger.min_mean.is_finite() || params.edger.min_mean < 0.0 {
         return Err(ScErrors::MiloInvalidParameter {
             reason: format!("edger.min_mean is {}", params.edger.min_mean),
-        }
-        .into());
+        });
     }
 
     let n_samples = design.design.len() / n_coef;
@@ -298,8 +286,7 @@ pub fn de_nhoods<S: SingleCellReading>(
     {
         return Err(ScErrors::MiloInvalidDesign {
             reason: "MiloDE needs valid sample IDs and a full-rank design with residual degrees of freedom.".into(),
-        }
-        .into());
+        });
     }
 
     let n = nhoods.index_cells.len();
@@ -777,7 +764,7 @@ mod tests {
         let mut data = Vec::new();
         let mut indices = Vec::new();
         let mut indptr = vec![0u64];
-        for row in dense.chunks_exact(N_GENES) {
+        for row in dense.as_chunks::<N_GENES>().0 {
             for (gene, &count) in row.iter().enumerate() {
                 if count > 0 {
                     data.push(count);

@@ -28,9 +28,7 @@ bixverse-sc-data = { path = "../crates/bixverse-sc-data" }
 bixverse-sc-export = { path = "../crates/bixverse-sc-export" }
 bixverse-sc-gpu = { path = "../crates/bixverse-sc-gpu" }
 bixverse-mlx = { path = "../crates/bixverse-mlx" }
-# cnv-sc-rs 0.2.0 still requires ANN 0.14; this link-bearing crate cannot
-# coexist with ANN 0.15 while the parent workspace uses the same native link.
-ann-search-rs = { version = "0.14.0", default-features = false }
+ann-search-rs = { version = "0.15.0", default-features = false }
 crossbeam-channel = "0.5.17"
 cubecl = { version = "0.11.4", features = ["wgpu"] }
 cubecl-utils-rs = "0.3.0"
@@ -54,3 +52,7 @@ panic = "unwind"
 
 [profile.dev]
 opt-level = 2
+
+[patch.crates-io]
+# Until cnv-sc-rs 0.3.0 is on crates.io.
+cnv-sc-rs = { git = "https://github.com/bixverse/cnv-sc-rs", branch = "feat-ann-search-rs-bump" }

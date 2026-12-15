@@ -310,6 +310,70 @@ pl.DataFrame(
 # k-th neighbour, `"graph-overlap"` by how many cells a neighbourhood shares with
 # the others. Both are precomputed, so switching is cheap.
 #
+# ### Grouping neighbourhoods
+#
+# A few hundred significant neighbourhoods is a lot to read. `group_nhoods()`
+# does what miloR's `groupNhoods()` does: it links significant neighbourhoods
+# that share cells and move in the same direction, then runs Louvain on that
+# graph. Anything above the FDR cut-off stays unassigned and cannot bridge two
+# groups, so an up and a down region next to each other stay apart.
+
+# %%
+milo = bv.de.group_nhoods(milo, da_fdr=0.1)
+da_res = bv.de.get_differential_abundance_res(milo)
+assert da_res is not None
+
+nhood_groups = (
+    da_res.drop_nulls("NhoodGroup")
+    .group_by("NhoodGroup")
+    .agg(
+        n_nhoods=pl.len(),
+        mean_logfc=pl.col("logFC").mean(),
+        top_celltype=pl.col("majority_celltype").mode().first(),
+    )
+    .sort("n_nhoods", descending=True)
+)
+
+nhood_groups.head(8)
+
+# %% [markdown]
+# Each group is now a region of the manifold that changed in one direction.
+# What sets it apart? `find_nhood_group_markers()` pseudobulks the group's cells
+# per sample against the cells of every other group in the same sample, with a
+# fixed effect per sample, so the age (a sample-level covariate) is absorbed and
+# what is left is the group itself. Cells in two groups sit on neither side.
+#
+# The groups came out of DA on the same data, so treat the p-values as
+# exploratory: the test has no idea how the groups were picked.
+
+# %%
+largest = nhood_groups["NhoodGroup"][0]
+
+group_markers = bv.de.find_nhood_group_markers(
+    sc, milo, largest, genes_to_use=sc.gene_ids(sc.map.hvg)
+)
+
+group_markers.filter(pl.col("fdr") < 0.05).sort("log_fc", descending=True).head(10)
+
+# %% [markdown]
+# `test_nhood_group_dge()` is the other question: within one group, which genes
+# change with age? Same design as the abundance test, one pseudobulk per sample.
+
+# %%
+group_dge = bv.de.test_nhood_group_dge(
+    sc,
+    milo,
+    largest,
+    "~ run + age",
+    design_df,
+    sample_col="sample",
+    coef="ageWk16",
+    genes_to_use=sc.gene_ids(sc.map.hvg),
+)
+
+group_dge.sort("p_value").head(6)
+
+# %% [markdown]
 # ## MELD
 #
 # MELD needs no design and no neighbourhood sampling. Hand it the condition
@@ -366,6 +430,132 @@ comparison.select(pl.corr("Wk16", "milo_logfc", method="spearman")).item()
 # Milo axis while MELD still registers the shift. The two are measuring related
 # but not identical things.
 #
+# ## The cluster baseline
+#
+# The intro was rude about counting cells per cluster. Worth running anyway:
+# it is the answer a reviewer will ask for, and when it agrees with Milo you
+# have lost nothing. `test_proportions()` is edgeR's quasi-binomial test
+# (`binQLFit`, `binQLFTest`, new in edgeR 5): per sample, the cells of each
+# annotated population out of the sample's total, with the samples as the
+# replicates. No normalisation, the totals are the binomial weights, and the
+# same design as Milo goes in.
+
+# %%
+props = bv.de.test_proportions(
+    sc,
+    "sample",
+    "cluster_annot",
+    "~ run + age",
+    design_df,
+    coef="ageWk16",
+)
+
+props.sort("p_value").with_columns(pl.selectors.float().round_sig_figs(3))
+
+# %% [markdown]
+# Same headline as Milo: the proliferating TECs drop, Intertypical.TEC.2
+# grows. What it cannot show is Intertypical.TEC.1 going both ways, which Milo
+# split into hundreds of neighbourhoods up and more down. At the cluster level
+# those cancel and the population drops off the list entirely.
+#
+# Proportions are compositional: when one population grows the others have to
+# shrink, so every hit here is relative to the sample total. A population that
+# stood still while a neighbour exploded comes out depleted. If you have a
+# better denominator (every cell before QC, say), put it in `design_df` and
+# pass `denominator_col`.
+#
+# Want only the populations that moved by a margin worth talking about? `lor`
+# sets a log2 odds-ratio threshold, tested with edgeR's UPSHOT by default, so
+# a small but very consistent shift no longer makes the cut. The same exists
+# for Milo and pseudobulk DE as `lfc`.
+
+# %%
+props_lor = bv.de.test_proportions(
+    sc,
+    "sample",
+    "cluster_annot",
+    "~ run + age",
+    design_df,
+    coef="ageWk16",
+    lor=1.0,
+)
+
+pl.DataFrame(
+    {
+        "point_null": [props.filter(pl.col("fdr") <= 0.05).height],
+        "lor_1": [props_lor.filter(pl.col("fdr") <= 0.05).height],
+    }
+)
+
+# %% [markdown]
+# ## Expression inside the neighbourhoods
+#
+# Abundance is half the story. A region can keep its size and still change what
+# it expresses. [MiloDE](https://doi.org/10.1186/s13059-024-03334-3) tests
+# expression within each neighbourhood instead: pseudobulk the cells of a
+# neighbourhood per sample, run edgeR, repeat for the next one. No clustering
+# anywhere, again.
+#
+# Two things change against the abundance test. The neighbourhoods are second
+# order: every cell within two edges of the index cell, which gives each
+# per-sample pseudobulk enough cells to be worth fitting. That makes them big,
+# so a smaller `k` than the 60 above. And because they overlap heavily,
+# `filter_nhoods()` thins them to a greedy cover of the cells first, so the
+# fits go to neighbourhoods that add something.
+
+# %%
+bv.graph.find_neighbours(sc, neighbours_params=NeighboursParams(k=20))
+
+milo2 = bv.de.get_milor_abundances(
+    sc,
+    "sample",
+    milor_params=bv.de.MiloRParams(prop=0.1),
+    order="second",
+)
+assert milo2 is not None
+
+keep = bv.de.filter_nhoods(milo2)
+print(f"{milo2.sample_counts.shape[0]} neighbourhoods, {len(keep)} after the cover")
+mean_cells = milo2.sample_counts[keep].sum(axis=1).mean()
+print(f"mean cells per kept neighbourhood {mean_cells:.0f}")
+
+# %% [markdown]
+# One edgeR fit per neighbourhood, so hand it a gene set: the HVGs here. A
+# sample with fewer than three cells in a neighbourhood drops out of that fit,
+# and a neighbourhood that cannot support the design is skipped with a status
+# rather than an error.
+
+# %%
+milo_de = bv.de.de_nhoods(
+    sc,
+    milo2,
+    "~ run + age",
+    design_df,
+    sample_col="sample",
+    nhoods=keep,
+    coef="ageWk16",
+    genes_to_use=sc.gene_ids(sc.map.hvg),
+)
+
+milo_de.nhoods.group_by("status").len()
+
+# %% [markdown]
+# Every gene gets two corrections. `FDR` is Benjamini-Hochberg across the genes
+# of one neighbourhood. `SpatialFDR` runs across the neighbourhoods that tested
+# the gene, weighted by their overlap as Milo does for abundance. The second is
+# the one to filter on when the question is "where on the manifold does this
+# gene change".
+
+# %%
+(
+    milo_de.results.filter(pl.col("SpatialFDR") <= 0.1)
+    .group_by("gene_id")
+    .agg(n_nhoods=pl.len(), mean_logfc=pl.col("logFC").mean())
+    .sort("n_nhoods", descending=True)
+    .head(10)
+)
+
+# %% [markdown]
 # ## Which one to reach for
 #
 # Milo when you want calls with error control: a list of regions that changed,
@@ -379,14 +569,15 @@ comparison.select(pl.corr("Wk16", "milo_logfc", method="spearman")).item()
 # been fooling yourself.
 #
 # Running both costs almost nothing once the graph is built, and their agreement
-# is the most useful diagnostic either one has.
+# is the most useful diagnostic either one has. Add `test_proportions()` when
+# the annotation is good and someone will ask for the cluster level answer.
 #
 # ## Where next
 #
 # The other half of this is differential *expression* with the same donor
 # structure, which has its own [vignette](differential_expression.ipynb).
-# Neighbourhood level expression testing, rather than abundance, is not wired up
-# yet.
+# MiloDE above covers the neighbourhood level; the pseudobulk and NEBULA routes
+# there cover the cell type level.
 #
 # ## Clean up
 

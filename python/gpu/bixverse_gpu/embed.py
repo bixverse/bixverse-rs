@@ -142,6 +142,9 @@ def umap(
 
     With `use_knn` the cached kNN is reused and only the optimisation runs
     on the GPU; without one cached, a warning and a GPU search.
+    `optimiser="ibumap_gpu"` swaps negative sampling for ibUMAP's dense
+    repulsive field on an FFT grid; 2D only. `"ibumap_mlx"` runs it on MLX,
+    with a `manifolds-rs` wheel built with its `mlx` feature.
 
     Args:
         sc: The experiment.

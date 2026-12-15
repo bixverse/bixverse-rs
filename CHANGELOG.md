@@ -3,16 +3,24 @@
 ## 0.15.0
 
 Native MiloDE per-neighbourhood differential expression, neighbourhood grouping
-and the sc_analysis::milo module layout. Outside MiloDE, results are unchanged
-at the same seed.
+and the sc_analysis::milo module layout, edgeR's quasi-binomial test, and
+ann-search-rs 0.15.0, manifolds-rs 0.12.0, bonsai-rs 0.5.1 and cnv-sc-rs 0.3.0.
+Results can differ at the same seed for k-means and IVF with up to 200
+centroids, and by ulps for other kNN searches.
 
 ### Changed
 
+- ann-search-rs 0.15.0, manifolds-rs 0.12.0, bonsai-rs 0.5.1 and cnv-sc-rs
+  0.3.0. They cannot mix with the previous releases in one build. k-means and
+  IVF with up to 200 centroids can differ at the same seed, other kNN searches
+  by ulps. Bonsai trees are unchanged.
 - MiloDE defaults to edgeR's current QL path (`legacy = false`), matching the
   original MiloDE call. Set `MiloDeParams::edger.legacy = true` for legacy fits.
 
 ### Breaking
 
+- `EdgeRQlParams` gains `lfc` and `upshot`, so struct literals without
+  `..Default::default()` need them. The defaults give the previous test.
 - `MiloRNhoods::index_cells` is not always ascending: `build_milo_nhoods()`
   preserves the supplied anchor order. `make_milor_nhoods()` still sorts anchors.
 - MiloRNhoods::kth_distances can now be empty: build_milo_nhoods() consumes
@@ -26,6 +34,11 @@ at the same seed.
 
 ### Features
 
+- `methods::dge_bulk::run_edger_binomial` with `EdgeRBinomialParams`: edgeR
+  5.0's quasi-binomial test (`binQLFit`, `binQLFTest`) for differential
+  proportions, with an optional log2 odds-ratio threshold.
+- `EdgeRQlParams::lfc` and `upshot`: edgeR 5.0's fold-change threshold
+  (UPSHOT or TREAT) on the QL F-test. `lfc = 0` is the point null as before.
 - `sc_analysis::milo` exports neighbourhood construction, DA summaries,
   grouping and per-neighbourhood and group DE. `sc_analysis::milo_r` remains
   available for existing callers.

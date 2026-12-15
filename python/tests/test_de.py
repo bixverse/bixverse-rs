@@ -9,7 +9,12 @@ import pytest
 import bixverse as bv
 from bixverse import _bixverse, de, graph, pp
 from bixverse._core.de import _model_matrix
-from bixverse.params import MinQualityParams, NebulaParams, SyntheticDataParams
+from bixverse.params import (
+    EdgerQlParams,
+    MinQualityParams,
+    NebulaParams,
+    SyntheticDataParams,
+)
 
 QC = MinQualityParams(min_unique_genes=1, min_lib_size=1, min_cells=1)
 TRT = ("sample_4", "sample_5", "sample_6")
@@ -22,10 +27,14 @@ def data():
         SyntheticDataParams(n_cells=600, n_genes=80, n_samples=6, sample_bias="even"),
         seed=5,
     )
+    trt = pl.col("sample_id").is_in(TRT)
+    # population "b" holds every tenth cell in control, every third in treated
+    row = pl.int_range(pl.len())
     obs = data.obs.with_columns(
-        condition=pl.when(pl.col("sample_id").is_in(TRT))
-        .then(pl.lit("trt"))
-        .otherwise(pl.lit("ctr"))
+        condition=pl.when(trt).then(pl.lit("trt")).otherwise(pl.lit("ctr")),
+        pop=pl.when(pl.when(trt).then(row % 3 == 0).otherwise(row % 10 == 0))
+        .then(pl.lit("b"))
+        .otherwise(pl.lit("a")),
     )
     return data, obs
 
@@ -216,6 +225,25 @@ def test_run_edger_ql_checks():
         de.run_edger_ql(counts, design, ids, coef="trt")
     with pytest.raises(ValueError, match="rows against 2 design"):
         de.run_edger_ql(counts, design, ids, contrast=[0, 1, 0])
+
+
+def test_edger_ql_lfc_threshold_only_raises_p_values(sc):
+    cell_list = _cell_list(sc)
+    design = pl.DataFrame(
+        {"(Intercept)": [1.0] * 6, "trt": [float(s in TRT) for s in cell_list]}
+    )
+    point = de.pseudobulk_dge(sc, cell_list, design, coef="trt")
+    treat = de.pseudobulk_dge(
+        sc,
+        cell_list,
+        design,
+        coef="trt",
+        edger_params=EdgerQlParams(lfc=1.0, upshot=False),
+    )
+    np.testing.assert_allclose(treat["log_fc"], point["log_fc"])
+    assert (treat["p_value"] >= point["p_value"] * (1 - 1e-9)).all()
+    with pytest.raises(ValueError, match="lfc"):
+        EdgerQlParams(lfc=-1.0)
 
 
 def test_pseudobulk_dge_checks_design_rows(sc):
@@ -463,3 +491,193 @@ def test_find_markers_matches_scipy(sc):
     np.testing.assert_allclose(
         res["prop2"].to_numpy(), (x2 > 0).mean(axis=0), rtol=1e-6
     )
+
+
+###############
+# Proportions #
+###############
+
+
+def test_test_proportions_finds_the_planted_shift(sc):
+    res = de.test_proportions(sc, "sample_id", "pop", "~ condition")
+    assert res.columns == ["group", "log_or", "prop", "f_stat", "p_value", "fdr"]
+    assert res["group"].to_list() == ["a", "b"]
+    obs = sc.obs(cols=["pop"], filtered=True)
+    np.testing.assert_allclose(res["prop"][1], (obs["pop"] == "b").mean())
+    b = res.row(1, named=True)
+    assert b["log_or"] > 0 and b["fdr"] < 0.05
+
+
+def test_test_proportions_design_df_and_threshold(sc):
+    design_df = pl.DataFrame(
+        {
+            "sample_id": [f"sample_{i}" for i in range(6, 0, -1)],
+            "condition": ["trt"] * 3 + ["ctr"] * 3,
+            "total": [1000.0] * 6,
+        }
+    )
+    point = de.test_proportions(sc, "sample_id", "pop", "~ condition", design_df)
+    # same samples, same design: the row order of design_df does not matter
+    from_obs = de.test_proportions(sc, "sample_id", "pop", "~ condition")
+    np.testing.assert_allclose(point["p_value"], from_obs["p_value"])
+    treat = de.test_proportions(
+        sc, "sample_id", "pop", "~ condition", design_df, lor=1.0, upshot=False
+    )
+    assert (treat["p_value"] >= point["p_value"] * (1 - 1e-9)).all()
+    denom = de.test_proportions(
+        sc, "sample_id", "pop", "~ condition", design_df, denominator_col="total"
+    )
+    assert (denom["prop"] < point["prop"]).all()
+    with pytest.raises(ValueError, match="below"):
+        de.test_proportions(
+            sc,
+            "sample_id",
+            "pop",
+            "~ condition",
+            design_df.with_columns(total=pl.lit(1.0)),
+            denominator_col="total",
+        )
+    with pytest.raises(ValueError, match="vary within a sample"):
+        de.test_proportions(sc, "sample_id", "pop", "~ cell_grp")
+
+
+##########
+# MiloDE #
+##########
+
+
+@pytest.fixture(scope="module")
+def milo2(sc):
+    milo = de.get_milor_abundances(
+        sc,
+        "sample_id",
+        milor_params=de.MiloRParams(k_refine=10, index_type="exhaustive"),
+        order="second",
+    )
+    assert milo is not None
+    return milo
+
+
+def _members(x) -> list[set[int]]:
+    """The cells of each neighbourhood."""
+    rows = np.repeat(np.arange(x.nhoods.shape[0]), np.diff(x.nhoods.indptr))
+    out: list[set[int]] = [set() for _ in range(x.nhoods.shape[1])]
+    for cell, hood in zip(rows, x.nhoods.indices, strict=True):
+        out[hood].add(int(cell))
+    return out
+
+
+def test_second_order_nhoods_contain_the_first(milo, milo2):
+    np.testing.assert_array_equal(de.get_index_cells(milo), de.get_index_cells(milo2))
+    np.testing.assert_array_equal(milo.spatial_dist, milo2.spatial_dist)
+    first, second = _members(milo), _members(milo2)
+    assert all(a <= b for a, b in zip(first, second, strict=True))
+    assert sum(map(len, second)) > sum(map(len, first))
+    assert de.get_params(milo2)["order"] == "second"
+
+
+def test_filter_nhoods_covers_every_member(milo2):
+    keep = de.filter_nhoods(milo2)
+    assert (np.diff(keep) > 0).all() and len(keep) < milo2.nhoods.shape[1]
+    members = _members(milo2)
+    assert set().union(*(members[k] for k in keep)) == set().union(*members)
+
+
+def _design_df(x) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "sample_id": list(x.samples),
+            "condition": ["trt" if s in TRT else "ctr" for s in x.samples],
+        }
+    )
+
+
+def test_de_nhoods_record(sc, milo2):
+    keep = de.filter_nhoods(milo2)
+    res = de.de_nhoods(
+        sc, milo2, "~ condition", _design_df(milo2), nhoods=keep, min_count=0.0
+    )
+    assert isinstance(res, de.MiloDe)
+    assert res.nhoods["Nhood"].to_list() == keep.tolist()
+    assert res.results.columns == [
+        "Nhood",
+        "gene_id",
+        "logFC",
+        "F",
+        "PValue",
+        "FDR",
+        "SpatialFDR",
+    ]
+    tested = res.nhoods.filter(pl.col("status") == "tested")["Nhood"]
+    assert tested.len() > 0
+    assert set(res.results["Nhood"].unique()) <= set(tested)
+    assert res.results.select(
+        pl.col("PValue", "FDR", "SpatialFDR").is_between(0, 1).all()
+    ).row(0) == (True, True, True)
+    # a sample stays in a fit with at least 3 of its cells in the neighbourhood
+    codes = np.asarray(de.get_params(milo2)["sample_codes"])
+    members = _members(milo2)
+    expected = [
+        int((np.bincount(codes[list(members[k])], minlength=6) >= 3).sum())
+        for k in keep
+    ]
+    assert res.nhoods["n_samples"].to_list() == expected
+
+
+def test_de_nhoods_on_a_cell_subset(data, tmp_path_factory):
+    data, obs = data
+    sub = bv.io.load_csr(
+        tmp_path_factory.mktemp("de") / "sub", data.counts, obs, data.var, qc=QC
+    )
+    sub.set_cells_to_keep(np.arange(50, sub.dims[0]))
+    pp.find_hvg(sub, hvg_no=50)
+    pp.calculate_pca(sub, no_pcs=10)
+    graph.find_neighbours(sub)
+    milo = de.get_milor_abundances(
+        sub,
+        "sample_id",
+        milor_params=de.MiloRParams(k_refine=10, index_type="exhaustive"),
+        order="second",
+    )
+    assert milo is not None
+    np.testing.assert_array_equal(de.get_params(milo)["cell_idx"], sub.cells_to_keep)
+    res = de.de_nhoods(sub, milo, "~ condition", _design_df(milo), min_count=0.0)
+    codes = np.asarray(de.get_params(milo)["sample_codes"])
+    expected = [
+        int((np.bincount(codes[list(m)], minlength=6) >= 3).sum())
+        for m in _members(milo)
+    ]
+    assert res.nhoods["n_samples"].to_list() == expected
+
+
+def test_group_nhoods_and_group_tests(sc, milo):
+    with pytest.raises(ValueError, match="test_nhoods"):
+        de.group_nhoods(milo)
+    tested = de.test_nhoods(milo, "~ condition", _design_df(milo))
+    with pytest.raises(ValueError, match="group_nhoods"):
+        de.find_nhood_group_markers(sc, tested, 0)
+    # every tested neighbourhood is eligible below an FDR cut-off of one
+    grouped = de.group_nhoods(tested, da_fdr=1.0)
+    info = grouped.nhoods_info
+    assert info is not None and "NhoodGroup" in info.columns
+    groups = info["NhoodGroup"].drop_nulls()
+    assert groups.len() > 0 and groups.min() == 0
+    again = de.group_nhoods(tested, da_fdr=1.0).nhoods_info
+    assert again is not None and again["NhoodGroup"].equals(info["NhoodGroup"])
+    big = info.group_by("NhoodGroup").len().drop_nulls().sort("len").row(-1)[0]
+    markers = de.find_nhood_group_markers(sc, grouped, big)
+    assert markers.columns == [
+        "gene_id",
+        "log_fc",
+        "log_cpm",
+        "f_stat",
+        "p_value",
+        "fdr",
+    ]
+    assert markers.height > 0
+    dge = de.test_nhood_group_dge(
+        sc, grouped, big, "~ condition", _design_df(milo), coef="conditiontrt"
+    )
+    assert dge.height > 0 and dge["fdr"].is_between(0, 1).all()
+    with pytest.raises(bv.BixverseError, match="group"):
+        de.find_nhood_group_markers(sc, grouped, 10_000)

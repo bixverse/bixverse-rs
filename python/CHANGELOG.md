@@ -5,10 +5,28 @@ reports the crate it vendored as `bixverse.__core_version__`.
 
 ## 0.5.2
 
-Builds against the `bixverse-rs` workspace at 0.15.0.
+Builds against the `bixverse-rs` workspace at 0.15.0 (ann-search-rs 0.15.0,
+bonsai-rs 0.5.1) and needs `manifolds-rs` 0.9.0. Results can differ at the same
+seed for k-means and IVF with up to 200 centroids, for kNN searches by ulps,
+and for every embedding with the spectral init (`bv.embed.umap`, `densmap`,
+`forceatlas2` by default), whose init now converges on large data.
 
 **Features**
 
+- `bv.de.de_nhoods` (MiloDE): edgeR QL within each Milo neighbourhood, with a
+  BH and a spatial FDR per gene, returned as a `MiloDe`.
+  `bv.de.get_milor_abundances(order="second")` builds MiloDE's
+  neighbourhoods and `bv.de.filter_nhoods` thins them to a cover.
+- `bv.de.group_nhoods`, `find_nhood_group_markers` and `test_nhood_group_dge`:
+  miloR's neighbourhood groups and the expression tests on them.
+- `bv.de.test_proportions`: edgeR's quasi-binomial test on cell population
+  proportions per sample.
+- `EdgerQlParams` and `bv.de.test_nhoods` take `lfc` and `upshot`, a
+  fold-change threshold on the QL test. The default `lfc=0.0` leaves results
+  unchanged.
+- `optimiser="ibumap"` and `"ibumap_moments"` in `bv.embed.umap`, and
+  `"ibumap_gpu"` in the GPU wheel's UMAP. `"ibumap_mlx"` in both, with a
+  `manifolds-rs` built with its `mlx` feature.
 - `bv.io.upgrade_sc_store` takes `target_size` for a store whose header lacks
   it, so its norms drop instead of widening to f32. A norm one f16 step off
   its recompute drops too, so such entries move by that step.

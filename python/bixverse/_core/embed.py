@@ -258,7 +258,10 @@ def umap(
 
     `optimiser="sgd_parallel"` runs umap-learn's SGD lock-free over all
     threads (Hogwild!). Fast, but a fixed seed no longer gives the same
-    embedding twice.
+    embedding twice. `optimiser="ibumap"` (or `"ibumap_moments"`, the paper's
+    form) swaps negative sampling for ibUMAP's dense repulsive field on an FFT
+    grid; 2D only. `"ibumap_mlx"` runs it on Apple Silicon, with a
+    `manifolds-rs` wheel built with its `mlx` feature.
 
     Args:
         sc: The experiment.
@@ -282,6 +285,8 @@ def umap(
         >>> bv.embed.umap(sc, slot_name="umap_30", params=umap_params)
         >>> hogwild = bv.embed.umap_defaults().set_params(optimiser="sgd_parallel")
         >>> bv.embed.umap(sc, slot_name="umap_sgd", params=hogwild)
+        >>> ib = bv.embed.umap_defaults().set_params(optimiser="ibumap")
+        >>> bv.embed.umap(sc, slot_name="umap_ib", params=ib)
     """
     _embed(
         sc,

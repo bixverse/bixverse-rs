@@ -3,13 +3,16 @@
 //! `rs_calculate_dge_one_vs_many` (plus their logistic regression variants,
 //! which have no R twin yet), `rs_pseudobulk_cells_dense` /
 //! `_sparse`, `rs_edger_ql`, `rs_nebula_sc`, `rs_make_milor_nhoods`,
-//! `rs_spatial_fdr` and `rs_meld_sc`.
+//! `rs_spatial_fdr` and `rs_meld_sc`, plus edgeR's quasi-binomial test and
+//! the MiloDE and neighbourhood grouping paths, which have no R twin yet.
 //!
 //! The numerics live in `bixverse-sc`, `bixverse-methods` and `edge-rs`; this
 //! only moves buffers. Every index is 0-based. Per-gene statistics that the
 //! crates keep in `f32` widen to `float64` on the way out, as R's do.
 
-use bixverse_methods::methods::dge_bulk::{EdgeRQlParams, run_edger_ql};
+use bixverse_methods::methods::dge_bulk::{
+    EdgeRBinomialParams, EdgeRDgeRes, EdgeRQlParams, run_edger_binomial, run_edger_ql,
+};
 use bixverse_sc::mc_generation::cell_aggregation_utils::{
     get_pseudo_bulked_counts_dense, get_pseudo_bulked_counts_sparse, parse_pseudo_bulk,
 };
@@ -22,7 +25,11 @@ use bixverse_sc::sc_analysis::dge_pathway_scores::{
     calculate_dge_one_vs_many_auroc, calculate_dge_one_vs_rest_mann_whitney,
 };
 use bixverse_sc::sc_analysis::meld::{MeldParams, meld as meld_rs};
-use bixverse_sc::sc_analysis::milo_r::{MiloRParams, make_milor_nhoods, spatial_fdr as sfdr};
+use bixverse_sc::sc_analysis::milo::{
+    DeDesign, MiloDeParams, MiloDeStatus, MiloNhoodGroups, MiloRNhoods, MiloRParams, NhoodOrder,
+    build_milo_nhoods, build_nhood_graph, de_nhoods, filter_redundant_nhoods, group_nhoods,
+    make_milor_nhoods, nhood_group_dge, nhood_group_markers, spatial_fdr as sfdr,
+};
 use bixverse_sc::sc_analysis::nebula::{NebulaScParams, run_nebula};
 use bixverse_sc_data::store::reader::{ParallelSparseReader, SingleCellReading};
 use edge_rs::glm::test::Tested;
@@ -64,6 +71,35 @@ fn group_lists(groups: &[PyReadonlyArray1<'_, u32>]) -> PyResult<Vec<Vec<usize>>
 /// `(values, nrows, ncols)`.
 fn rows_f64(m: &PyReadonlyArray2<'_, f64>) -> PyResult<(Vec<f64>, usize, usize)> {
     Ok((m.c_slice()?.to_vec(), m.shape()[0], m.shape()[1]))
+}
+
+/// The tested coefficients or contrast of an edgeR test
+///
+/// ### Params
+///
+/// * `coef` - 0-based design columns to drop from the null
+/// * `contrast` - Column-major `n_coef * n_contrasts` weights; wins over
+///   `coef`
+/// * `n_contrasts` - Contrast columns
+///
+/// ### Returns
+///
+/// The [Tested], or an error when neither is given.
+fn tested_from(
+    coef: Option<Vec<usize>>,
+    contrast: Option<Vec<f64>>,
+    n_contrasts: usize,
+) -> PyResult<Tested> {
+    match (contrast, coef) {
+        (Some(values), _) => Ok(Tested::Contrast {
+            values,
+            n_contrasts,
+        }),
+        (None, Some(coef)) => Ok(Tested::Coef(coef)),
+        (None, None) => Err(PyValueError::new_err(
+            "the edgeR test needs either `coef` or `contrast`",
+        )),
+    }
 }
 
 /// The per-gene fields of a two-group Mann-Whitney result
@@ -531,18 +567,7 @@ pub fn edger_ql<'py>(
     n_contrasts: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let params: EdgeRQlParams = from_py(params, "edgeR params")?;
-    let tested = match (contrast, coef) {
-        (Some(values), _) => Tested::Contrast {
-            values,
-            n_contrasts,
-        },
-        (None, Some(coef)) => Tested::Coef(coef),
-        (None, None) => {
-            return Err(PyValueError::new_err(
-                "the edgeR test needs either `coef` or `contrast`",
-            ));
-        }
-    };
+    let tested = tested_from(coef, contrast, n_contrasts)?;
     let (counts, n_features, n_samples) = rows_f64(&counts)?;
     let (design, n_design, n_coef) = rows_f64(&design)?;
     if n_design != n_samples {
@@ -558,10 +583,110 @@ pub fn edger_ql<'py>(
         })
         .map_err(|e| BvErr(ScErrors::from(e)))?;
 
+    edger_dict(py, res)
+}
+
+/// The fields of an edgeR quasi-likelihood result
+///
+/// ### Params
+///
+/// * `py` - GIL token
+/// * `res` - The result
+///
+/// ### Returns
+///
+/// Dict with `features_to_keep` over every input feature and `log_fc`,
+/// `log_cpm`, `f_stat`, `p_values`, `fdr` over the kept ones.
+fn edger_dict<'py>(py: Python<'py>, res: EdgeRDgeRes) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("features_to_keep", res.genes_to_keep.into_pyarray(py))?;
     out.set_item("log_fc", res.log_fc.into_pyarray(py))?;
     out.set_item("log_cpm", res.log_cpm.into_pyarray(py))?;
+    out.set_item("f_stat", res.f_stat.into_pyarray(py))?;
+    out.set_item("p_values", res.p_val.into_pyarray(py))?;
+    out.set_item("fdr", res.fdr.into_pyarray(py))?;
+    Ok(out)
+}
+
+/// edgeR's quasi-binomial test on paired counts
+///
+/// `binQLFit` then `binQLFTest`, differential proportions.
+///
+/// ### Params
+///
+/// * `successes` - `(n_features, n_samples)` `float64` first counts,
+///   C-contiguous
+/// * `failures` - The matching second counts
+/// * `design` - `(n_samples, n_coef)` `float64` design, C-contiguous
+/// * `coef` - 0-based design columns to drop from the null
+/// * `contrast` - Column-major `n_coef * n_contrasts` weights; wins over
+///   `coef`
+/// * `n_contrasts` - Contrast columns
+/// * `abundance_trend` - Trend the prior quasi-dispersion on abundance
+/// * `robust` - Robust empirical Bayes
+/// * `prior_count` - Shrinks the reported log odds ratios
+/// * `lor` - Log2 odds-ratio threshold, `0.0` for the point null
+/// * `upshot` - Under a threshold, UPSHOT rather than TREAT
+///
+/// ### Returns
+///
+/// Dict with `log_or` as `(n_features, n_tested)`, `prop`, `f_stat`,
+/// `p_values` and `fdr`.
+#[pyfunction]
+#[pyo3(signature = (
+    successes, failures, design, coef = None, contrast = None, n_contrasts = 1,
+    abundance_trend = false, robust = true, prior_count = 1.0, lor = 0.0, upshot = true
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn edger_binomial<'py>(
+    py: Python<'py>,
+    successes: PyReadonlyArray2<'py, f64>,
+    failures: PyReadonlyArray2<'py, f64>,
+    design: PyReadonlyArray2<'py, f64>,
+    coef: Option<Vec<usize>>,
+    contrast: Option<Vec<f64>>,
+    n_contrasts: usize,
+    abundance_trend: bool,
+    robust: bool,
+    prior_count: f64,
+    lor: f64,
+    upshot: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let tested = tested_from(coef, contrast, n_contrasts)?;
+    let (successes, n_features, n_samples) = rows_f64(&successes)?;
+    let (failures, n_f, n_s) = rows_f64(&failures)?;
+    if (n_f, n_s) != (n_features, n_samples) {
+        return Err(PyValueError::new_err(
+            "successes and failures need the same shape.",
+        ));
+    }
+    let (design, n_design, n_coef) = rows_f64(&design)?;
+    if n_design != n_samples {
+        return Err(PyValueError::new_err(format!(
+            "The design has {n_design} rows against {n_samples} samples in the counts."
+        )));
+    }
+    let params = EdgeRBinomialParams {
+        abundance_trend,
+        robust,
+        prior_count,
+        lor,
+        upshot,
+    };
+    let res = py
+        .detach(|| {
+            run_edger_binomial(
+                &successes, &failures, n_features, n_samples, &design, n_coef, &tested, &params,
+            )
+        })
+        .map_err(|e| BvErr(ScErrors::from(e)))?;
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "log_or",
+        flat_array(py, res.log_or, n_features, res.n_tested)?,
+    )?;
+    out.set_item("prop", res.prop.into_pyarray(py))?;
     out.set_item("f_stat", res.f_stat.into_pyarray(py))?;
     out.set_item("p_values", res.p_val.into_pyarray(py))?;
     out.set_item("fdr", res.fdr.into_pyarray(py))?;
@@ -657,6 +782,8 @@ pub fn nebula<'py>(
 /// * `sample_ids` - 0-based sample per cell
 /// * `n_samples` - Number of samples
 /// * `params` - The MiloR keys, kNN keys included
+/// * `order` - `"first"` (Milo) or `"second"` (MiloDE): how far from the
+///   refined anchor the membership reaches on the symmetrised kNN graph
 /// * `seed` - Seed
 /// * `verbose` - Controls verbosity
 ///
@@ -664,9 +791,12 @@ pub fn nebula<'py>(
 ///
 /// Dict with `index_cell`, `nhoods_i`, `nhoods_j` (the membership COO),
 /// `n_cells`, `kth_distances`, `sample_counts` as `(n_nhoods, n_samples)`
-/// and `nhood_overlap`.
+/// and `nhood_overlap`. `kth_distances` belong to the anchors, so they come
+/// from the first-order search under either order.
 #[pyfunction]
-#[pyo3(signature = (embd, knn_indices, sample_ids, n_samples, params, seed = 42, verbose = 1))]
+#[pyo3(signature = (
+    embd, knn_indices, sample_ids, n_samples, params, order = "first", seed = 42, verbose = 1
+))]
 #[allow(clippy::too_many_arguments)]
 pub fn milor_nhoods<'py>(
     py: Python<'py>,
@@ -675,15 +805,35 @@ pub fn milor_nhoods<'py>(
     sample_ids: PyReadonlyArray1<'py, u32>,
     n_samples: usize,
     params: &Bound<'py, PyAny>,
+    order: &str,
     seed: usize,
     verbose: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let params: MiloRParams = from_py(params, "MiloR params")?;
+    let order = match order {
+        "first" => NhoodOrder::First,
+        "second" => NhoodOrder::Second,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "order must be 'first' or 'second', got '{other}'"
+            )));
+        }
+    };
     let embd = mat_view(&embd)?;
     let knn = knn_rows(&knn_indices)?;
     let samples = index_vec(&sample_ids)?;
     let res = py
-        .detach(|| make_milor_nhoods(embd, &knn, &samples, n_samples, &params, seed, verbose))
+        .detach(|| {
+            let first = make_milor_nhoods(embd, &knn, &samples, n_samples, &params, seed, verbose)?;
+            if order == NhoodOrder::First {
+                return Ok(first);
+            }
+            let second = build_milo_nhoods(&knn, &first.index_cells, &samples, n_samples, order)?;
+            Ok::<_, ScErrors>(MiloRNhoods {
+                kth_distances: first.kth_distances,
+                ..second
+            })
+        })
         .map_err(BvErr::from)?;
 
     let n_nhoods = res.index_cells.len();
@@ -721,6 +871,459 @@ pub fn spatial_fdr<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let res = sfdr(p_values.c_slice()?, connectivity.c_slice()?).map_err(BvErr::from)?;
     Ok(res.into_pyarray(py).into_any())
+}
+
+/// Milo membership on the store's cell axis
+///
+/// The Python membership rows are the kept cells; the readers index the whole
+/// store. Cells outside the selection belong to no neighbourhood, so the
+/// sample they carry never enters a count.
+///
+/// ### Params
+///
+/// * `cells` - Store cell per membership row
+/// * `nhoods_i` - Membership row per non-zero
+/// * `nhoods_j` - Neighbourhood per non-zero
+/// * `index_cell` - Anchor per neighbourhood, a membership row
+/// * `n_store_cells` - Cells in the store
+///
+/// ### Returns
+///
+/// The [MiloRNhoods] over store cells. Only the membership and the anchors are
+/// filled; the DA fields are empty.
+fn store_nhoods(
+    cells: &[usize],
+    nhoods_i: &[usize],
+    nhoods_j: Vec<usize>,
+    index_cell: &[usize],
+    n_store_cells: usize,
+) -> PyResult<MiloRNhoods> {
+    let to_store = |rows: &[usize]| -> PyResult<Vec<usize>> {
+        rows.iter()
+            .map(|&r| {
+                cells.get(r).copied().ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "Membership row {r} is outside the {} kept cells.",
+                        cells.len()
+                    ))
+                })
+            })
+            .collect()
+    };
+    let nhoods_x = vec![1.0; nhoods_j.len()];
+    Ok(MiloRNhoods {
+        index_cells: to_store(index_cell)?,
+        nhoods_i: to_store(nhoods_i)?,
+        nhoods_j,
+        nhoods_x,
+        n_cells: n_store_cells,
+        kth_distances: Vec::new(),
+        sample_counts: Vec::new(),
+        nhood_overlap: Vec::new(),
+    })
+}
+
+/// One label per store cell from one per kept cell
+///
+/// ### Params
+///
+/// * `cells` - Store cell per kept cell
+/// * `labels` - Label per kept cell
+/// * `n_store_cells` - Cells in the store
+///
+/// ### Returns
+///
+/// The labels on the store axis, `0` outside the selection.
+fn store_labels(cells: &[usize], labels: &[usize], n_store_cells: usize) -> Vec<usize> {
+    let mut out = vec![0; n_store_cells];
+    for (&cell, &label) in cells.iter().zip(labels) {
+        out[cell] = label;
+    }
+    out
+}
+
+/// Milo's greedy set cover of the cells
+///
+/// ### Params
+///
+/// * `nhoods_i` - Membership row per non-zero
+/// * `nhoods_j` - Neighbourhood per non-zero
+/// * `index_cell` - Anchor per neighbourhood
+/// * `n_cells` - Membership rows
+///
+/// ### Returns
+///
+/// The kept neighbourhoods, ascending.
+#[pyfunction]
+pub fn milo_filter_nhoods<'py>(
+    py: Python<'py>,
+    nhoods_i: PyReadonlyArray1<'py, u32>,
+    nhoods_j: PyReadonlyArray1<'py, u32>,
+    index_cell: PyReadonlyArray1<'py, u32>,
+    n_cells: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let all: Vec<usize> = (0..n_cells).collect();
+    let nhoods = store_nhoods(
+        &all,
+        &index_vec(&nhoods_i)?,
+        index_vec(&nhoods_j)?,
+        &index_vec(&index_cell)?,
+        n_cells,
+    )?;
+    let kept = py
+        .detach(|| filter_redundant_nhoods(&nhoods))
+        .map_err(BvErr::from)?;
+    Ok(u32_array(py, &kept))
+}
+
+/// Settings that reproduce one neighbourhood grouping
+struct GroupingArgs {
+    /// Log2 fold change per neighbourhood, NaN where untested
+    log_fc: Vec<f64>,
+    /// Spatial FDR per neighbourhood, NaN where untested
+    spatial_fdr: Vec<f64>,
+    /// Exclusive spatial FDR cut-off
+    da_fdr: f64,
+    /// Minimum shared cells for an edge
+    min_overlap: usize,
+    /// Maximum absolute log fold change difference along an edge
+    max_lfc_delta: Option<f64>,
+    /// Louvain seed
+    seed: usize,
+}
+
+/// Groups the neighbourhoods
+///
+/// ### Params
+///
+/// * `nhoods` - The membership
+/// * `args` - See [GroupingArgs]
+///
+/// ### Returns
+///
+/// The groups, or the grouping error.
+fn run_grouping(nhoods: &MiloRNhoods, args: &GroupingArgs) -> Result<MiloNhoodGroups, ScErrors> {
+    let graph = build_nhood_graph(nhoods)?;
+    group_nhoods(
+        &graph,
+        &args.log_fc,
+        &args.spatial_fdr,
+        args.da_fdr,
+        args.min_overlap,
+        args.max_lfc_delta,
+        args.seed,
+    )
+}
+
+/// DA-guided neighbourhood groups
+///
+/// ### Params
+///
+/// * `nhoods_i` - Membership row per non-zero
+/// * `nhoods_j` - Neighbourhood per non-zero
+/// * `index_cell` - Anchor per neighbourhood
+/// * `n_cells` - Membership rows
+/// * `log_fc` - Log2 fold change per neighbourhood, NaN where untested
+/// * `spatial_fdr` - Spatial FDR per neighbourhood, NaN where untested
+/// * `da_fdr` - Exclusive spatial FDR cut-off
+/// * `min_overlap` - Minimum shared cells for an edge
+/// * `max_lfc_delta` - Maximum absolute log fold change difference along an
+///   edge, `None` for no limit
+/// * `seed` - Louvain seed
+///
+/// ### Returns
+///
+/// The group per neighbourhood as `int64`, `-1` where unassigned.
+#[pyfunction]
+#[pyo3(signature = (
+    nhoods_i, nhoods_j, index_cell, n_cells, log_fc, spatial_fdr, da_fdr, min_overlap,
+    max_lfc_delta = None, seed = 42
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn milo_group_nhoods<'py>(
+    py: Python<'py>,
+    nhoods_i: PyReadonlyArray1<'py, u32>,
+    nhoods_j: PyReadonlyArray1<'py, u32>,
+    index_cell: PyReadonlyArray1<'py, u32>,
+    n_cells: usize,
+    log_fc: PyReadonlyArray1<'py, f64>,
+    spatial_fdr: PyReadonlyArray1<'py, f64>,
+    da_fdr: f64,
+    min_overlap: usize,
+    max_lfc_delta: Option<f64>,
+    seed: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let all: Vec<usize> = (0..n_cells).collect();
+    let nhoods = store_nhoods(
+        &all,
+        &index_vec(&nhoods_i)?,
+        index_vec(&nhoods_j)?,
+        &index_vec(&index_cell)?,
+        n_cells,
+    )?;
+    let args = GroupingArgs {
+        log_fc: log_fc.c_slice()?.to_vec(),
+        spatial_fdr: spatial_fdr.c_slice()?.to_vec(),
+        da_fdr,
+        min_overlap,
+        max_lfc_delta,
+        seed,
+    };
+    let groups = py
+        .detach(|| run_grouping(&nhoods, &args))
+        .map_err(BvErr::from)?;
+    let out: Vec<i64> = groups
+        .assignments()
+        .iter()
+        .map(|g| g.map_or(-1, |g| g as i64))
+        .collect();
+    Ok(out.into_pyarray(py).into_any())
+}
+
+/// edgeR QL on pseudobulks of one neighbourhood group
+///
+/// Regroups with the same settings (Louvain is seeded, so the groups are the
+/// ones `milo_group_nhoods` returned), then runs the markers test when
+/// `design` is `None`, the design test otherwise.
+///
+/// ### Params
+///
+/// * `f_path_gene` - The gene-based binary
+/// * `cells` - Store cell per membership row
+/// * `nhoods_i` - Membership row per non-zero
+/// * `nhoods_j` - Neighbourhood per non-zero
+/// * `index_cell` - Anchor per neighbourhood
+/// * `log_fc` - See `milo_group_nhoods`
+/// * `spatial_fdr` - See `milo_group_nhoods`
+/// * `da_fdr` - See `milo_group_nhoods`
+/// * `min_overlap` - See `milo_group_nhoods`
+/// * `max_lfc_delta` - See `milo_group_nhoods`
+/// * `seed` - See `milo_group_nhoods`
+/// * `genes` - 0-based genes to test
+/// * `group` - The tested group
+/// * `sample_ids` - 0-based sample per membership row
+/// * `params` - `to_rust(EdgerQlParams)`
+/// * `baseline` - Markers only: the reference group, `None` pools the others
+/// * `design` - `(n_samples, n_coef)` `float64` design; `None` runs markers
+/// * `coef` - Design test: 0-based design columns to drop from the null
+/// * `contrast` - Design test: column-major contrast weights
+/// * `n_contrasts` - Contrast columns
+/// * `verbose` - Controls verbosity
+///
+/// ### Returns
+///
+/// Dict with `sample_ids`, `cell_counts` and the edgeR fields of
+/// `edger_ql`, `features_to_keep` over `genes`.
+#[pyfunction]
+#[pyo3(signature = (
+    f_path_gene, cells, nhoods_i, nhoods_j, index_cell, log_fc, spatial_fdr, da_fdr,
+    min_overlap, max_lfc_delta, seed, genes, group, sample_ids, params, baseline = None,
+    design = None, coef = None, contrast = None, n_contrasts = 1, verbose = 1
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn milo_group_dge<'py>(
+    py: Python<'py>,
+    f_path_gene: &str,
+    cells: PyReadonlyArray1<'py, u32>,
+    nhoods_i: PyReadonlyArray1<'py, u32>,
+    nhoods_j: PyReadonlyArray1<'py, u32>,
+    index_cell: PyReadonlyArray1<'py, u32>,
+    log_fc: PyReadonlyArray1<'py, f64>,
+    spatial_fdr: PyReadonlyArray1<'py, f64>,
+    da_fdr: f64,
+    min_overlap: usize,
+    max_lfc_delta: Option<f64>,
+    seed: usize,
+    genes: PyReadonlyArray1<'py, u32>,
+    group: usize,
+    sample_ids: PyReadonlyArray1<'py, u32>,
+    params: &Bound<'py, PyAny>,
+    baseline: Option<usize>,
+    design: Option<PyReadonlyArray2<'py, f64>>,
+    coef: Option<Vec<usize>>,
+    contrast: Option<Vec<f64>>,
+    n_contrasts: usize,
+    verbose: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let params: EdgeRQlParams = from_py(params, "edgeR params")?;
+    let reader = ParallelSparseReader::new(f_path_gene).map_err(BvErr::from)?;
+    let n_store = reader.dims().total_cells;
+    let cells = index_vec(&cells)?;
+    let nhoods = store_nhoods(
+        &cells,
+        &index_vec(&nhoods_i)?,
+        index_vec(&nhoods_j)?,
+        &index_vec(&index_cell)?,
+        n_store,
+    )?;
+    let samples = store_labels(&cells, &index_vec(&sample_ids)?, n_store);
+    let genes = index_vec(&genes)?;
+    let args = GroupingArgs {
+        log_fc: log_fc.c_slice()?.to_vec(),
+        spatial_fdr: spatial_fdr.c_slice()?.to_vec(),
+        da_fdr,
+        min_overlap,
+        max_lfc_delta,
+        seed,
+    };
+    let design = match design {
+        Some(d) => Some((rows_f64(&d)?, tested_from(coef, contrast, n_contrasts)?)),
+        None => None,
+    };
+    let res = py
+        .detach(|| {
+            let groups = run_grouping(&nhoods, &args)?;
+            match &design {
+                None => nhood_group_markers(
+                    &reader, &genes, &groups, group, baseline, &samples, &params, verbose,
+                ),
+                Some(((design, _, n_coef), tested)) => nhood_group_dge(
+                    &reader, &genes, &groups, group, &samples, design, *n_coef, tested, &params,
+                    verbose,
+                ),
+            }
+        })
+        .map_err(BvErr::from)?;
+
+    let out = edger_dict(py, res.dge)?;
+    out.set_item("sample_ids", u32_array(py, &res.sample_ids))?;
+    out.set_item("cell_counts", u32_array(py, &res.cell_counts))?;
+    Ok(out)
+}
+
+/// MiloDE: edgeR QL within each neighbourhood
+///
+/// ### Params
+///
+/// * `f_path_cell` - The cell-based binary
+/// * `cells` - Store cell per membership row
+/// * `nhoods_i` - Membership row per non-zero
+/// * `nhoods_j` - Neighbourhood per non-zero
+/// * `index_cell` - Anchor per neighbourhood
+/// * `selected` - Neighbourhoods to test, `None` for all
+/// * `genes` - 0-based genes, the normalisation library
+/// * `sample_ids` - 0-based design row per membership row
+/// * `design` - `(n_samples, n_coef)` `float64` design
+/// * `params` - `to_rust(EdgerQlParams)`
+/// * `min_cells_per_sample` - Cells a sample needs to stay in a fit
+/// * `min_count` - `filterByExpr` minimum count, `0.0` turns it off
+/// * `coef` - 0-based design columns to drop from the null
+/// * `contrast` - Column-major contrast weights
+/// * `n_contrasts` - Contrast columns
+///
+/// ### Returns
+///
+/// Dict with one entry per tested neighbourhood (`nhood`, `status`,
+/// `n_samples`) and one per neighbourhood and gene (`gene_nhood`, `gene`,
+/// `log_fc`, `f_stat`, `p_values`, `fdr`, `spatial_fdr`).
+#[pyfunction]
+#[pyo3(signature = (
+    f_path_cell, cells, nhoods_i, nhoods_j, index_cell, selected, genes, sample_ids, design,
+    params, min_cells_per_sample = 3, min_count = 3.0, coef = None, contrast = None,
+    n_contrasts = 1
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn milo_de<'py>(
+    py: Python<'py>,
+    f_path_cell: &str,
+    cells: PyReadonlyArray1<'py, u32>,
+    nhoods_i: PyReadonlyArray1<'py, u32>,
+    nhoods_j: PyReadonlyArray1<'py, u32>,
+    index_cell: PyReadonlyArray1<'py, u32>,
+    selected: Option<PyReadonlyArray1<'py, u32>>,
+    genes: PyReadonlyArray1<'py, u32>,
+    sample_ids: PyReadonlyArray1<'py, u32>,
+    design: PyReadonlyArray2<'py, f64>,
+    params: &Bound<'py, PyAny>,
+    min_cells_per_sample: usize,
+    min_count: f64,
+    coef: Option<Vec<usize>>,
+    contrast: Option<Vec<f64>>,
+    n_contrasts: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let params = MiloDeParams {
+        min_cells_per_sample,
+        min_count,
+        edger: from_py(params, "edgeR params")?,
+    };
+    let reader = ParallelSparseReader::new(f_path_cell).map_err(BvErr::from)?;
+    let n_store = reader.dims().total_cells;
+    let cells = index_vec(&cells)?;
+    let nhoods = store_nhoods(
+        &cells,
+        &index_vec(&nhoods_i)?,
+        index_vec(&nhoods_j)?,
+        &index_vec(&index_cell)?,
+        n_store,
+    )?;
+    let samples = store_labels(&cells, &index_vec(&sample_ids)?, n_store);
+    let genes = index_vec(&genes)?;
+    let selected = selected.map(|s| index_vec(&s)).transpose()?;
+    let (design, _, n_coef) = rows_f64(&design)?;
+    let design = DeDesign {
+        design,
+        n_coef,
+        tested: tested_from(coef, contrast, n_contrasts)?,
+    };
+    let res = py
+        .detach(|| {
+            de_nhoods(
+                &reader,
+                &genes,
+                &nhoods,
+                selected.as_deref(),
+                &samples,
+                &design,
+                &params,
+            )
+        })
+        .map_err(BvErr::from)?;
+
+    let n_genes: usize = res.iter().map(|h| h.genes.len()).sum();
+    let mut gene_nhood = Vec::with_capacity(n_genes);
+    let mut gene = Vec::with_capacity(n_genes);
+    let mut log_fc = Vec::with_capacity(n_genes);
+    let mut f_stat = Vec::with_capacity(n_genes);
+    let mut p_values = Vec::with_capacity(n_genes);
+    let mut fdr = Vec::with_capacity(n_genes);
+    let mut spatial = Vec::with_capacity(n_genes);
+    for hood in &res {
+        for g in &hood.genes {
+            gene_nhood.push(hood.nhood);
+            gene.push(g.gene);
+            log_fc.push(g.log_fc);
+            f_stat.push(g.f_stat);
+            p_values.push(g.p_value);
+            fdr.push(g.fdr);
+            spatial.push(g.spatial_fdr);
+        }
+    }
+    let status: Vec<&str> = res
+        .iter()
+        .map(|h| match h.status {
+            MiloDeStatus::Tested => "tested",
+            MiloDeStatus::Empty => "empty",
+            MiloDeStatus::InsufficientSamples => "insufficient_samples",
+            MiloDeStatus::RankDeficient => "rank_deficient",
+            MiloDeStatus::ZeroLibrary => "zero_library",
+            MiloDeStatus::NoGenes => "no_genes",
+        })
+        .collect();
+    let nhood: Vec<usize> = res.iter().map(|h| h.nhood).collect();
+    let n_samples: Vec<usize> = res.iter().map(|h| h.samples.len()).collect();
+
+    let out = PyDict::new(py);
+    out.set_item("nhood", u32_array(py, &nhood))?;
+    out.set_item("status", PyList::new(py, status)?)?;
+    out.set_item("n_samples", u32_array(py, &n_samples))?;
+    out.set_item("gene_nhood", u32_array(py, &gene_nhood))?;
+    out.set_item("gene", u32_array(py, &gene))?;
+    out.set_item("log_fc", log_fc.into_pyarray(py))?;
+    out.set_item("f_stat", f_stat.into_pyarray(py))?;
+    out.set_item("p_values", p_values.into_pyarray(py))?;
+    out.set_item("fdr", fdr.into_pyarray(py))?;
+    out.set_item("spatial_fdr", spatial.into_pyarray(py))?;
+    Ok(out)
 }
 
 //////////

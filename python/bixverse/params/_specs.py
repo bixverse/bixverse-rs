@@ -699,6 +699,10 @@ class EdgerQlParams:
         robust: Robust empirical Bayes squeezing, giving outlier features their own
             smaller prior degrees of freedom.
         legacy: Take edgeR's pre-4.0 quasi-likelihood pipeline.
+        lfc: Log2 fold-change threshold of the F-test (edgeR's `lfc`). `0.0`
+            tests the point null; above it, a feature has to clear the
+            threshold, not just differ.
+        upshot: Under a threshold, UPSHOT (edgeR's default) rather than TREAT.
     """
 
     norm_method: Literal["TMM", "TMMwsp", "RLE", "upperquartile", "none"] = "TMM"
@@ -706,9 +710,12 @@ class EdgerQlParams:
     min_mean: float = 0.0
     robust: bool = False
     legacy: bool = False
+    lfc: float = 0.0
+    upshot: bool = True
 
     def __post_init__(self) -> None:
         check_range("min_mean", self.min_mean, 0, None, False, True)
+        check_range("lfc", self.lfc, 0, None, False, True)
         _extras.run(self)
 
 

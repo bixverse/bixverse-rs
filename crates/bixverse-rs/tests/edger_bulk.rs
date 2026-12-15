@@ -19,7 +19,9 @@ use approx::assert_relative_eq;
 use edge_rs::core::normalisation::NormMethod;
 use edge_rs::glm::test::Tested;
 
-use bixverse_rs::methods::dge_bulk::{EdgeRQlParams, run_edger_ql};
+use bixverse_rs::methods::dge_bulk::{
+    EdgeRBinomialParams, EdgeRQlParams, run_edger_binomial, run_edger_ql,
+};
 
 mod edger_fixtures;
 use edger_fixtures as fx;
@@ -215,5 +217,99 @@ fn test_an_empty_filter_is_rejected() {
             },
         )
         .is_err()
+    );
+}
+
+/// A TREAT threshold only ever weakens the evidence: no p-value drops below
+/// the point null's, and the estimates do not move.
+#[test]
+fn test_a_fold_change_threshold_raises_p_values() {
+    let counts = fx::counts();
+    let design = fx::design();
+    let run = |lfc: f64| {
+        run_edger_ql(
+            &counts,
+            fx::N_GENES,
+            fx::N_SAMPLES,
+            &design,
+            fx::N_COEF,
+            &Tested::Coef(vec![1]),
+            &EdgeRQlParams {
+                lfc,
+                upshot: false,
+                ..Default::default()
+            },
+        )
+        .expect("run_edger_ql failed")
+    };
+    let point = run(0.0);
+    let treat = run(1.0);
+
+    assert_relative_eq!(treat.log_fc.as_slice(), point.log_fc.as_slice());
+    assert!(
+        treat
+            .p_val
+            .iter()
+            .zip(&point.p_val)
+            .all(|(t, p)| *t >= *p * (1.0 - TOL_P))
+    );
+    assert!(treat.p_val.iter().zip(&point.p_val).any(|(t, p)| t > p));
+}
+
+/// Cell populations as paired counts: the shifted population comes out on
+/// top, the pooled proportion is the plain ratio of sums, and a log odds-ratio
+/// threshold only raises p-values.
+#[test]
+fn test_run_edger_binomial_finds_the_shifted_population() {
+    const N_FEATURES: usize = 4;
+    const N_SAMPLES: usize = 6;
+    // Populations 1 to 3 hold steady; population 0 triples in the second
+    // group. Every sample has 1,000 cells in total.
+    let successes: Vec<f64> = vec![
+        50.0, 55.0, 45.0, 160.0, 150.0, 170.0, //
+        200.0, 190.0, 210.0, 205.0, 195.0, 200.0, //
+        300.0, 310.0, 290.0, 295.0, 305.0, 300.0, //
+        100.0, 95.0, 105.0, 98.0, 102.0, 100.0,
+    ];
+    let failures: Vec<f64> = successes.iter().map(|s| 1000.0 - s).collect();
+    let design: Vec<f64> = (0..N_SAMPLES)
+        .flat_map(|s| [1.0, if s < 3 { 0.0 } else { 1.0 }])
+        .collect();
+    let run = |lor: f64| {
+        run_edger_binomial(
+            &successes,
+            &failures,
+            N_FEATURES,
+            N_SAMPLES,
+            &design,
+            2,
+            &Tested::Coef(vec![1]),
+            &EdgeRBinomialParams {
+                abundance_trend: false,
+                lor,
+                upshot: false,
+                ..Default::default()
+            },
+        )
+        .expect("run_edger_binomial failed")
+    };
+    let point = run(0.0);
+
+    assert_eq!(point.n_tested, 1);
+    assert_relative_eq!(point.prop[0], 630.0 / 6000.0, max_relative = 1e-12);
+    let best = (0..N_FEATURES)
+        .min_by(|&a, &b| point.p_val[a].total_cmp(&point.p_val[b]))
+        .unwrap();
+    assert_eq!(best, 0);
+    assert!(point.log_or[0] > 1.0);
+    assert!(point.fdr[0] < 0.05);
+
+    let treat = run(0.5);
+    assert!(
+        treat
+            .p_val
+            .iter()
+            .zip(&point.p_val)
+            .all(|(t, p)| *t >= *p * (1.0 - TOL_P))
     );
 }

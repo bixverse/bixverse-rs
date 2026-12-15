@@ -659,6 +659,14 @@ impl FromRList for EdgeRQlParams {
                 .get("legacy")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(defaults.legacy),
+            lfc: params
+                .get("lfc")
+                .and_then(|v| v.as_real())
+                .unwrap_or(defaults.lfc),
+            upshot: params
+                .get("upshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(defaults.upshot),
         })
     }
 }
