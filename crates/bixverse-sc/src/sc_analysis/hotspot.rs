@@ -2884,7 +2884,7 @@ mod tests {
     /// The symmetric `n x n` matrix.
     fn random_symmetric_z(n: usize, scale: f64, seed: u64) -> Mat<f64> {
         use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
 
         let mut rng = StdRng::seed_from_u64(seed);
         let mut out = Mat::<f64>::zeros(n, n);

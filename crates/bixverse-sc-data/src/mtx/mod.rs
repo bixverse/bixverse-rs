@@ -2008,7 +2008,7 @@ mod tests {
     /// Unique `(cell, gene, count)` triplets, 0-based, cell-major.
     fn random_counts(n_cells: usize, n_genes: usize, seed: u64) -> Vec<(u32, u32, u32)> {
         use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = StdRng::seed_from_u64(seed);
         let mut out = Vec::new();
         for c in 0..n_cells {

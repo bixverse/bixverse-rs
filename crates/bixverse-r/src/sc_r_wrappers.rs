@@ -25,7 +25,7 @@ use bixverse_rs::single_cell::sc_analysis::{
     fast_clusters::{CpuKMeans, CpuKMeansSpec, FastClusterParams, FastClusterParamsSpec},
     hotspot::{HotSpotGraphParams, HotSpotParams},
     meld::{MeldParams, parse_lap_type, parse_meld_filter},
-    milo_r::MiloRParams,
+    milo::MiloRParams,
     nebula::{NebulaScParams, parse_nebula_method},
     nichenet::ligand_regulatory_potential::LigandTargetParams,
     regulon_binarise::BinariseParams,

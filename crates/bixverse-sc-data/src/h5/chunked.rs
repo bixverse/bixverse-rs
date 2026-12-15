@@ -677,7 +677,7 @@ impl H5ChunkedReader {
 mod tests {
     use super::*;
     use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use tempfile::{NamedTempFile, TempPath};
 
     /// Whether the linked HDF5 can report chunk locations at all.

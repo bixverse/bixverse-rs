@@ -650,7 +650,7 @@ pub fn singscore_permutation_test<T: BixverseFloat>(
             // Per-permutation deterministic seed derived from the master seed.
             let mut rng = SmallRng::seed_from_u64(seed.wrapping_add(b as u64));
             let mut pool: Vec<usize> = (0..n_genes).collect();
-            pool.partial_shuffle(&mut rng, total_size);
+            let _ = pool.partial_shuffle(&mut rng, total_size);
             let chosen: &[usize] = &pool[..total_size];
 
             let random_up = &chosen[..n_up];

@@ -14,7 +14,7 @@ use faer::linalg::solvers::Solve;
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use std::ops::Range;
 
@@ -1652,7 +1652,7 @@ mod tests {
     use super::*;
     use crate::sc_batch_correction::harmony::create_batch_infos;
     use approx::assert_relative_eq;
-    use rand::Rng;
+    use rand::RngExt;
 
     /// Random unit-norm rows.
     fn unit_rows(n: usize, d: usize, seed: u64) -> Vec<f32> {

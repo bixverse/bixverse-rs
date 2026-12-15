@@ -4,7 +4,7 @@
 use indexmap::IndexSet;
 use rand::prelude::IndexedRandom;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::time::Instant;
@@ -132,7 +132,7 @@ fn sample_control_genes(
     for &gene_idx in gene_set {
         if let Some(&bin_id) = gene_bins.gene_to_bin.get(&gene_idx) {
             let bin_genes = &gene_bins.bins[bin_id];
-            let sampled = bin_genes.choose_multiple(rng, ctrl.min(bin_genes.len()));
+            let sampled = bin_genes.sample(rng, ctrl.min(bin_genes.len()));
             controls.extend(sampled.copied());
         }
     }

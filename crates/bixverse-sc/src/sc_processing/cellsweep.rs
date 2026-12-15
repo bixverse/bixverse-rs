@@ -31,7 +31,7 @@
 //! Sullivan et al., CellSweep, 2025
 
 use ann_search_rs::utils::dist::SimdDistance;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::time::Instant;

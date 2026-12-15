@@ -1234,7 +1234,7 @@ mod tests {
     /// lands on the loaded features rather than the noise ones.
     #[test]
     fn test_multi_cca_recovers_a_planted_factor() {
-        use rand::Rng;
+        use rand::RngExt;
         use rand_distr::StandardNormal;
 
         let n = 40;

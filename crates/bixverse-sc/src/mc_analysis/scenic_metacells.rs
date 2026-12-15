@@ -14,7 +14,7 @@
 use ann_search_rs::prelude::*;
 use ann_search_rs::utils::k_means_utils::*;
 use faer::Mat;
-use rand::{Rng, SeedableRng, rngs::SmallRng};
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;

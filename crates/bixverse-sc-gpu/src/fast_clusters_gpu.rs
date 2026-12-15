@@ -160,7 +160,7 @@ mod tests {
     use bixverse_sc::sc_analysis::fast_clusters::*;
     use cubecl::wgpu::WgpuDevice;
     use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
 
     fn make_two_blobs(n_per: usize, dim: usize, separation: f32, seed: u64) -> Mat<f32> {
         let mut rng = StdRng::seed_from_u64(seed);

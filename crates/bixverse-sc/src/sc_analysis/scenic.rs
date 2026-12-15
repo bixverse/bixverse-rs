@@ -15,7 +15,7 @@ use ann_search_rs::prelude::*;
 use ann_search_rs::utils::k_means_utils::{assign_all_parallel, train_centroids};
 use faer::{Mat, MatRef};
 use indexmap::IndexSet;
-use rand::{Rng, SeedableRng, rngs::SmallRng};
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;

@@ -2,7 +2,7 @@
 
 use faer::{Mat, MatRef, concat};
 use indexmap::IndexSet;
-use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Instant;

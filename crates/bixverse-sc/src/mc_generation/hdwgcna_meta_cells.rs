@@ -2,7 +2,7 @@
 //! et al., Cell Rep. Methods, 2023
 
 use rand::prelude::IndexedRandom;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 

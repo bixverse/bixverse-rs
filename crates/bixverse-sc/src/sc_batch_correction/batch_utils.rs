@@ -400,7 +400,7 @@ mod tests_batch_utils {
     #[test]
     fn test_batch_knn_search_cross_query_methods() {
         use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let (n_ref, n_query, dim, k) = (800usize, 200usize, 12usize, 10usize);
         // five clusters of uniform noise, four units apart on every axis
         let mut rng = StdRng::seed_from_u64(5);
@@ -469,7 +469,7 @@ mod tests_batch_utils {
     #[test]
     fn test_nndescent_epsilon_reaches_the_query() {
         use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let (n_ref, n_query, dim, k) = (2_000usize, 200usize, 32usize, 15usize);
         let mut rng = StdRng::seed_from_u64(11);
         let reference = Mat::<f32>::from_fn(n_ref, dim, |_, _| rng.random::<f32>());

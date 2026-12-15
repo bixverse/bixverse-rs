@@ -1,7 +1,7 @@
 //! Bulk differential expression: edgeR's quasi-likelihood chain, and
 //! limma-voom.
 //!
-//! The numerics live in [`edge_rs`], gated against edgeR 4.8.2 and limma
+//! The numerics live in [`edge_rs`], gated against edgeR 5.0 and limma
 //! 3.66.0. Both routes assemble the same front half, filter and normalise, and
 //! diverge from there. Anything with a genes-by-samples count matrix can call
 //! either, so pseudobulk and Milo neighbourhood counts both come through here.
@@ -30,7 +30,7 @@
 
 use edge_rs::core::dgelist::DgeList;
 use edge_rs::core::expression::{ave_log_cpm, cpm};
-use edge_rs::core::filtering::filter_by_expr;
+use edge_rs::core::filtering::{FilterParams, filter_by_expr};
 use edge_rs::core::normalisation::{NormMethod, calc_norm_factors, parse_norm_method};
 use edge_rs::dispersion::estimate::estimate_disp;
 use edge_rs::glm::ql_fit::{QlFitParams, glm_ql_fit};
@@ -97,16 +97,18 @@ fn keep_mask(
     n_coef: usize,
     filter: bool,
     min_mean: f64,
+    sample_filter: Option<(&[usize], FilterParams)>,
 ) -> Result<Vec<bool>, MethodsErrors> {
     let mut keep = if filter {
+        let (groups, options) = sample_filter.unzip();
         filter_by_expr(
             counts,
             n_genes,
             n_samples,
             lib_size,
-            None,
+            groups,
             Some((design, n_coef)),
-            None,
+            options,
         )?
     } else {
         vec![true; n_genes]
@@ -249,6 +251,78 @@ pub fn run_edger_ql(
     tested: &Tested,
     params: &EdgeRQlParams,
 ) -> Result<EdgeRDgeRes, MethodsErrors> {
+    run_edger_ql_with_filter(
+        counts, n_genes, n_samples, design, n_coef, tested, params, None,
+    )
+}
+
+/// Runs [run_edger_ql] with optional grouping and parameters for `filterByExpr`.
+///
+/// The supplied groups replace the design when calculating the filter's minimum
+/// sample requirement. The fit itself always uses the supplied design. When
+/// `params.filter` is false, this option has no effect.
+#[allow(clippy::too_many_arguments)]
+pub fn run_edger_ql_with_filter(
+    counts: &[f64],
+    n_genes: usize,
+    n_samples: usize,
+    design: &[f64],
+    n_coef: usize,
+    tested: &Tested,
+    params: &EdgeRQlParams,
+    sample_filter: Option<(&[usize], FilterParams)>,
+) -> Result<EdgeRDgeRes, MethodsErrors> {
+    run_edger_ql_with_filter_impl(
+        counts,
+        n_genes,
+        n_samples,
+        design,
+        n_coef,
+        tested,
+        params,
+        sample_filter,
+        false,
+    )
+}
+
+/// Runs the edgeR QL fit after `estimateDisp`, matching a DGEList passed through
+/// `estimateDisp` before `glmQLFit`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_edger_ql_with_filter_after_estimate_disp(
+    counts: &[f64],
+    n_genes: usize,
+    n_samples: usize,
+    design: &[f64],
+    n_coef: usize,
+    tested: &Tested,
+    params: &EdgeRQlParams,
+    sample_filter: Option<(&[usize], FilterParams)>,
+) -> Result<EdgeRDgeRes, MethodsErrors> {
+    run_edger_ql_with_filter_impl(
+        counts,
+        n_genes,
+        n_samples,
+        design,
+        n_coef,
+        tested,
+        params,
+        sample_filter,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_edger_ql_with_filter_impl(
+    counts: &[f64],
+    n_genes: usize,
+    n_samples: usize,
+    design: &[f64],
+    n_coef: usize,
+    tested: &Tested,
+    params: &EdgeRQlParams,
+    sample_filter: Option<(&[usize], FilterParams)>,
+    estimate_disp_for_current_ql: bool,
+) -> Result<EdgeRDgeRes, MethodsErrors> {
     let dge = DgeList::new(counts.to_vec(), n_genes, n_samples, None)?;
 
     let keep = keep_mask(
@@ -260,6 +334,7 @@ pub fn run_edger_ql(
         n_coef,
         params.filter,
         params.min_mean,
+        sample_filter,
     )?;
 
     let mut dge = dge.subset_genes(&keep)?;
@@ -280,7 +355,7 @@ pub fn run_edger_ql(
         None,
     )?;
     let offset = dge.offset()?;
-    let abundance = ave_log_cpm(
+    let mut abundance = ave_log_cpm(
         &dge.counts,
         n_kept,
         n_samples,
@@ -290,13 +365,10 @@ pub fn run_edger_ql(
         None,
     )?;
 
-    // `glmQLFit.DGEList` needs a trended dispersion on the legacy path and
-    // errors without one, which is what `estimateDisp` is here for. On the
-    // current path it takes whatever the DGEList carries, and a DGEList that
-    // never saw `estimateDisp` carries nothing, so the fit self-estimates from
-    // the most abundant genes. Skipping the call there is edgeR 4's own advice
-    // and drops the most expensive step in the chain.
-    let dispersion = if params.legacy {
+    // The regular current path skips `estimateDisp` per edgeR's recommendation.
+    // MiloDE's reference call runs it first, refreshing `AveLogCPM` with the
+    // common dispersion before the current `glmQLFit` path.
+    let dispersion = if params.legacy || estimate_disp_for_current_ql {
         let disp = estimate_disp(
             &dge.counts,
             n_kept,
@@ -308,8 +380,22 @@ pub fn run_edger_ql(
             Some(&abundance),
             None,
         )?;
-        let per_gene = disp.trended.unwrap_or_else(|| vec![disp.common; n_kept]);
-        Some(Recycled::by_gene(per_gene))
+        if params.legacy {
+            let per_gene = disp.trended.unwrap_or_else(|| vec![disp.common; n_kept]);
+            Some(Recycled::by_gene(per_gene))
+        } else {
+            let common = Recycled::scalar(disp.common);
+            abundance = ave_log_cpm(
+                &dge.counts,
+                n_kept,
+                n_samples,
+                None,
+                Some(&offset),
+                AVE_LOG_CPM_PRIOR,
+                Some(&common),
+            )?;
+            None
+        }
     } else {
         None
     };
@@ -348,7 +434,7 @@ pub fn run_edger_ql(
     // edgeR's `poisson.bound` default. It only bites on the legacy pipeline;
     // `ql_summary` leaves `df_residual_zeros` empty on the current one, which
     // is what switches it off there.
-    let test = glm_ql_ftest(&input, &base, &ql, tested, true)?;
+    let test = glm_ql_ftest(&input, &base, &ql, tested, true, None)?;
     let fdr = p_adjust_bh(&test.p_value);
 
     Ok(EdgeRDgeRes {
@@ -569,6 +655,7 @@ pub fn run_limma_dge(
         n_coef,
         params.filter,
         params.min_mean,
+        None,
     )?;
 
     let mut dge = dge.subset_genes(&keep)?;

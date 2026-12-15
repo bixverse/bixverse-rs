@@ -16,7 +16,7 @@ use ann_search_rs::utils::k_means_utils::assign_all_parallel_top_m;
 use ann_search_rs::utils::matrix_to_flat;
 use faer::{Mat, MatRef};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;

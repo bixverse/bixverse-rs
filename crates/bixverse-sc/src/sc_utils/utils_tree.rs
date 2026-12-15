@@ -6,7 +6,7 @@
 //! logistic GBM.
 
 use faer::MatRef;
-use rand::Rng;
+use rand::RngExt;
 use rand::rngs::SmallRng;
 
 use crate::prelude::*;

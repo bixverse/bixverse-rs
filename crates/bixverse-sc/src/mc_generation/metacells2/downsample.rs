@@ -14,7 +14,7 @@
 //! when `seed != 0`, else `row_seed = 0`.
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 
 use crate::prelude::*;

@@ -5,7 +5,7 @@ use crate::utils::gemm::gemm;
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_traits::ToPrimitive;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 

@@ -36,7 +36,7 @@
 
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 use bixverse_core::core::math::sparse::CompressedSparseData2;
 

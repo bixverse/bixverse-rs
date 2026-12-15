@@ -13,7 +13,7 @@ use numpy::{IntoPyArray, PyArrayMethods};
 use py_common::error::BvErr;
 use pyo3::prelude::*;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 /// Library size the normalised layer is scaled against in generated stores.
 const TARGET_SIZE: f32 = 1e4;

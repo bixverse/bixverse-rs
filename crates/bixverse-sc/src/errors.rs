@@ -519,6 +519,40 @@ pub enum ScErrors {
     #[error("DGE: unknown test alternative '{0}'; use twosided, greater or less")]
     DgeUnknownAlternative(String),
 
+    // -- MiloDE --
+    /// The neighbourhood cell axis disagrees with the sample ID or reader
+    /// dimensions.
+    #[error(
+        "MiloDE: neighbourhoods cover {nhood_n_cells} cells but the reader / sample axis holds {n_cells} cells"
+    )]
+    MiloNhoodCellAxisMismatch {
+        /// Cells covered by the neighbourhood membership
+        nhood_n_cells: usize,
+        /// Cells on the reader / sample axis
+        n_cells: usize,
+    },
+
+    /// The gene selection is invalid for MiloDE.
+    #[error("MiloDE: invalid gene selection — {reason}")]
+    MiloInvalidGeneSelection {
+        /// What is wrong with the gene selection
+        reason: String,
+    },
+
+    /// The MiloDE design or contrast is invalid.
+    #[error("MiloDE: invalid design or contrast — {reason}")]
+    MiloInvalidDesign {
+        /// What is wrong with the design or contrast
+        reason: String,
+    },
+
+    /// MiloDE parameters are out of range.
+    #[error("MiloDE: invalid parameter — {reason}")]
+    MiloInvalidParameter {
+        /// What is wrong with the parameter
+        reason: String,
+    },
+
     // -- NEBULA --
     /// Every gene failed NEBULA's own expression filter.
     ///

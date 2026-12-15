@@ -16,7 +16,13 @@ pub mod fast_ranking;
 pub mod hotspot;
 pub mod lm_activity;
 pub mod meld;
-pub mod milo_r;
+pub mod milo;
+
+/// Backwards-compat re-export for existing Rust/Python callers that import
+/// `sc_analysis::milo_r`. New code should use `sc_analysis::milo` directly.
+pub mod milo_r {
+    pub use super::milo::*;
+}
 pub mod module_scoring;
 pub mod nebula;
 pub mod nichenet;

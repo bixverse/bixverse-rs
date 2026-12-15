@@ -1,5 +1,29 @@
 # News
 
+## 0.14.1
+
+Native MiloDE per-neighbourhood differential expression, neighbourhood grouping
+and the sc_analysis::milo module layout.
+
+### Changed
+
+- MiloDE defaults to edgeR's current QL path (`legacy = false`), matching the
+  original MiloDE call. Set `MiloDeParams::edger.legacy = true` for legacy fits.
+
+### Breaking
+
+- `MiloRNhoods::index_cells` is not always ascending: `build_milo_nhoods()`
+  preserves the supplied anchor order. `make_milor_nhoods()` still sorts anchors.
+- MiloRNhoods::kth_distances can now be empty: build_milo_nhoods() consumes
+  adjacency only, so the k-distance weighting is unavailable unless distances
+  are supplied separately.
+
+### Features
+
+- `sc_analysis::milo` exports neighbourhood construction, DA summaries,
+  grouping and per-neighbourhood and group DE. `sc_analysis::milo_r` remains
+  available for existing callers.
+
 ## 0.14.0
 
 scSLIDE sample trajectories, the PiPNN kNN index and copy number inference

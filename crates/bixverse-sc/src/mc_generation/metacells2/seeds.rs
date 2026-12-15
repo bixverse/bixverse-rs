@@ -21,7 +21,7 @@
 //!    gate this; it only governs whether deviant detection runs later.
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 use crate::prelude::*;
 

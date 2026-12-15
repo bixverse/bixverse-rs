@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 
 use crate::prelude::*;

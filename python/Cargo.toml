@@ -28,24 +28,24 @@ bixverse-sc-data = { path = "../crates/bixverse-sc-data" }
 bixverse-sc-export = { path = "../crates/bixverse-sc-export" }
 bixverse-sc-gpu = { path = "../crates/bixverse-sc-gpu" }
 bixverse-mlx = { path = "../crates/bixverse-mlx" }
-# Semver-compatible with the copy bixverse-mlx pulls in: two copies would both
-# declare `links = "mlxc"`, which cargo rejects.
+# cnv-sc-rs 0.2.0 still requires ANN 0.14; this link-bearing crate cannot
+# coexist with ANN 0.15 while the parent workspace uses the same native link.
 ann-search-rs = { version = "0.14.0", default-features = false }
-crossbeam-channel = "0.5"
-cubecl = { version = "0.11.0", features = ["wgpu"] }
-cubecl-utils-rs = "0.2.0"
+crossbeam-channel = "0.5.17"
+cubecl = { version = "0.11.4", features = ["wgpu"] }
+cubecl-utils-rs = "0.3.0"
 # the `Tested` the edgeR test takes; one copy with bixverse-methods
-edge-rs = "0.5.0"
+edge-rs = "0.6.0"
 # Same features as the workspace: the default `npy` feature drags `stacker`
 # into the tree.
-indexmap = "2.13.0"
+indexmap = "2.15.0"
 faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg", "rand"] }
-numpy = "0.29"
-pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
-pythonize = "0.29"
-rand = "0.9"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1"
+numpy = "0.30.0"
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py311"] }
+pythonize = "0.30.0"
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [profile.release]
 lto = "thin"

@@ -13,7 +13,7 @@
 
 use indexmap::IndexSet;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::path::Path;

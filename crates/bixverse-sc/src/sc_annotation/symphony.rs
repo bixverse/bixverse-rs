@@ -1388,7 +1388,7 @@ mod tests {
     #[test]
     fn test_generate_knn_cross_methods_match_exhaustive() {
         use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         // six clusters of uniform noise, four units apart on every axis
         let mut rng = StdRng::seed_from_u64(3);
         let mut point = |i: usize| -> f32 { rng.random::<f32>() + (i % 6) as f32 * 4.0 };

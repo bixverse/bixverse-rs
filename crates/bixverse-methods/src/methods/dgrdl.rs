@@ -5,7 +5,7 @@ use faer::{
     ColRef, Mat, MatRef, Scale,
     linalg::solvers::{PartialPivLu, Solve},
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::time::Instant;
