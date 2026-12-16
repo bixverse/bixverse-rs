@@ -988,7 +988,7 @@ pub fn compress_cell_row(
 ///
 /// For the paths that have to gather a cell's values from a gene-major or
 /// unsorted source (CSC h5ad, mtx) before writing. Rows are sorted, built and
-/// compressed in parallel batches of [`CELL_WRITE_BATCH`], appended in order,
+/// compressed in parallel batches of `CELL_WRITE_BATCH`, appended in order,
 /// and freed as they go.
 ///
 /// ### Params
@@ -1090,7 +1090,7 @@ pub fn write_cell_rows_flat(
 ///
 /// For writers whose chunks come from a closure, so that neither the build nor
 /// the lz4 compression runs on the single writer thread. Batches of
-/// [`CELL_WRITE_BATCH`] are compressed in parallel and appended in order.
+/// `CELL_WRITE_BATCH` are compressed in parallel and appended in order.
 ///
 /// ### Params
 ///

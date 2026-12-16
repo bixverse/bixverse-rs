@@ -14,9 +14,9 @@ module scores are `SingleCells` only. Nothing is written to obs;
     >>> hs = hotspot_gene_cor(sc, genes_to_take=genes)
     >>> hs = generate_hotspot_membership(hs)
 
-Meta cells read their counts from memory: AUCell and HotSpot the raw counts,
-VISION and ULM / MLM the normalised ones. Every index is
-0-based.
+Meta cells read their counts from memory: HotSpot and UCell the raw counts,
+AUCell, VISION and ULM / MLM the normalised ones (AUCell ranks within a cell,
+so its scores are the same either way). Every index is 0-based.
 """
 
 from __future__ import annotations
@@ -196,11 +196,21 @@ class Hotspot:
 
 
 @beartype
-def _gene_idx(sc: ScOrMc, ids: Sequence[str]) -> np.ndarray:
+def _gene_pos(sc: ScOrMc) -> dict[str, int]:
+    """Gene id to 0-based index, built once per call over many gene sets."""
+    return {g: i for i, g in enumerate(sc.gene_ids().tolist())}
+
+
+@beartype
+def _gene_idx(
+    sc: ScOrMc, ids: Sequence[str], pos: Mapping[str, int] | None = None
+) -> np.ndarray:
     """0-based gene indices, unknown ids dropped with a warning.
 
-    Returns an empty vector rather than failing when nothing matches."""
-    pos = {g: i for i, g in enumerate(sc.gene_ids().tolist())}
+    Pass `pos` from `_gene_pos` when looping over gene sets. Returns an empty
+    vector rather than failing when nothing matches."""
+    if pos is None:
+        pos = _gene_pos(sc)
     hits = [pos[g] for g in ids if g in pos]
     if len(hits) < len(ids):
         warnings.warn(
@@ -250,8 +260,12 @@ def _streaming(n_cells: int, streaming: bool | None, verbose: Verbose) -> bool:
 @beartype
 def _signatures(sc: ScOrMc, gs_list: Signatures) -> list[tuple[np.ndarray, np.ndarray]]:
     """`(pos, neg)` gene indices per VISION signature."""
+    pos = _gene_pos(sc)
     return [
-        (_gene_idx(sc, list(gs.get("pos", []))), _gene_idx(sc, list(gs.get("neg", []))))
+        (
+            _gene_idx(sc, list(gs.get("pos", [])), pos),
+            _gene_idx(sc, list(gs.get("neg", [])), pos),
+        )
         for gs in gs_list.values()
     ]
 
@@ -356,7 +370,8 @@ def module_scores(
     """
     _check_named(gs_list)
     streaming = _streaming(sc.n_cells, streaming, verbose)
-    sets = [_gene_idx(sc, list(g)) for g in gs_list.values()]
+    pos = _gene_pos(sc)
+    sets = [_gene_idx(sc, list(g), pos) for g in gs_list.values()]
     res = _bixverse.module_scores(
         str(sc.cells_path),
         str(sc.genes_path),
@@ -388,10 +403,10 @@ def aucell(
     """AUCell scores.
 
     Ranks the genes within each cell and scores how high a gene set sits;
-    see `AucellParams` for the three statistics. Meta cells rank their raw
-    counts. A signed gene set, `{"pos": [...], "neg": [...]}`, returns the
-    delta score `max(0, auc(pos) - w_neg * auc(neg))` (UCell v2), which needs
-    `standardise` off.
+    see `AucellParams` for the three statistics. A signed gene set,
+    `{"pos": [...], "neg": [...]}`, returns the delta score
+    `max(0, auc(pos) - w_neg * auc(neg))` (UCell v2), which needs `standardise`
+    off.
 
     Args:
         sc: The experiment, a subset or meta cells.
@@ -416,11 +431,12 @@ def aucell(
     check_rna_counts(sc, "aucell", refuse=False)
     _check_named(gs_list)
     params = to_rust(aucell_params or AucellParams())
+    gene_pos = _gene_pos(sc)
     if _is_signed(gs_list):
         sigs = []
         for gs in gs_list.values():
             pos, neg = _split_signed(gs)
-            sigs.append((_gene_idx(sc, pos), _gene_idx(sc, neg)))
+            sigs.append((_gene_idx(sc, pos, gene_pos), _gene_idx(sc, neg, gene_pos)))
         if isinstance(sc, MetaCells):
             res = _bixverse.mc_aucell_signed(*mc_args(sc), sigs, params, verbose)
         else:
@@ -433,7 +449,7 @@ def aucell(
                 verbose,
             )
         return _matrix_res(sc, res, list(gs_list))
-    sets = [_gene_idx(sc, _split_signed(g)[0]) for g in gs_list.values()]
+    sets = [_gene_idx(sc, _split_signed(g)[0], gene_pos) for g in gs_list.values()]
     if isinstance(sc, MetaCells):
         res = _bixverse.mc_aucell(*mc_args(sc), sets, params, verbose)
     else:
@@ -495,9 +511,10 @@ def ucell(
     _check_named(gs_list)
     params = to_rust(ucell_params or UcellParams())
     sigs = []
+    gene_pos = _gene_pos(sc)
     for gs in gs_list.values():
         pos, neg = _split_signed(gs)
-        pos_idx, neg_idx = _gene_idx(sc, pos), _gene_idx(sc, neg)
+        pos_idx, neg_idx = _gene_idx(sc, pos, gene_pos), _gene_idx(sc, neg, gene_pos)
         sigs.append(
             (pos_idx, neg_idx, len(pos) - len(pos_idx), len(neg) - len(neg_idx))
         )
@@ -515,7 +532,7 @@ def ucell(
     return _matrix_res(sc, res, list(gs_list))
 
 
-@beartype
+@beartype(conf=_CONF)
 def smooth_scores(
     sc: ScOrMc,
     res: ScMatrixRes,
@@ -548,6 +565,8 @@ def smooth_scores(
     Raises:
         ValueError: If there is no cached kNN, it is stale, or `res` does not
             cover the current cells of `sc`.
+        BixverseError: If `k` exceeds the cached kNN or `decay` is outside
+            [0, 1].
 
     References:
         Andreatta and Carmona, Bioinformatics, 2026.

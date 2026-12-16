@@ -933,13 +933,27 @@ fn store_nhoods(
 ///
 /// ### Returns
 ///
-/// The labels on the store axis, `0` outside the selection.
-fn store_labels(cells: &[usize], labels: &[usize], n_store_cells: usize) -> Vec<usize> {
+/// The labels on the store axis, `0` outside the selection, or a
+/// `ValueError` if the lengths differ or a cell is past the store (a `MiloR`
+/// built on another experiment).
+fn store_labels(cells: &[usize], labels: &[usize], n_store_cells: usize) -> PyResult<Vec<usize>> {
+    if cells.len() != labels.len() {
+        return Err(PyValueError::new_err(format!(
+            "{} labels for {} kept cells.",
+            labels.len(),
+            cells.len()
+        )));
+    }
     let mut out = vec![0; n_store_cells];
     for (&cell, &label) in cells.iter().zip(labels) {
-        out[cell] = label;
+        *out.get_mut(cell).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "Kept cell {cell} is outside the store's {n_store_cells} cells; was \
+                 the Milo object built on another experiment?"
+            ))
+        })? = label;
     }
-    out
+    Ok(out)
 }
 
 /// Milo's greedy set cover of the cells
@@ -1156,7 +1170,7 @@ pub fn milo_group_dge<'py>(
         &index_vec(&index_cell)?,
         n_store,
     )?;
-    let samples = store_labels(&cells, &index_vec(&sample_ids)?, n_store);
+    let samples = store_labels(&cells, &index_vec(&sample_ids)?, n_store)?;
     let genes = index_vec(&genes)?;
     let args = GroupingArgs {
         log_fc: log_fc.c_slice()?.to_vec(),
@@ -1256,7 +1270,7 @@ pub fn milo_de<'py>(
         &index_vec(&index_cell)?,
         n_store,
     )?;
-    let samples = store_labels(&cells, &index_vec(&sample_ids)?, n_store);
+    let samples = store_labels(&cells, &index_vec(&sample_ids)?, n_store)?;
     let genes = index_vec(&genes)?;
     let selected = selected.map(|s| index_vec(&s)).transpose()?;
     let (design, _, n_coef) = rows_f64(&design)?;

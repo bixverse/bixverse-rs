@@ -168,6 +168,66 @@ da.filter(pl.col("SpatialFDR") <= 0.1)
   neighbourhoods.
 - `get_index_cells(milo)` returns positions among kept cells, not `cell_idx`.
 - Plot: `bv.pl.milo_nhood_plot(sc, milo, embedding="umap")`.
+- `lfc=` on `test_nhoods` tests against a fold-change threshold (edgeR's
+  UPSHOT by default, `upshot=False` for TREAT). `0.0` is the point null.
+
+**Neighbourhood groups.** miloR's `groupNhoods` and the expression tests on
+the groups. Run on a tested `MiloR`.
+
+```python
+hvg_ids = sc.gene_ids(sc.map.hvg)
+milo = bv.de.group_nhoods(milo, da_fdr=0.1)  # adds NhoodGroup to nhoods_info
+markers = bv.de.find_nhood_group_markers(sc, milo, 0, genes_to_use=hvg_ids)
+dge = bv.de.test_nhood_group_dge(
+    sc, milo, 0, "~ run + age", design_df, sample_col="sample", coef="ageWk16"
+)
+```
+
+- `find_nhood_group_markers`: the group against every other group within each
+  sample (`baseline=` for one reference group). Cells in two groups sit on
+  neither side. Exploratory: the groups came from DA on the same data.
+- Re-running `test_nhoods` drops the groups; group again.
+
+**MiloDE.** edgeR QL within each neighbourhood, second order, thinned to a
+cover first.
+
+```python
+bv.graph.find_neighbours(sc, neighbours_params=bv.params.NeighboursParams(k=20))
+milo2 = bv.de.get_milor_abundances(sc, "sample", order="second")
+keep = bv.de.filter_nhoods(milo2)
+milo_de = bv.de.de_nhoods(
+    sc,
+    milo2,
+    "~ run + age",
+    design_df,
+    sample_col="sample",
+    nhoods=keep,
+    coef="ageWk16",
+    genes_to_use=hvg_ids,
+)
+milo_de.nhoods.group_by("status").len()
+milo_de.results.filter(pl.col("SpatialFDR") <= 0.1)
+```
+
+- Second-order neighbourhoods are large: use a smaller `k` than for DA.
+- A sample with fewer than `min_cells_per_sample` (3) cells drops out of a
+  fit; a neighbourhood that cannot carry the design gets a `status`, not an
+  error.
+- `FDR` is BH across the genes of one neighbourhood, `SpatialFDR` across the
+  neighbourhoods that tested the gene. Filter on `SpatialFDR` for "where".
+
+**Proportions.** edgeR's quasi-binomial test on cell population proportions
+per sample, no neighbourhoods.
+
+```python
+props = bv.de.test_proportions(
+    sc, "sample", "cluster_annot", "~ run + age", design_df, coef="ageWk16"
+)
+```
+
+- Compositional: every hit is relative to the sample total.
+  `denominator_col=` takes a better total from `design_df`.
+- `lor=` is a log2 odds-ratio threshold (UPSHOT by default).
 
 **MELD.** Per-cell likelihood per level of an obs column, smoothed over the
 kNN. No design, no p-values.

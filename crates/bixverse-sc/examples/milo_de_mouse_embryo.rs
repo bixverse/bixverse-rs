@@ -3,7 +3,8 @@
 //! `Rscript dev/export_milo_embryo.R /path/to/sce_mouseEmbryo.rda /tmp/milo-embryo`.
 //! Run with `cargo run --release -p bixverse-sc --example milo_de_mouse_embryo --
 //! /tmp/milo-embryo pipnn euclidean`. Use `ivf euclidean` for the same metric
-//! with a different backend, or add `da` after the metric to compare Milo DA.
+//! with a different backend, or add `da` after the metric to compare Milo DA
+//! on the same second-order neighbourhoods (Milo itself tests first-order ones).
 
 use std::{env, error::Error, fs, path::Path, time::Instant};
 

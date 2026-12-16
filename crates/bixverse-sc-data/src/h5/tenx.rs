@@ -471,7 +471,7 @@ pub fn validate_feature_types_tenx<P: AsRef<Path>>(
 
 /// Get the cell quality data from a 10x file
 ///
-/// One pass over the cells, see [`csr_quality_stats`]: per-cell unique genes
+/// One pass over the cells, see `csr_quality_stats`: per-cell unique genes
 /// and library size over the kept genes only. Non-gene modalities are excluded
 /// because they are never part of `genes_to_keep`.
 ///

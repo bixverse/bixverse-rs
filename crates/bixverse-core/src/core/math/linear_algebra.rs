@@ -445,7 +445,7 @@ impl<T: BixverseFloat> Default for NnlsParams<T> {
 ///
 /// Lawson-Hanson active set, so the zeros are exact. That matters wherever
 /// `b_j > 0` is used as a selection rule: a coordinate-descent solver with a
-/// positive floor, such as [bixverse_methods::methods::nmf_hals], returns a strictly
+/// positive floor, such as `bixverse_methods::methods::nmf_hals`, returns a strictly
 /// positive vector and would select everything.
 ///
 /// The passive-set Cholesky is grown by rank-one append while variables are

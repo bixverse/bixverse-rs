@@ -8,7 +8,7 @@
 //!    standard normal and pre-divided by `sigma`. Both sparse orientations go
 //!    up once; the CSC is the CSR of `A^T`.
 //! 2. `Y = A Omega - 1 c^T - r x_sum^T`, the SpMM kernel in
-//!    [`super::spmm`], with `c = mu^T Omega` and `x_sum = 1^T Omega` as MLX
+//!    `super::spmm`, with `c = mu^T Omega` and `x_sum = 1^T Omega` as MLX
 //!    GEMVs and reductions.
 //! 3. CholeskyQR2: Gram `Y^T Y` by `matmul`, host f64 Cholesky and `R^-1`,
 //!    then `Y R^-1` by `matmul`, twice.
@@ -382,7 +382,7 @@ impl Operator {
         (self.csr.len(), self.csc.len())
     }
 
-    /// `Y = A X - 1 (mu^T X) - r (1^T X)^T`.
+    /// `Y = A X - 1 (mu^T X) - r (1^T X)`.
     ///
     /// ### Params
     ///

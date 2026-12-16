@@ -2248,8 +2248,8 @@ where
 
 /// Add two CSR matrices together
 ///
-/// See [merge_csr_rows] for the merge itself; an overlap whose sum has
-/// magnitude at or below [SPARSE_MERGE_EPSILON] is dropped.
+/// See `merge_csr_rows` for the merge itself; an overlap whose sum has
+/// magnitude at or below `SPARSE_MERGE_EPSILON` is dropped.
 ///
 /// ### Params
 ///
@@ -2296,7 +2296,7 @@ where
 /// Sparse matrix subtraction
 ///
 /// `a - b`, merged as for [sparse_add_csr]; an overlap whose difference has
-/// magnitude at or below [SPARSE_MERGE_EPSILON] is dropped.
+/// magnitude at or below `SPARSE_MERGE_EPSILON` is dropped.
 ///
 /// ### Params
 ///

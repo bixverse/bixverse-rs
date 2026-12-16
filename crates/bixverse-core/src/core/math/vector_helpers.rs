@@ -361,7 +361,7 @@ where
 ///
 /// The interpolated (or extrapolated) value. An empty `x`, or a `y` shorter
 /// than `x`, returns `at` unchanged rather than indexing out of bounds; both
-/// are caller errors that [`bixverse_methods::enrichment::blitzgsea::BlitzGseaNull`]
+/// are caller errors that `bixverse_methods::enrichment::blitzgsea::BlitzGseaNull`
 /// rejects up front, and neither is worth a `Result` on a path this hot.
 pub fn interp_linear_at<T>(x: &[T], y: &[T], at: T) -> T
 where

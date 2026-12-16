@@ -463,8 +463,7 @@ fn test_dialogue_is_deterministic() {
 
 /// The in-memory path and the streaming path must agree exactly.
 ///
-/// This is what keeps the shim from drifting into a second implementation. Both
-/// go through the same core; if this ever fails, one of them has grown a
+/// Both go through the same core; if this ever fails, one of them has grown a
 /// special case.
 #[test]
 fn test_dialogue_in_memory_matches_the_streamed_store() {

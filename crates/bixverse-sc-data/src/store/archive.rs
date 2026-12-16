@@ -462,7 +462,7 @@ fn compress_frame(raw: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
 /// Archive a cell-based binary.
 ///
 /// The gene-based binary is not archived; [`restore_archive`] rebuilds it.
-/// Blocks of [`ARCHIVE_BLOCK_CELLS`] cells are read, encoded and compressed in
+/// Blocks of `ARCHIVE_BLOCK_CELLS` cells are read, encoded and compressed in
 /// parallel, one batch of `n_threads` blocks at a time, and appended in file
 /// order.
 ///

@@ -296,7 +296,7 @@ pub fn bw_sj(x: &[f64]) -> Result<f64, CoreErrors> {
 ///
 /// `bandwidth` is the kernel's interquartile width, as R documents it, so the
 /// Gaussian standard deviation used internally is `bandwidth` times
-/// [`KSMOOTH_NORMAL_SCALE`]. Points further than [`KSMOOTH_NORMAL_CUTOFF`]
+/// `KSMOOTH_NORMAL_SCALE`. Points further than `KSMOOTH_NORMAL_CUTOFF`
 /// rescaled bandwidths away are dropped, which is what keeps the sweep linear
 /// rather than quadratic.
 ///

@@ -6,7 +6,7 @@
 //! variants differ only in the diversity penalty, the cross-entropy term, the
 //! ridge pruning and the ridge penalty, all of which are parameters here.
 //!
-//! Work over cells is split into runs of at most [`RUN_CELLS`] cells of one
+//! Work over cells is split into runs of at most `RUN_CELLS` cells of one
 //! level (after Korsunsky's harmonypy C++ backend), so the per-level sums and
 //! the correction are each one small GEMM per run.
 

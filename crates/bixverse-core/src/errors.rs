@@ -198,7 +198,7 @@ pub enum CoreErrors {
 
     /// The posterior Cholesky failed.
     ///
-    /// Distinct from [BixverseErrors::GpLandmarkCholeskyFailed] because this
+    /// Distinct from [`CoreErrors::GpLandmarkCholeskyFailed`] because this
     /// factorises `A A^T / sigma^2 + I`, whose smallest eigenvalue is at least
     /// one in exact arithmetic. A failure here means a non-finite value got
     /// through the input checks, not that the problem is ill-conditioned.

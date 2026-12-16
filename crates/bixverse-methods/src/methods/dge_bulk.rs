@@ -84,6 +84,8 @@ const TREND_PRIOR: f64 = 2.0;
 /// * `n_coef` - Number of design columns
 /// * `filter` - Run `filterByExpr`
 /// * `min_mean` - Mean-count floor, `0.0` to turn it off
+/// * `sample_filter` - Groups and settings that replace `filterByExpr`'s
+///   design-based minimum sample size and its defaults, `None` for neither
 ///
 /// ### Returns
 ///
@@ -276,67 +278,37 @@ pub fn run_edger_ql(
     params: &EdgeRQlParams,
 ) -> Result<EdgeRDgeRes, MethodsErrors> {
     run_edger_ql_with_filter(
-        counts, n_genes, n_samples, design, n_coef, tested, params, None,
+        counts, n_genes, n_samples, design, n_coef, tested, params, None, false,
     )
 }
 
-/// Runs [run_edger_ql] with optional grouping and parameters for `filterByExpr`.
+/// Runs [run_edger_ql] with optional `filterByExpr` groups and an optional
+/// `estimateDisp` before the fit.
 ///
-/// The supplied groups replace the design when calculating the filter's minimum
-/// sample requirement. The fit itself always uses the supplied design. When
-/// `params.filter` is false, this option has no effect.
+/// The supplied groups replace the design when calculating the filter's
+/// minimum sample requirement, and the supplied [FilterParams] replace
+/// edgeR's filter defaults wholesale. The fit itself always uses the supplied
+/// design. When `params.filter` is false, `sample_filter` has no effect.
+///
+/// ### Params
+///
+/// * `counts` - Raw counts, gene-major and row-major, `n_genes * n_samples`
+/// * `n_genes` - Number of genes
+/// * `n_samples` - Number of samples
+/// * `design` - Predictors, row-major `n_samples * n_coef`
+/// * `n_coef` - Number of design columns
+/// * `tested` - Coefficient or contrast to test
+/// * `params` - The [EdgeRQlParams]
+/// * `sample_filter` - Groups and settings for `filterByExpr`, `None` for the
+///   design and edgeR's defaults
+/// * `estimate_disp_for_current_ql` - Run `estimateDisp` first, as a DGEList
+///   passed through it before `glmQLFit` (MiloDE does this)
+///
+/// ### Returns
+///
+/// The [EdgeRDgeRes], or an [`edge_rs`] error as for [run_edger_ql].
 #[allow(clippy::too_many_arguments)]
 pub fn run_edger_ql_with_filter(
-    counts: &[f64],
-    n_genes: usize,
-    n_samples: usize,
-    design: &[f64],
-    n_coef: usize,
-    tested: &Tested,
-    params: &EdgeRQlParams,
-    sample_filter: Option<(&[usize], FilterParams)>,
-) -> Result<EdgeRDgeRes, MethodsErrors> {
-    run_edger_ql_with_filter_impl(
-        counts,
-        n_genes,
-        n_samples,
-        design,
-        n_coef,
-        tested,
-        params,
-        sample_filter,
-        false,
-    )
-}
-
-/// Runs the edgeR QL fit after `estimateDisp`, matching a DGEList passed through
-/// `estimateDisp` before `glmQLFit`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_edger_ql_with_filter_after_estimate_disp(
-    counts: &[f64],
-    n_genes: usize,
-    n_samples: usize,
-    design: &[f64],
-    n_coef: usize,
-    tested: &Tested,
-    params: &EdgeRQlParams,
-    sample_filter: Option<(&[usize], FilterParams)>,
-) -> Result<EdgeRDgeRes, MethodsErrors> {
-    run_edger_ql_with_filter_impl(
-        counts,
-        n_genes,
-        n_samples,
-        design,
-        n_coef,
-        tested,
-        params,
-        sample_filter,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_edger_ql_with_filter_impl(
     counts: &[f64],
     n_genes: usize,
     n_samples: usize,
@@ -661,7 +633,7 @@ pub struct LimmaParams {
     /// `eBayes(robust = TRUE)`.
     pub robust: bool,
     /// Count added before the log. `None` takes the route's own default,
-    /// [VOOM_PRIOR] or [TREND_PRIOR].
+    /// `VOOM_PRIOR` or `TREND_PRIOR`.
     pub prior_count: Option<f64>,
     /// Derive the lowess span from the gene count rather than reading `span`.
     /// Only the voom route fits a trend, so the other one ignores it.

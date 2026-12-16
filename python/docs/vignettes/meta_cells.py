@@ -911,7 +911,7 @@ mc_k_sweep = bv.nmf.nmf_k_sweep(
 )
 
 with pl.Config(tbl_rows=11):
-    print(mc_k_sweep)
+    print(mc_k_sweep.frame)
 
 # %%
 sweep = mc_k_sweep.frame.filter(pl.col("stability").is_not_null())
@@ -934,16 +934,16 @@ plt.show()
 # %% [markdown]
 # The usual rule is to take the last `k` before stability falls away, while the
 # error curve is still coming down. Here it does not fall away so much as
-# bounce: past the trivially stable `k = 2` to `4`, stability dips and
-# recovers, which says the meta cells support several plausible ranks rather
-# than one obvious answer. It peaks again at 7 and 10. We will go with the
-# smaller rank for this vignette, but in reality it might be worth exploring
-# both.
+# bounce: past the trivially stable `k = 2` to `4`, stability dips at 5, is
+# back near 1 at 6, sags from 7 to 9 and peaks again at 10 before falling. So
+# the meta cells support a couple of plausible ranks rather than one obvious
+# answer. We will go with the smaller one, 6, for this vignette, but in reality
+# it might be worth exploring 10 as well.
 
 # %%
 mc_nmf = bv.nmf.consensus_nmf(
     seacells,
-    7,
+    6,
     n_runs=10,
     nmf_consensus_params=NmfConsensusParams(density_threshold=2.0),
 )
@@ -963,10 +963,10 @@ print(f"stability: {mc_nmf_diag['stability']:.3f}")
 mc_nmf_diag["cluster_sizes"]
 
 # %% [markdown]
-# With 10 restarts, a cluster of 10 is roughly a programme every run found. A
-# cluster above 10 (cluster 4 here) means a run contributed more than one
-# component to it, and a thin one (cluster 2) is a programme only some
-# initialisations saw.
+# With 10 restarts, a cluster of 10 is a programme every run found, and here
+# all six are: every restart recovered the same six programmes. A cluster above
+# 10 would mean a run contributed more than one component to it, and a thin one
+# a programme only some initialisations saw.
 #
 # `w` (genes x k) and `h` (k x meta cells) come back in the same shape the
 # single-run `nmf()` gives you, so the activations drop straight onto the UMAP:

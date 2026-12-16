@@ -397,7 +397,7 @@ fn csr_indptr_from_csc_rows(row_idx: &[u32], n_rows: usize) -> Vec<u32> {
 /// Build the CSR of a matrix on the device from its uploaded CSC.
 ///
 /// Saves the host transpose and the second upload. The row pointers come from
-/// the host (cheap, see [`csr_indptr_from_csc_rows`]). Indices and values are
+/// the host (cheap, see `csr_indptr_from_csc_rows`). Indices and values are
 /// placed by per-row column bitmasks, one word per 32 columns: mark, rank the
 /// rows, scatter. Four launches per column group whatever the column count,
 /// and the result matches `transpose_sparse_single_layer` exactly, order

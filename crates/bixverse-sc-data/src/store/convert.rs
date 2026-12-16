@@ -47,7 +47,12 @@ fn require_pre_v5(reader: &ParallelSparseReader) -> Result<(), ScDataErrors> {
     }
 }
 
-/// The target size a conversion writes and snaps the norm against.
+/// The target size a conversion writes and snaps the norm against, and the
+/// f16 steps a verbatim norm may sit off its recompute and still snap.
+///
+/// The one-step tolerance applies only to a target the header lacked, so a
+/// store whose header holds its target converts to the same bytes whether or
+/// not the caller repeats it.
 ///
 /// ### Params
 ///
@@ -57,27 +62,36 @@ fn require_pre_v5(reader: &ParallelSparseReader) -> Result<(), ScDataErrors> {
 ///
 /// ### Returns
 ///
-/// The target, `0.0` when neither gives one, or
-/// [`ScDataErrors::InvalidArgument`] when the header holds another target.
+/// `(target, f16_steps)`, the target `0.0` when neither gives one, or
+/// [`ScDataErrors::InvalidArgument`] for a target that is not finite and
+/// positive or that differs from the header's.
 fn conversion_target(
     reader: &ParallelSparseReader,
     target_size: Option<f32>,
-) -> Result<f32, ScDataErrors> {
+) -> Result<(f32, u16), ScDataErrors> {
+    if let Some(t) = target_size
+        && !(t.is_finite() && t > 0.0)
+    {
+        return Err(ScDataErrors::InvalidArgument(format!(
+            "target size must be finite and positive, got {t}"
+        )));
+    }
     match (reader.target_size(), target_size) {
-        (header, None) => Ok(header.unwrap_or(0.0)),
+        (header, None) => Ok((header.unwrap_or(0.0), 0)),
         (Some(header), Some(t)) if header != t => Err(ScDataErrors::InvalidArgument(format!(
             "the header holds target size {header}, not {t}"
         ))),
-        (_, Some(t)) => Ok(t),
+        (Some(header), Some(_)) => Ok((header, 0)),
+        (None, Some(t)) => Ok((t, 1)),
     }
 }
 
 /// Convert a v3 or v4 cell-based file to v5.
 ///
-/// Streams in batches of [`CONVERT_CELL_BATCH`] chunks, in file order, so the
+/// Streams in batches of `CONVERT_CELL_BATCH` chunks, in file order, so the
 /// original index of every chunk is kept. A v3 norm, or a verbatim v4 norm,
 /// that is the f16 rounding of the recompute is dropped (see
-/// [`snap_v3_norm`]); any other verbatim norm widens to f32 exactly.
+/// `snap_v3_norm`); any other verbatim norm widens to f32 exactly.
 ///
 /// ### Params
 ///
@@ -130,8 +144,7 @@ fn convert_cell_file_impl(
         });
     }
     let dims = reader.dims();
-    let f16_steps = u16::from(target_size.is_some());
-    let target_size = conversion_target(&reader, target_size)?;
+    let (target_size, f16_steps) = conversion_target(&reader, target_size)?;
     let order = reader.chunk_order()?;
 
     let writer = CellGeneSparseWriter::new(
@@ -194,7 +207,7 @@ fn convert_cell_file_impl(
 
 /// Convert a v3 or v4 gene-based file to v5.
 ///
-/// Streams in batches of [`CONVERT_GENE_BATCH`] chunks, in file order. The
+/// Streams in batches of `CONVERT_GENE_BATCH` chunks, in file order. The
 /// output carries `cell_lib` as its library-size table.
 ///
 /// ### Params
@@ -252,8 +265,7 @@ fn convert_gene_file_impl(
         });
     }
     let dims = reader.dims();
-    let f16_steps = u16::from(target_size.is_some());
-    let target_size = conversion_target(&reader, target_size)?;
+    let (target_size, f16_steps) = conversion_target(&reader, target_size)?;
     let order = reader.chunk_order()?;
     let lib_f32: Vec<f32> = cell_lib.iter().map(|&l| l as f32).collect();
 
@@ -454,10 +466,12 @@ pub fn upgrade_store_to_v5(
 /// widen to f32. With the target the store was normalised to, the v3 and v4
 /// files are converted as if their headers held it: a norm within one f16
 /// step of the rounding of its recompute is replaced by the recompute and
-/// dropped, any other is kept, so a wrong target costs size, never data. The
-/// step covers writers whose log1p rounded the other way at an f16 midpoint;
-/// such an entry moves by at most one f16 step. Files already at v5 are left
-/// as they are.
+/// dropped, any other is kept verbatim. The step covers writers whose log1p
+/// rounded the other way at an f16 midpoint; such an entry moves by at most
+/// one f16 step. A wrong target keeps most norms verbatim, but it is written
+/// into the header, and the store pair and merge checks take it as the
+/// store's own. A cell file already at v5 is left as it is; a v3 or v4 gene
+/// file next to it is rebuilt from it, and `target_size` is not used.
 ///
 /// ### Params
 ///
@@ -879,6 +893,30 @@ mod tests {
         assert!(matches!(err, Err(ScDataErrors::InvalidArgument(_))));
         assert_eq!(std::fs::read(&s[0]).unwrap(), before);
         assert!(!std::path::Path::new(&format!("{}.v5.tmp", s[0])).exists());
+    }
+
+    #[test]
+    fn test_upgrade_with_the_header_target_matches_the_plain_upgrade() {
+        let (_dir, s) = scratch(4);
+        write_legacy_store(SC_FILE_VERSION_V4, &s[0], &s[1], TARGET);
+        write_legacy_store(SC_FILE_VERSION_V4, &s[2], &s[3], TARGET);
+        for bad in [0.0, -1.0, f32::NAN] {
+            let err = upgrade_store_to_v5_with_target(
+                &s[0],
+                Some(&s[1]),
+                ChunkCodec::Lz4,
+                false,
+                bad,
+                false,
+            );
+            assert!(matches!(err, Err(ScDataErrors::InvalidArgument(_))));
+        }
+        upgrade_store_to_v5_with_target(&s[0], Some(&s[1]), ChunkCodec::Lz4, false, TARGET, false)
+            .unwrap();
+        upgrade_store_to_v5(&s[2], Some(&s[3]), ChunkCodec::Lz4, false, false).unwrap();
+        for (a, b) in [(&s[0], &s[2]), (&s[1], &s[3])] {
+            assert_eq!(std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
+        }
     }
 
     #[test]

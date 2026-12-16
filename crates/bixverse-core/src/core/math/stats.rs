@@ -821,7 +821,7 @@ pub fn calculate_critval<T: BixverseFloat>(
 ///
 /// `(shape, scale)`, or [`CoreErrors::InvalidArgument`] when the sample is
 /// empty, holds a non-positive or non-finite value, or has less log-scale
-/// spread than [`GAMMA_MLE_MIN_LOG_SPREAD`], which pins the shape at absurd
+/// spread than `GAMMA_MLE_MIN_LOG_SPREAD`, which pins the shape at absurd
 /// values.
 ///
 /// ### References

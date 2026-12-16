@@ -599,6 +599,9 @@ t-SNE, den-SNE and PHATE.
   graph index; its knobs are `pipnn_r` and `pipnn_ef_search` in `nn_params`.
 - UMAP `optimiser="sgd_parallel"` is not reproducible. `n_epochs=None` is
   500, or 200 for the SGD optimisers above 10,000 cells.
+- UMAP `optimiser="ibumap"` (or `"ibumap_moments"`) replaces negative
+  sampling with ibUMAP's FFT repulsive field; 2D only. `"ibumap_gpu"` on the
+  GPU wheel, `"ibumap_mlx"` with an MLX build of `manifolds-rs`.
 - A stale input embedding raises.
 
 ## Markers

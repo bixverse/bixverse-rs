@@ -1,5 +1,5 @@
-//! Single cells version of NMF. Leverages the sparse implementation of the
-//! HALS version.
+//! Sparse NMF for single cells and meta cells. Leverages the sparse
+//! implementation of the HALS version.
 
 use indexmap::IndexSet;
 use std::time::Instant;
@@ -54,7 +54,7 @@ where
 {
     let hals_opt = nmf_hals_params.unwrap_or_default();
 
-    let nmf_input = sparse_nmf_input(&data, preprocessing, use_second_layer)?;
+    let nmf_input = sparse_nmf_input(data, preprocessing, use_second_layer)?;
 
     let nmf_res = nmf_hals(&nmf_input, k, &hals_opt, verbose)?;
 
@@ -105,7 +105,7 @@ where
 {
     let hals_opt = nmf_hals_params.unwrap_or_default();
 
-    let nmf_input = sparse_nmf_input(&data, preprocessing, use_second_layer)?;
+    let nmf_input = sparse_nmf_input(data, preprocessing, use_second_layer)?;
 
     let res = stabilised_nmf(&nmf_input, k, n_runs, base_seed as u64, &hals_opt, verbose)?;
 
@@ -158,7 +158,7 @@ where
     T: BixverseFloat + BixverseNumeric + AnnSearchFloat + std::iter::Sum<T> + BixverseSimd,
 {
     let hals_opt = nmf_hals_params.unwrap_or_default();
-    let nmf_input = sparse_nmf_input(&data, preprocessing, use_second_layer)?;
+    let nmf_input = sparse_nmf_input(data, preprocessing, use_second_layer)?;
 
     nmf_consensus(
         &nmf_input,
@@ -213,7 +213,7 @@ where
     T: BixverseFloat + BixverseNumeric + AnnSearchFloat + std::iter::Sum<T> + BixverseSimd,
 {
     let hals_opt = nmf_hals_params.unwrap_or_default();
-    let nmf_input = sparse_nmf_input(&data, preprocessing, use_second_layer)?;
+    let nmf_input = sparse_nmf_input(data, preprocessing, use_second_layer)?;
 
     nmf_k_sweep(
         &nmf_input,
@@ -236,6 +236,7 @@ where
 /// ### Params
 ///
 /// * `data` - The source sparse matrix, samples x features, either layout.
+///   Consumed, so it is freed before the fit.
 /// * `preprocessing` - String, see [parse_nmf_processing]. Unknown input warns
 ///   and falls back to no pre-processing.
 /// * `use_second_layer` - Shall the layer in data_2 be used.
@@ -244,7 +245,7 @@ where
 ///
 /// The [SparseInput], or errors from pre-processing or validation.
 fn sparse_nmf_input<T>(
-    data: &CompressedSparseData2<T>,
+    data: CompressedSparseData2<T>,
     preprocessing: &str,
     use_second_layer: bool,
 ) -> Result<SparseInput<T, T>, ScErrors>
@@ -259,14 +260,13 @@ where
         NmfPreprocessing::default()
     });
 
-    let csc;
     let data = if data.cs_type.is_csr() {
-        csc = data.transform();
-        &csc
+        data.transform()
     } else {
         data
     };
-    let data_processed = nmf_process_sparse(data, &nmf_preprocessing, use_second_layer)?;
+    let data_processed = nmf_process_sparse(&data, &nmf_preprocessing, use_second_layer)?;
+    drop(data);
 
     if use_second_layer {
         SparseInput::from_secondary(&data_processed).map_err(Into::into)

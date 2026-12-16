@@ -1,8 +1,8 @@
 //! Sparse shared-cell overlap and DA-guided neighbourhood communities.
 
 use super::MiloRNhoods;
+use super::da::check_nhood_coo;
 use crate::prelude::*;
-use crate::sc_analysis::milo::da::check_nhood_coo;
 use bixverse_methods::graph::graph_structures::{SparseGraph, edge_pairs_to_sparse_graph};
 use bixverse_methods::graph::leiden::louvain_sparse_graph;
 use rustc_hash::FxHashMap;

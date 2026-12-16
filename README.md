@@ -55,10 +55,10 @@ Well over a hundred named methods, plus the shared numerical scaffolding they si
 | `core` | Correlations and pairwise similarity, PCA/SVD, randomised SVD, kernel PLS regression, LOESS, RBF kernels, mutual information and entropy, scalar optimisation (R's `optimize`), linear mixed models (REML with Satterthwaite), E-distance and perturbation distances, sparse structures, synthetic data generators |
 | `enrichment` | GSEA (fgsea multi-level), blitzGSEA (gamma-approximated null), GSVA, ssGSEA, singscore, mitch, over-representation, ULM and MLM activity scores (decoupler) |
 | `graph` | Leiden, Louvain, WalkTrap, spectral clustering, label propagation, personalised and constrained PageRank, connected components, Dijkstra (single and multi-source), Kruskal spanning forests, PAGA-style graph abstraction, graph metrics |
-| `methods` | NMF (bulk, dense HALS, sparse HALS, consensus, refit), ICA, LDA via variational Bayes, sparse multiple CCA, differential correlation, graph diffusion, SNF, RBH, CoReMo, dgRDL, cis-target; bulk DGE via edgeR's quasi-likelihood chain and limma-voom (feature `dge`) |
+| `methods` | NMF (bulk, dense HALS, sparse HALS, consensus, refit), ICA, LDA via variational Bayes, sparse multiple CCA, differential correlation, graph diffusion, SNF, RBH, CoReMo, dgRDL, cis-target; bulk DGE via edgeR's quasi-likelihood chain (with TREAT / UPSHOT thresholds), edgeR's quasi-binomial test for proportions, and limma-voom (feature `dge`) |
 | `ml` | k-means, clustering metrics, landmark Gaussian process regression, Matern kernels |
 | `ontology` | GO Elim, Wang and Resnik-style semantic similarity |
-| `single_cell` | I/O for h5ad, anndata Zarr and 10x h5 (parallel gzip chunk reads), mtx (plain or gzipped, one pass), R/Seurat counts and a versioned binary sparse format (single and multi-file, mmap-backed, mergeable); QC, CellSweep ambient removal, HVG, scTransform v2 (per-sample fits, covariate regression, analytic Pearson residuals, corrected counts), PCA, kNN (KmKnn, exhaustive, Annoy, HNSW, IVF, PiPNN, NN-Descent, and the NN-Descent graph built without an index), SNN, MAGIC, leverage score sketching; doublet detection (Scrublet, scDblFinder, cxds); batch correction (Harmony v1 and v2, BBKNN, fastMNN, Seurat CCA/rPCA anchors); integration metrics (kBET, iLISI/cLISI, silhouette, PC regression); annotation (scType, Symphony, Seurat label transfer); DGE (Mann-Whitney with AUROC, logistic regression, pseudobulk edgeR, NEBULA); analysis (SCENIC with regulon binarisation, AUCell, Hotspot, VISION, ULM and MLM activity scores, DIALOGUE, MELD, miloR, scSLIDE sample embeddings, NicheNet, NMF, module scoring, fast k-means/Louvain clustering); meta cells (SEACells, MetaCells2, SuperCell, hdWGCNA, ULM and MLM activity scores, plus density and compactness metrics); trajectories (Palantir, PAGA, diffusion maps, Markov chains, gene trends); Bonsai trees from Sanity posteriors (feature `bonsai`); copy number inference from expression via numbat's expression path (feature `cnv`); multi-modal (WNN, DSB) |
+| `single_cell` | I/O for h5ad, anndata Zarr and 10x h5 (parallel gzip chunk reads), mtx (plain or gzipped, one pass), R/Seurat counts and a versioned binary sparse format (single and multi-file, mmap-backed, mergeable); QC, CellSweep ambient removal, HVG, scTransform v2 (per-sample fits, covariate regression, analytic Pearson residuals, corrected counts), PCA, kNN (KmKnn, exhaustive, Annoy, HNSW, IVF, PiPNN, NN-Descent, and the NN-Descent graph built without an index), SNN, MAGIC, leverage score sketching; doublet detection (Scrublet, scDblFinder, cxds); batch correction (Harmony v1 and v2, BBKNN, fastMNN, Seurat CCA/rPCA anchors); integration metrics (kBET, iLISI/cLISI, silhouette, PC regression); annotation (scType, Symphony, Seurat label transfer); DGE (Mann-Whitney with AUROC, logistic regression, pseudobulk edgeR, NEBULA); analysis (SCENIC with regulon binarisation, AUCell (signed sets too), UCell, kNN score smoothing, Hotspot, VISION, ULM and MLM activity scores, DIALOGUE, MELD, miloR with neighbourhood groups, MiloDE, scSLIDE sample embeddings, NicheNet, NMF, module scoring, fast k-means/Louvain clustering); meta cells (SEACells, MetaCells2, SuperCell, hdWGCNA, ULM and MLM activity scores, plus density and compactness metrics); trajectories (Palantir, PAGA, diffusion maps, Markov chains, gene trends); Bonsai trees from Sanity posteriors (feature `bonsai`); copy number inference from expression via numbat's expression path (feature `cnv`); multi-modal (WNN, DSB) |
 | `atac` | Fragment and 10x peak ingest, fragment file merging, fragment QC (TSS enrichment, nucleosome signal; FRiP is computed in the Python wrapper), TSS profiles and fragment length histograms, AMULET multiplets, MACS3 `callpeak` port, peak or tile counting, closest-gene annotation, gene activity, TF-IDF, top features, LSI and LSI projection, rLSI integration, peak to gene links (feature `atac`) |
 | `gpu` | Sparse randomised SVD, SpMM and sparse GEMM, skinny GEMM, Gram, CholeskyQR2, correlation, NMF and consensus NMF; with `sc-gpu` also PCA, kNN (exhaustive, IVF, CAGRA, PiPNN, and the NN-Descent graph built without an index), Harmony, BBKNN, SCENIC, Scrublet, SEACells, NEBULA, Sanity for Bonsai, fast clustering |
 
@@ -122,7 +122,7 @@ Everything through the facade:
 
 ```toml
 [dependencies]
-bixverse-rs = { version = "0.11", features = ["single-cell", "h5"] }
+bixverse-rs = { version = "0.15", features = ["single-cell", "h5"] }
 ```
 
 ```rust
@@ -133,7 +133,7 @@ Or only the layer you need, e.g. the binary store without HDF5:
 
 ```toml
 [dependencies]
-bixverse-sc-data = "0.11"
+bixverse-sc-data = "0.15"
 ```
 
 Every crate has a prelude that re-exports the ones below it: the errors, sparse

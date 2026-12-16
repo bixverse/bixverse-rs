@@ -130,7 +130,7 @@ fn count_gene_nnz(
 /// over bit for bit from the cell file.
 ///
 /// Memory is about `max_nnz_in_memory * GENE_FILE_BYTES_PER_NNZ` for the phase
-/// buffers, plus the decoded read batches (see [`GENE_FILE_READ_BATCH`]) and
+/// buffers, plus the decoded read batches (see `GENE_FILE_READ_BATCH`) and
 /// one write batch of compressed payloads. The cell file is decoded once for
 /// the count and once per phase.
 ///

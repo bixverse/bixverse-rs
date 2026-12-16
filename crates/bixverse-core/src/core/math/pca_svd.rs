@@ -135,14 +135,14 @@ fn flip_singular_pairs<T: Float>(u: &mut Mat<T>, v: &mut Mat<T>) {
 }
 
 impl<T: Float> SvdResults<T> {
-    /// Fix the sign of every component, in place. See [flip_singular_pairs].
+    /// Fix the sign of every component, in place. See `flip_singular_pairs`.
     pub fn flip_signs(&mut self) {
         flip_singular_pairs(&mut self.u, &mut self.v);
     }
 }
 
 impl<T: Float> RandomSvdResults<T> {
-    /// Fix the sign of every component, in place. See [flip_singular_pairs].
+    /// Fix the sign of every component, in place. See `flip_singular_pairs`.
     pub fn flip_signs(&mut self) {
         flip_singular_pairs(&mut self.u, &mut self.v);
     }

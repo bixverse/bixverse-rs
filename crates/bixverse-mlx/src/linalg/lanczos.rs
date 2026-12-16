@@ -2,7 +2,7 @@
 //!
 //! The MLX twin of the cubecl `sparse_svd_lanczos_gpu`: the device applies
 //! the gene-side Gram `D^-1 Xc^T Xc D^-1` a block at a time through the
-//! [`Operator`] the randomised SVD uses, and the host runs
+//! `Operator` the randomised SVD uses, and the host runs
 //! [`block_lanczos_thick_restart`] in f64. Finish is one forward SpMM at width
 //! `n_components`, `U = Xc D^-1 V / S`.
 

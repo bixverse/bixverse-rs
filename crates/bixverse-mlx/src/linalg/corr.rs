@@ -1,6 +1,6 @@
 //! Pairwise column correlation and covariance on MLX.
 //!
-//! Mirrors [`bixverse_gpu::linalg::corr`]: Spearman ranks the columns on the
+//! Mirrors `bixverse_gpu::linalg::corr`: Spearman ranks the columns on the
 //! host, the matrix goes up feature-major (`[n_cols, n_rows]` row-major, i.e.
 //! the column-major faer buffer as is), one Metal kernel centres and scales
 //! every feature with `1/sqrt(n-1)` folded in, and after a device transpose

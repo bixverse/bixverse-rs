@@ -94,7 +94,8 @@ pub fn de_index_type<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error
 /// * `k_refine` - Number of neighbours to use for refinement
 /// * `refinement_strategy` - Strategy for refining sampled indices
 ///   (`"approximate"`, `"bruteforce"`, or `"index"`)
-/// * `index_type` - Type of kNN index to use (`"annoy"` or `"hnsw"`)
+/// * `index_type` - Type of kNN index to use (`"exhaustive"`, `"annoy"`,
+///   `"hnsw"` or `"nndescent"`)
 /// * `knn_params` - The knnParams via the `KnnParams` structure.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -107,7 +108,8 @@ pub struct MiloRParams {
     /// or `"index"`)
     #[serde(deserialize_with = "de_refinement_strategy")]
     pub refinement_strategy: String,
-    /// Type of kNN index to use (`"annoy"`, `"hnsw"` or `"nndescent"`)
+    /// Type of kNN index to use (`"exhaustive"`, `"annoy"`, `"hnsw"` or
+    /// `"nndescent"`)
     #[serde(deserialize_with = "de_index_type")]
     pub index_type: String,
     /// [KnnParams] for the various approximate nearest neighbour searches
@@ -161,11 +163,6 @@ pub struct MiloRNhoods {
 }
 
 /// Enum specifying which kNN index type to use
-///
-/// ### Variants
-///
-/// * `AnnoyIndex` - Use Annoy index
-/// * `HnswIndex` - Use HNSW index
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Default)]
 pub enum KnnIndexType {
@@ -197,10 +194,11 @@ impl KnnIndex {
     ///
     /// ### Params
     ///
-    /// * `embd` - The embedding matrix of cells x features to use to the
-    ///   the generation
+    /// * `embd` - The embedding matrix of cells x features
+    /// * `index_type` - Which index to build
     /// * `knn_params` - The KnnParams with distance type, number of trees, etc.
     /// * `seed` - Random seed for reproducibility
+    /// * `verbose` - Controls verbosity
     ///
     /// ### Returns
     ///
@@ -693,7 +691,7 @@ pub fn make_milor_nhoods(
     })
 }
 
-/////////
+///////////
 // Tests //
 ///////////
 

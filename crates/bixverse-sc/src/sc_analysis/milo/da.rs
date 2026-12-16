@@ -7,13 +7,13 @@ use crate::prelude::*;
 /// The `t(nhoods) %*% onehot(sample)` contraction, and Milo's `countCells`.
 ///
 /// A cell listed twice in the same neighbourhood is counted once. The dedup
-/// relies on [`build_nhood_matrix`] emitting each neighbourhood's entries
+/// relies on [`build_nhood_matrix`](super::build_nhood_matrix) emitting each neighbourhood's entries
 /// contiguously, which it does; a COO interleaved across neighbourhoods would
 /// double count.
 ///
 /// ### Params
 ///
-/// * `rows` - Cell index per non-zero, from [`build_nhood_matrix`]
+/// * `rows` - Cell index per non-zero, from [`build_nhood_matrix`](super::build_nhood_matrix)
 /// * `cols` - Neighbourhood index per non-zero, matching `rows`
 /// * `sample_ids` - Sample label per cell, values in `0..n_samples`
 /// * `n_nhoods` - Number of neighbourhoods
@@ -111,7 +111,7 @@ pub(super) fn check_nhood_coo(
 ///
 /// ### Params
 ///
-/// * `rows` - Cell index per non-zero, from [`build_nhood_matrix`]
+/// * `rows` - Cell index per non-zero, from [`build_nhood_matrix`](super::build_nhood_matrix)
 /// * `cols` - Neighbourhood index per non-zero, matching `rows`
 /// * `n_nhoods` - Number of neighbourhoods
 /// * `n_cells` - Number of cells in the graph
@@ -167,7 +167,7 @@ pub fn nhood_overlap(
 ///
 /// * `p_values` - One raw p-value per tested neighbourhood
 /// * `connectivity` - Matching connectivity per neighbourhood, either the k-th
-///   neighbour distances from [`compute_kth_distances_from_matrix`] or the
+///   neighbour distances from [`compute_kth_distances_from_matrix`](super::compute_kth_distances_from_matrix) or the
 ///   overlaps from [`nhood_overlap`]. A zero connectivity gets a weight of one,
 ///   as in the upstream
 ///

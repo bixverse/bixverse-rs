@@ -66,7 +66,7 @@ pub struct CellPhoneDbParams<T> {
     pub threshold: T,
     /// Seed for the permutations.
     pub seed: usize,
-    /// Permutations per batch. `None` uses [`DEFAULT_PERM_BATCH`].
+    /// Permutations per batch. `None` uses `DEFAULT_PERM_BATCH`.
     pub perm_batch: Option<usize>,
 }
 

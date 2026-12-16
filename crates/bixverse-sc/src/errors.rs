@@ -221,7 +221,7 @@ pub enum ScErrors {
     #[error("HVG: the cell selection is empty.")]
     HvgEmptySelection,
 
-    /// Loess span outside the range [`crate::core::base::loess::LoessRegression`]
+    /// Loess span outside the range [`LoessRegression`](bixverse_core::core::base::loess::LoessRegression)
     /// accepts.
     #[error("HVG: the loess span is {span}, but it must be within (0, 1].")]
     HvgInvalidLoessSpan {
@@ -396,7 +396,7 @@ pub enum ScErrors {
     /// The adaptive diffusion kernel came out with non-finite weights.
     ///
     /// Raised by
-    /// [bixverse_sc::mc_generation::seacells::compute_diffusion_kernel].
+    /// [`compute_diffusion_kernel`](crate::mc_generation::seacells::compute_diffusion_kernel).
     /// The usual cause is a caller-supplied kNN graph carrying `NaN` distances,
     /// since zero bandwidths are handled by the smallest-positive fallback.
     #[error(
@@ -532,8 +532,7 @@ pub enum ScErrors {
     DgeUnknownAlternative(String),
 
     // -- MiloDE --
-    /// The neighbourhood cell axis disagrees with the sample ID or reader
-    /// dimensions.
+    /// The neighbourhood cell axis disagrees with the reader's.
     #[error(
         "MiloDE: neighbourhoods cover {nhood_n_cells} cells but the reader / sample axis holds {n_cells} cells"
     )]
@@ -545,21 +544,21 @@ pub enum ScErrors {
     },
 
     /// The gene selection is invalid for MiloDE.
-    #[error("MiloDE: invalid gene selection — {reason}")]
+    #[error("MiloDE: invalid gene selection: {reason}")]
     MiloInvalidGeneSelection {
         /// What is wrong with the gene selection
         reason: String,
     },
 
     /// The MiloDE design or contrast is invalid.
-    #[error("MiloDE: invalid design or contrast — {reason}")]
+    #[error("MiloDE: invalid design or contrast: {reason}")]
     MiloInvalidDesign {
         /// What is wrong with the design or contrast
         reason: String,
     },
 
     /// MiloDE parameters are out of range.
-    #[error("MiloDE: invalid parameter — {reason}")]
+    #[error("MiloDE: invalid parameter: {reason}")]
     MiloInvalidParameter {
         /// What is wrong with the parameter
         reason: String,
@@ -638,7 +637,7 @@ pub enum ScErrors {
     ///
     /// Carries the neighbour count the caller asked for, not the one clamped to
     /// the waypoint set. Too few waypoints raises
-    /// [BixverseErrors::PalantirTooFewWaypoints] instead, so the message always
+    /// [`ScErrors::PalantirTooFewWaypoints`] instead, so the message always
     /// names the parameter that can actually be changed.
     #[error("Palantir: knn is {knn}, but at least {minimum} is needed for the adaptive bandwidth")]
     PalantirKnnTooSmall {
@@ -764,7 +763,7 @@ pub enum ScErrors {
     /// Cells remained unreachable from the waypoint set when the geodesic
     /// matrix was built.
     ///
-    /// Distinct from [BixverseErrors::PalantirDisconnectedGraph], which reports
+    /// Distinct from [`ScErrors::PalantirDisconnectedGraph`], which reports
     /// the repair attempts. This fires after repair, inside the pseudotime
     /// solve, where the repair count is not in scope and claiming zero of them
     /// would be a lie.
@@ -790,7 +789,7 @@ pub enum ScErrors {
 
     /// The absorption probabilities of one waypoint sum to more than one.
     ///
-    /// Split out from [BixverseErrors::PalantirAbsorbingSolveFailed] because the
+    /// Split out from [`ScErrors::PalantirAbsorbingSolveFailed`] because the
     /// solve residual says nothing here: the factorisation can be exact to
     /// machine precision and still land on this, which is what makes the
     /// offending sum the only number worth reporting.
@@ -808,7 +807,7 @@ pub enum ScErrors {
 
     /// The absorption probabilities of one waypoint are not finite.
     ///
-    /// Split from [BixverseErrors::PalantirAbsorbingRowSum] because the two
+    /// Split from [`ScErrors::PalantirAbsorbingRowSum`] because the two
     /// point at different bugs: a non-finite sum means a `NaN` reached the
     /// solve, while a sum above one means the chain was not sub-stochastic.
     #[error(

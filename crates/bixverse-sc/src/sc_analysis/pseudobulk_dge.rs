@@ -7,9 +7,8 @@
 //!
 //! Both halves already exist:
 //! [`pseudo_bulk_genes_dense`] returns genes by samples, which is the
-//! orientation
-//! [`run_edger_ql`](bixverse_methods::methods::dge_bulk::run_edger_ql) wants, and the
-//! numerics are `edge-rs`. This is the join.
+//! orientation [`run_edger_ql`] wants, and the numerics are `edge-rs`. This is
+//! the join.
 
 use crate::mc_generation::cell_aggregation_utils::{PseudoBulk, pseudo_bulk_genes_dense};
 use crate::prelude::*;

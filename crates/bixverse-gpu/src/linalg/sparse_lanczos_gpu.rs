@@ -102,6 +102,7 @@ where
 /// * `GpuBindingTooLarge` if a dense `[n, width]` block busts the per-binding
 ///   size limit, checked before anything is uploaded. The sparse matrix is
 ///   split into blocks under that limit instead.
+/// * `MajorRunExceedsBlock` if one gene or cell alone is over that limit.
 /// * `CubeclUtils` if a dispatch grid or a buffer busts a device limit.
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_svd_lanczos_gpu<T>(

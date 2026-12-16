@@ -119,7 +119,7 @@ impl NbOffsetFit {
 /// Fits the negative binomial GLM with a log offset for one gene.
 ///
 /// Maximises the Cox-Reid adjusted profile likelihood over `log(alpha)` with
-/// [`brent_fmin`], then takes the coefficients at the maximiser. [`apl_at`]
+/// [`brent_fmin`], then takes the coefficients at the maximiser. `apl_at`
 /// already refits the coefficients at every dispersion it evaluates, so the two
 /// are consistent by construction rather than by alternation.
 ///
@@ -134,7 +134,7 @@ impl NbOffsetFit {
 /// ### Returns
 ///
 /// The [`NbOffsetFit`], or [`CoreErrors::LengthMismatch`] when the inputs
-/// disagree, or an [`MethodsErrors::EdgeRsError`] from the underlying
+/// disagree, or an `MethodsErrors::EdgeRsError` from the underlying
 /// `edge-rs` call.
 ///
 /// ### References

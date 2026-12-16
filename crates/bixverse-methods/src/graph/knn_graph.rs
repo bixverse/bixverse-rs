@@ -85,7 +85,7 @@ pub enum KnnSymmetrisation {
         /// Edges below this weight are dropped
         prune: f64,
         /// Reconnect components that pruning leaves below
-        /// [`MIN_COMPONENT_SIZE`] nodes
+        /// `MIN_COMPONENT_SIZE` nodes
         rescue: bool,
     },
     /// UMAP fuzzy simplicial set (the scanpy default). Needs distances.

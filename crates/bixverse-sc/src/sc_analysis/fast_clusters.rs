@@ -326,7 +326,7 @@ pub enum CentroidGraph {
         sym: KnnSymmetrisation,
     },
     /// Centroids linked through the cells near both, see
-    /// [`cell_mediated_graph`]
+    /// `cell_mediated_graph`
     CellMediated {
         /// Nearest centroids per cell
         n_anchors: usize,

@@ -15,6 +15,9 @@
 //!   against one of `DGE_MEM_N2`, drawn at random from the store.
 //! * `rest` - `calculate_dge_one_vs_rest_mann_whitney` over every cell in
 //!   `DGE_MEM_GROUPS` random groups.
+//! * `sweep` - wall time and peak heap of norm-only gene reads per nnz
+//!   budget and cell reads per batch size, the sweep behind
+//!   `SCAN_GENE_BATCH_NNZ` and `TWO_GROUP_CELL_BATCH`.
 //!
 //! Each stage prints its peak heap, footprint and resident size, and a
 //! timeline (maximum per window) to line up with the verbose phase prints.
@@ -113,20 +116,39 @@ type Sample = (f64, usize, u64, u64);
 
 /// Process footprint and resident size in bytes.
 ///
+/// On Linux the footprint is `RssAnon` and the resident size `VmRSS`.
+///
 /// ### Returns
 ///
-/// `(phys_footprint, resident_size)`.
+/// `(phys_footprint, resident_size)`, or zeros on any other platform.
 fn rusage() -> (u64, u64) {
-    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V2,
-            &mut info as *mut _ as *mut libc::rusage_info_t,
-        )
-    };
-    assert_eq!(rc, 0, "proc_pid_rusage");
-    (info.ri_phys_footprint, info.ri_resident_size)
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                &mut info as *mut _ as *mut libc::rusage_info_t,
+            )
+        };
+        assert_eq!(rc, 0, "proc_pid_rusage");
+        (info.ri_phys_footprint, info.ri_resident_size)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+                .map_or(0, |kb| kb * 1024)
+        };
+        (field("RssAnon:"), field("VmRSS:"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    (0, 0)
 }
 
 /// Run `f` with the sampler on and print its memory profile.

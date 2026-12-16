@@ -16,7 +16,7 @@ use crate::prelude::*;
 use crate::sc_analysis::fast_ranking::{
     GeneGroupStats, NO_GROUP, pack_two_group, rank_cell_into, rank_sum_two_groups, split_by_offsets,
 };
-use crate::sc_analysis::ucell::signed_delta;
+use crate::sc_analysis::ucell::{check_gene_indices, signed_delta};
 use crate::sc_analysis::vision::SignatureGenes;
 use bixverse_core::core::math::stats::{p_adjust_fdr, z_scores_to_pval};
 
@@ -116,7 +116,7 @@ pub struct DgeAurocMultiRes {
 /// Calculates the AUROC and the tie-corrected Mann Whitney Z-score
 ///
 /// Both fall out of the same U statistic. The two-group path derives it from
-/// the rank sums of `csr_rank_sum_stats_two_groups`, the gene-wise scans read
+/// the rank sums of its packed per-gene pass, the gene-wise scans read
 /// it straight off [GeneGroupStats].
 ///
 /// The variance carries the standard tie correction
@@ -203,8 +203,7 @@ const FILL_PIECES_PER_THREAD: usize = 4;
 ///
 /// ### Returns
 ///
-/// `(sum, nnz)` per gene. The sums are `f64`, so they match the gene-wise
-/// scans bit for bit.
+/// `(sum, nnz)` per gene, the sums in `f64` as in the gene-wise scans.
 fn group_sum_nnz<S: SingleCellReading>(
     reader: &S,
     cells: &[usize],
@@ -308,6 +307,13 @@ fn two_group_rank_stats<S: SingleCellReading>(
         for block in cells.chunks(batch) {
             let csr = reader.read_cells_sparse::<u32>(block, &DataLayerReturn::Norm)?;
             let norm = csr.data_2.as_deref().expect("norm layer requested");
+            // the packed entry keeps the group in the sign bit
+            if !norm.par_iter().all(|&v| v >= 0.0) {
+                return Err(CoreErrors::InvalidArgument(
+                    "the two-group Wilcoxon needs non-negative normalised values".into(),
+                )
+                .into());
+            }
 
             split_by_offsets(&mut flat, &piece_flat)
                 .into_par_iter()
@@ -884,6 +890,8 @@ pub(crate) fn build_group_layout(
 /// * `keep` - Gene filter on the gathered counts, before the sort.
 /// * `per_gene` - Reduction of a kept gene's swept statistics.
 /// * `consume` - Sink for `(gene index, reduction)`, in gene order.
+/// * `batch_nnz` - Non-zeros per batch before the per-thread floor,
+///   [SCAN_GENE_BATCH_NNZ] outside tests.
 /// * `verbosity` - Prints decile progress over the scanned genes at normal
 ///   verbosity or above.
 ///
@@ -896,6 +904,7 @@ fn scan_genes_by_group<S, T, K, F, C>(
     keep: K,
     per_gene: F,
     mut consume: C,
+    batch_nnz: usize,
     verbosity: Verbosity,
 ) -> Result<Vec<bool>, ScErrors>
 where
@@ -917,7 +926,7 @@ where
     let width = rayon::current_num_threads() * SCAN_GENES_PER_THREAD;
     let mut densest = gene_nnz.clone();
     densest.sort_unstable_by(|a, b| b.cmp(a));
-    let budget = SCAN_GENE_BATCH_NNZ.max(densest.iter().take(width).sum());
+    let budget = batch_nnz.max(densest.iter().take(width).sum());
 
     for (g0, g1) in plan_nnz_ranges(&gene_nnz, Some(budget)) {
         if g0 == g1 {
@@ -974,8 +983,8 @@ type RestRow = (f32, f32, f32, f32, f64);
 /// cells pooled, in one pass over the gene store. U is additive over disjoint
 /// groups, so every one-vs-rest statistic falls out of the pairwise sweep of
 /// [GeneGroupStats], against the pooled tie structure of all grouped cells.
-/// Peak memory is one gene batch, see [SCAN_GENE_BATCH_NNZ] and
-/// [SCAN_GENES_PER_THREAD].
+/// Peak memory is one gene batch, see `SCAN_GENE_BATCH_NNZ` and
+/// `SCAN_GENES_PER_THREAD`.
 ///
 /// Each arm filters on its own: a gene is tested for group `g` if it clears
 /// `min_proportion` in `g` or in the rest, and the FDR is over that arm's
@@ -1074,6 +1083,7 @@ pub fn calculate_dge_one_vs_rest_mann_whitney<S: SingleCellReading>(
                 }
             }
         },
+        SCAN_GENE_BATCH_NNZ,
         verbosity,
     )?;
 
@@ -1107,8 +1117,8 @@ pub fn calculate_dge_one_vs_rest_mann_whitney<S: SingleCellReading>(
 ///
 /// Every reference arm comes out of one pass over the gene store: one sort per
 /// gene gives all pairwise U statistics and tie terms, see [GeneGroupStats].
-/// Peak memory is one gene batch (see [SCAN_GENE_BATCH_NNZ] and
-/// [SCAN_GENES_PER_THREAD]) plus the results.
+/// Peak memory is one gene batch (see `SCAN_GENE_BATCH_NNZ` and
+/// `SCAN_GENES_PER_THREAD`) plus the results.
 ///
 /// Genes are filtered once, globally: a gene is kept if it clears
 /// `min_proportion` in any group. Since the rivals of every reference are all
@@ -1213,6 +1223,7 @@ pub fn calculate_dge_one_vs_many_auroc<S: SingleCellReading>(
                 z_scores[arm][comparison].push(z);
             }
         },
+        SCAN_GENE_BATCH_NNZ,
         verbosity,
     )?;
 
@@ -1369,8 +1380,7 @@ pub struct AucellParams {
     /// set, so standardising the row removes it exactly.
     pub standardise: bool,
     /// Weight of the negative half of a signed signature in the delta score,
-    /// see [signed_delta]. Only read by [calculate_aucell_signed] and its meta
-    /// cell twin.
+    /// see [signed_delta]. Only read by [calculate_aucell_signed].
     pub w_neg: f32,
 }
 
@@ -1742,6 +1752,7 @@ pub fn calculate_aucell<S: SingleCellReading>(
 
     let start_read = Instant::now();
     let no_genes = reader.dims().total_genes;
+    check_gene_indices(gene_sets.iter().flatten(), no_genes)?;
     let cell_chunks: Vec<CsrCellChunk> = reader.read_cells_parallel(cells_to_keep)?;
     let total_cells = cell_chunks.len();
     let end_read = start_read.elapsed();
@@ -1812,6 +1823,7 @@ pub fn calculate_aucell_streaming<S: SingleCellReading>(
     const CHUNK_SIZE: usize = 50000;
 
     let no_genes = reader.dims().total_genes;
+    check_gene_indices(gene_sets.iter().flatten(), no_genes)?;
     let total_chunks = cells_to_keep.len().div_ceil(CHUNK_SIZE);
     let max_rank = resolve_max_rank(params.max_rank, no_genes);
     let mut all_results: Vec<Vec<f32>> =
@@ -2560,6 +2572,39 @@ mod tests {
                 assert_relative_eq!(*a, *b, epsilon = 1e-6);
             }
         }
+    }
+
+    /// The gene scan hands on the same genes, statistics and mask whether it
+    /// reads the store in one batch or in batches of two genes.
+    #[test]
+    fn test_scan_genes_batch_invariant() {
+        let cells = NamedTempFile::with_suffix(".bin").unwrap().into_temp_path();
+        let genes = NamedTempFile::with_suffix(".bin").unwrap().into_temp_path();
+        let (_, reader) = readers_for(&cells, &genes, &one_vs_many_counts());
+        let layout = build_group_layout(&three_groups(), reader.dims().total_cells).unwrap();
+
+        let scan = |batch_nnz: usize| {
+            let mut out = Vec::new();
+            let mask = scan_genes_by_group(
+                &reader,
+                &layout,
+                |s| s.nnz[0] > 0,
+                |s| (s.nnz.clone(), s.sum.clone(), s.u_rest(0)),
+                |gene, row| out.push((gene, row)),
+                batch_nnz,
+                Verbosity::Quiet,
+            )
+            .unwrap();
+            (mask, out)
+        };
+        // one thread, so the floor is the two densest genes per batch
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (one, many) = pool.install(|| (scan(usize::MAX), scan(1)));
+        assert!(one.0.iter().any(|&k| !k));
+        assert_eq!(one, many);
     }
 
     /// The streamed two-group statistics do not depend on the cell batch, and

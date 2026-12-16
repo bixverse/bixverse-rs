@@ -1,7 +1,5 @@
 //! Helpers for fast ranking of expression for differential gene expression or
-//! or AUCell type analyses.
-
-use rayon::prelude::*;
+//! AUCell type analyses.
 
 ////////////
 // Consts //
@@ -14,52 +12,9 @@ pub const NO_GROUP: u16 = u16::MAX;
 // Single cells //
 //////////////////
 
-/// Rank a slice of non-negative `f32` values by their bit patterns
-///
-/// ### Params
-///
-/// * `vec` - The values
-///
-/// ### Returns
-///
-/// The ranked values as an f32 vector.
-fn rank_nonneg_f32(vec: &[f32]) -> Vec<f32> {
-    let n = vec.len();
-    if n == 0 {
-        return Vec::new();
-    }
-
-    // f32 bit pattern is monotonic in value for non-negative finite values
-    // (IEEE 754 sign-magnitude). Normalised counts are >= 0, so sorting by
-    // raw u32 bits matches sorting by value, with a cheaper integer compare.
-    let mut indexed: Vec<(u32, usize)> = vec
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (v.to_bits(), i))
-        .collect();
-
-    indexed.sort_unstable_by_key(|&(bits, _)| bits);
-
-    let mut ranks: Vec<f32> = vec![0.0; n];
-    let mut i = 0;
-    while i < n {
-        let current = indexed[i].0;
-        let start = i;
-        while i < n && indexed[i].0 == current {
-            i += 1;
-        }
-        let avg_rank = (start + i + 1) as f32 / 2.0;
-        for j in start..i {
-            ranks[indexed[j].1] = avg_rank;
-        }
-    }
-    ranks
-}
-
 /// Rank one cell's expression into a reused dense buffer
 ///
-/// Same ascending midranks as the `rank_within_rows` branch of
-/// [fast_csr_ranking]: implicit zeros share one midrank and the stored values
+/// Ascending midranks: implicit zeros share one midrank and the stored values
 /// are ranked above them.
 ///
 /// ### Params
@@ -133,6 +88,7 @@ pub(crate) fn rank_cell_into(
 /// ### Returns
 ///
 /// `(flat, offsets)`, where column `j` is `flat[offsets[j]..offsets[j + 1]]`
+#[cfg(test)]
 fn bucket_by_column<V: Copy + Default>(
     row_ptr: &[usize],
     col_indices: &[u32],
@@ -183,110 +139,6 @@ pub(crate) fn split_by_offsets<'a, V>(flat: &'a mut [V], offsets: &[usize]) -> V
     out
 }
 
-/// Fast ranking of CSR-type data for single cell
-///
-/// The function takes in CSR-style data (rows = cells, columns = genes) and
-/// generates ranked versions of the data.
-///
-/// ### Params
-///
-/// * `row_ptr` - The row pointer in the given CSR data
-/// * `col_indices` - The col indices of the data
-/// * `data` - The normalised count data which to rank
-/// * `nrow` - Number of rows (cells)
-/// * `ncol` - Number of columns (genes)
-/// * `rank_within_rows` - This boolean controls if the ranking happens within
-///   cells (for example for AUCell) or across genes (for example for DGE).
-///
-/// ### Return
-///
-/// A `Vec<Vec<f32>>` that pending the rank_within_rows represents the ranks
-/// across genes or across cells.
-pub fn fast_csr_ranking(
-    row_ptr: &[usize],
-    col_indices: &[u32],
-    data: &[f32],
-    nrow: usize,
-    ncol: usize,
-    rank_within_rows: bool,
-) -> Vec<Vec<f32>> {
-    if rank_within_rows {
-        // Rank genes within each cell
-        // This is what we are interested in for AUCell type approaches
-        (0..nrow)
-            .into_par_iter()
-            .map(|row_idx| {
-                let start = row_ptr[row_idx];
-                let end = row_ptr[row_idx + 1];
-                let num_nonzeros = end - start;
-                let num_zeros = ncol - num_nonzeros;
-
-                if num_nonzeros == 0 {
-                    let zero_rank = (1.0 + ncol as f32) / 2.0;
-                    return vec![zero_rank; ncol];
-                }
-
-                if num_zeros == 0 {
-                    let row_data = &data[start..end];
-                    return rank_nonneg_f32(row_data);
-                }
-
-                let row_data = &data[start..end];
-                let row_cols = &col_indices[start..end];
-                let nonzero_ranks = rank_nonneg_f32(row_data);
-                let zero_rank = (1.0 + num_zeros as f32) / 2.0;
-                let mut result = vec![zero_rank; ncol];
-
-                for (i, &col) in row_cols.iter().enumerate() {
-                    result[col as usize] = nonzero_ranks[i] + num_zeros as f32;
-                }
-
-                result
-            })
-            .collect()
-    } else {
-        // Rank cells within each gene - build gene-to-cells mapping first
-        // Counting pass sizes every gene, then one fill pass (raw bits for the sort)
-        let (mut flat, offsets) = bucket_by_column(row_ptr, col_indices, nrow, ncol, |i, row| {
-            (data[i].to_bits(), row)
-        });
-
-        // Rank each gene in parallel
-        split_by_offsets(&mut flat, &offsets)
-            .into_par_iter()
-            .map(|values| {
-                let num_nonzeros = values.len();
-                let num_zeros = nrow - num_nonzeros;
-
-                if num_nonzeros == 0 {
-                    let zero_rank = (1.0 + nrow as f32) / 2.0;
-                    return vec![zero_rank; nrow];
-                }
-
-                values.sort_unstable_by_key(|&(bits, _)| bits);
-
-                let zero_rank = (1.0 + num_zeros as f32) / 2.0;
-                let mut result = vec![zero_rank; nrow];
-
-                let mut i = 0;
-                while i < num_nonzeros {
-                    let start_idx = i;
-                    let current_value = values[i].0;
-                    while i < num_nonzeros && values[i].0 == current_value {
-                        i += 1;
-                    }
-                    let avg_rank = (start_idx + i + 1 + 2 * num_zeros) as f32 / 2.0;
-                    for j in start_idx..i {
-                        result[values[j].1] = avg_rank;
-                    }
-                }
-
-                result
-            })
-            .collect()
-    }
-}
-
 /// Tie-correction contribution of a single tie group.
 ///
 /// `t^3 - t`, which is zero for `t <= 1`, so the caller never needs to branch.
@@ -315,7 +167,7 @@ pub(crate) const GRP1_BIT: u32 = 1 << 31;
 ///
 /// ### Params
 ///
-/// * `value` - The normalised value, non-negative
+/// * `value` - The normalised value, non-negative (`-0.0` is taken as `0.0`)
 /// * `grp1` - Whether the cell is in group 1
 ///
 /// ### Returns
@@ -323,13 +175,14 @@ pub(crate) const GRP1_BIT: u32 = 1 << 31;
 /// The packed entry, see [GRP1_BIT].
 #[inline(always)]
 pub(crate) fn pack_two_group(value: f32, grp1: bool) -> u32 {
-    debug_assert!(value.to_bits() & GRP1_BIT == 0, "negative normalised value");
-    value.to_bits() | if grp1 { GRP1_BIT } else { 0 }
+    let bits = (value + 0.0).to_bits();
+    debug_assert!(bits & GRP1_BIT == 0, "negative normalised value");
+    bits | if grp1 { GRP1_BIT } else { 0 }
 }
 
 /// Rank sum of group 1 and the tie term of one gene from its packed entries.
 ///
-/// Same midranks as [fast_csr_ranking] with `rank_within_rows = false`,
+/// Midranks over all cells of the gene, the implicit zeros one tie group,
 /// reduced on the fly. The order of `entries` on input does not matter.
 ///
 /// ### Params
@@ -379,10 +232,9 @@ pub(crate) fn rank_sum_two_groups(entries: &mut [u32], n_grp1: usize, nrow: usiz
 /// Per-gene rank-sum statistics for two groups of cells, fused into the scan
 ///
 /// Group 1 occupies rows `0..n_grp1` of the CSR data and group 2 the remainder,
-/// so the caller concatenates the two groups in that order. Computes the same
-/// midranks as [fast_csr_ranking] with `rank_within_rows = false`, but reduces
-/// them to a rank sum and a tie term per gene (see [rank_sum_two_groups])
-/// instead of materialising the `n_genes x n_cells` rank matrix. The transient
+/// so the caller concatenates the two groups in that order. Reduces each gene's
+/// midranks to a rank sum and a tie term (see `rank_sum_two_groups`). Test-only:
+/// the reference the gene-wise scans are checked against. The transient
 /// is one packed `u32` per stored value next to the CSR.
 ///
 /// Both accumulators are `f64`. The rank sum reaches ~2.5e9 at 50k cells,
@@ -401,7 +253,8 @@ pub(crate) fn rank_sum_two_groups(entries: &mut [u32], n_grp1: usize, nrow: usiz
 ///
 /// One `(rank_sum_grp1, tie_term)` per gene, where `tie_term` is `sum(t^3 - t)`
 /// over the gene's tie groups, including the block of implicit zeros.
-pub fn csr_rank_sum_stats_two_groups(
+#[cfg(test)]
+pub(crate) fn csr_rank_sum_stats_two_groups(
     row_ptr: &[usize],
     col_indices: &[u32],
     data: &[f32],
@@ -412,6 +265,8 @@ pub fn csr_rank_sum_stats_two_groups(
     let (mut flat, offsets) = bucket_by_column(row_ptr, col_indices, nrow, ncol, |i, row| {
         pack_two_group(data[i], row < n_grp1)
     });
+
+    use rayon::prelude::*;
 
     split_by_offsets(&mut flat, &offsets)
         .into_par_iter()
@@ -674,83 +529,10 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
 
-    /// A row with no stored entries ranks as one tie across the full gene width.
-    #[test]
-    fn test_all_zeros_row() {
-        let row_ptr = vec![0, 0, 3];
-        let col_indices = vec![0, 1, 2];
-        let data = vec![1.0, 2.0, 3.0];
-
-        let result = fast_csr_ranking(&row_ptr, &col_indices, &data, 2, 3, true);
-
-        assert_eq!(result[0], vec![2.0, 2.0, 2.0]);
-        assert_eq!(result[1], vec![1.0, 2.0, 3.0]);
-    }
-
-    /// Implicit zeros share the average of the ranks they span; stored values rank above.
-    #[test]
-    fn test_multiple_tied_zeros() {
-        let row_ptr = vec![0, 2];
-        let col_indices = vec![0, 3];
-        let data = vec![1.0, 2.0];
-
-        let result = fast_csr_ranking(&row_ptr, &col_indices, &data, 1, 4, true);
-
-        let expected = [3.0, 1.5, 1.5, 4.0];
-        let actual = &result[0];
-
-        for (a, e) in actual.iter().zip(expected.iter()) {
-            assert!((a - e).abs() < 0.01, "Expected {}, got {}", e, a);
-        }
-    }
-
-    /// `rank_within_rows` switches between ranking genes inside a cell and cells inside a gene.
-    #[test]
-    fn test_row_vs_column_ranking() {
-        let row_ptr = vec![0, 3, 4];
-        let col_indices = vec![0, 1, 2, 0];
-        let data = vec![1.0, 2.0, 5.0, 3.0];
-
-        let row_result = fast_csr_ranking(&row_ptr, &col_indices, &data, 2, 3, true);
-        let col_result = fast_csr_ranking(&row_ptr, &col_indices, &data, 2, 3, false);
-
-        assert_eq!(row_result.len(), 2);
-        assert_eq!(row_result[0], vec![1.0, 2.0, 3.0]);
-        assert_eq!(row_result[1], vec![3.0, 1.5, 1.5]);
-
-        assert_eq!(col_result.len(), 3);
-        assert_eq!(col_result[0], vec![1.0, 2.0]);
-        assert_eq!(col_result[1], vec![2.0, 1.0]);
-        assert_eq!(col_result[2], vec![2.0, 1.0]);
-    }
-
-    /// Ties between stored values within a column also get the averaged rank.
-    #[test]
-    fn test_column_ranking_with_ties() {
-        let row_ptr = vec![0, 2, 3, 4];
-        let col_indices = vec![0, 1, 1, 0];
-        let data = vec![2.0, 1.0, 1.0, 2.0];
-
-        let result = fast_csr_ranking(&row_ptr, &col_indices, &data, 3, 2, false);
-
-        let gene0_actual = &result[0];
-        let gene1_actual = &result[1];
-
-        assert!((gene0_actual[0] - 2.5).abs() < 0.01);
-        assert!((gene0_actual[1] - 1.0).abs() < 0.01);
-        assert!((gene0_actual[2] - 2.5).abs() < 0.01);
-
-        assert!((gene1_actual[0] - 2.5).abs() < 0.01);
-        assert!((gene1_actual[1] - 2.5).abs() < 0.01);
-        assert!((gene1_actual[2] - 1.0).abs() < 0.01);
-    }
-
-    /// The fused rank-sum kernel must agree with summing the group 1 slice of
-    /// the materialised ranking, which is pinned separately above.
     #[test]
     fn test_rank_sum_stats_matches_materialised() {
-        // Anchor test: the fused kernel must agree with summing the group 1
-        // slice of the already-tested materialised ranking.
+        // Anchor test: the fused kernel must agree with brute-force midranks
+        // and tie groups over the dense columns.
         // Matrix (6 cells x 4 genes), first 3 cells are group 1:
         // [2.0, 0.0, 1.0, 0.0]
         // [0.0, 3.0, 1.0, 0.0]
@@ -765,13 +547,33 @@ mod tests {
         let n_grp1 = 3;
         let (nrow, ncol) = (6, 4);
 
-        let ranks = fast_csr_ranking(&row_ptr, &col_indices, &data, nrow, ncol, false);
         let stats =
             csr_rank_sum_stats_two_groups(&row_ptr, &col_indices, &data, n_grp1, nrow, ncol);
 
+        let mut dense = vec![[0.0_f32; 4]; nrow];
+        for row in 0..nrow {
+            for i in row_ptr[row]..row_ptr[row + 1] {
+                dense[row][col_indices[i] as usize] = data[i];
+            }
+        }
         for gene in 0..ncol {
-            let expected: f64 = ranks[gene][..n_grp1].iter().map(|&r| r as f64).sum();
-            assert_relative_eq!(stats[gene].0, expected, epsilon = 1e-9);
+            let column: Vec<f32> = dense.iter().map(|r| r[gene]).collect();
+            let midrank = |x: f32| {
+                let below = column.iter().filter(|&&y| y < x).count() as f64;
+                let tied = column.iter().filter(|&&y| y == x).count() as f64;
+                below + (tied + 1.0) / 2.0
+            };
+            let rank_sum: f64 = column[..n_grp1].iter().map(|&x| midrank(x)).sum();
+            let mut tie = 0.0;
+            for (i, &x) in column.iter().enumerate() {
+                if column[..i].contains(&x) {
+                    continue;
+                }
+                let t = column.iter().filter(|&&y| y == x).count() as f64;
+                tie += t * t * t - t;
+            }
+            assert_relative_eq!(stats[gene].0, rank_sum, epsilon = 1e-9);
+            assert_relative_eq!(stats[gene].1, tie, epsilon = 1e-9);
         }
 
         // Gene 3 is empty, so all six cells share one tie group

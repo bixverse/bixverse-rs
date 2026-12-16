@@ -4,7 +4,7 @@
 //! committed fixtures, so there is nothing to gain from repeating that here.
 //! What this file pins is everything the crate does around the call: the
 //! subject reordering, the sparse concatenation, the gene batching and the
-//! metacell shim. Every assertion is against
+//! in-memory path. Every assertion is against
 //! [`edge_rs::sc::nebula::nebula`] run on the same data laid out by hand, and
 //! every one of them is exact rather than approximate, because the adapter is
 //! supposed to change nothing.

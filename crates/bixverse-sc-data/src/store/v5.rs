@@ -54,7 +54,7 @@
 //! Evolving the format without a v6:
 //!
 //! * a header field or section that changes what a read returns sets an
-//!   `incompat` bit or is a section flagged [`SECTION_REQUIRED`]: older builds
+//!   `incompat` bit or is a section flagged `SECTION_REQUIRED`: older builds
 //!   refuse the file;
 //! * one that older builds may read past but must not carry through a rewrite
 //!   (it would go stale) sets a `ro_compat` bit: they read, but refuse every
@@ -62,7 +62,7 @@
 //! * anything else is a `compat` bit or an unflagged section. Rewrites patch
 //!   only the header fields they know on the raw bytes and carry unknown
 //!   sections over, so neither is lost. A section derived from data a rewrite
-//!   may change is flagged [`SECTION_DERIVED`] and dropped by builds that do
+//!   may change is flagged `SECTION_DERIVED` and dropped by builds that do
 //!   not know it;
 //! * a change inside a chunk needs an `incompat` bit: the chunk header refuses
 //!   unknown flags and non-zero reserved bytes, but cannot tell an old reader
@@ -222,7 +222,7 @@ pub fn parse_feature_kind(s: &str) -> Option<FeatureKind> {
 ///
 /// Both derived kinds are `ln1p(x / lib * target * w_f)`: log-CPM has
 /// `w_f = 1`, TF-IDF has `w_f` the inverse document frequency of feature `f`
-/// from the [`SectionKind::Idf`] section and `target` the scale factor. That
+/// from the `SectionKind::Idf` section and `target` the scale factor. That
 /// is TF-IDF method 1 of Signac (`RunTFIDF`) and muon's default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NormKind {

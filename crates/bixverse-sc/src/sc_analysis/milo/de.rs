@@ -2,17 +2,15 @@
 
 use std::{cmp::Reverse, collections::BinaryHeap};
 
-use bixverse_methods::methods::dge_bulk::{
-    EdgeRQlParams, run_edger_ql_with_filter_after_estimate_disp,
-};
+use bixverse_methods::methods::dge_bulk::{EdgeRQlParams, run_edger_ql_with_filter};
 use edge_rs::{
     core::filtering::FilterParams, errors::EdgeErrors, glm::test::Tested,
     utils::design::matrix_rank,
 };
 use rustc_hash::FxHashMap;
 
+use super::da::check_nhood_coo;
 use super::{MiloNhoodGraph, MiloRNhoods, build_nhood_graph, spatial_fdr};
-use crate::sc_analysis::milo::da::check_nhood_coo;
 use crate::{
     mc_generation::cell_aggregation_utils::{PseudoBulk, get_pseudo_bulked_counts_dense},
     prelude::*,
@@ -70,19 +68,6 @@ impl Default for MiloDeParams {
 }
 
 /// Design matrix and tested coefficient for differential expression.
-///
-/// `design`, `n_coef` and `tested` travel together through the DE entry
-/// points, so they are grouped here to avoid repeated argument triples.
-///
-/// ### Params
-///
-/// * `design` - Row-major design matrix, `n_samples * n_coef`
-/// * `n_coef` - Number of design columns
-/// * `tested` - Coefficient or contrast to test
-///
-/// ### Returns
-///
-/// A new [DeDesign].
 #[derive(Clone, Debug)]
 pub struct DeDesign {
     /// Row-major design matrix, `n_samples * n_coef`.
@@ -160,7 +145,7 @@ pub struct MiloDeNhood {
 /// ### Params
 ///
 /// * `reader` - Cell-major raw-count view in membership order
-/// * `genes` - Unique gene indices defining the normalization library
+/// * `genes` - Unique gene indices defining the normalisation library
 /// * `nhoods` - Cell-to-neighbourhood membership
 /// * `selected` - Neighbourhood indices to test, or `None` for all
 /// * `sample_ids` - Design row index for each cell
@@ -170,7 +155,6 @@ pub struct MiloDeNhood {
 /// ### Returns
 ///
 /// One result per selected neighbourhood, in selection order, including skipped fits.
-#[allow(clippy::too_many_arguments)]
 pub fn de_nhoods<S: SingleCellReading>(
     reader: &S,
     genes: &[usize],
@@ -187,7 +171,6 @@ pub fn de_nhoods<S: SingleCellReading>(
     let n_coef = design.n_coef;
     let tested = &design.tested;
 
-    // Cell axis
     if dims.total_cells != nhoods.n_cells {
         return Err(ScErrors::MiloNhoodCellAxisMismatch {
             nhood_n_cells: nhoods.n_cells,
@@ -204,7 +187,6 @@ pub fn de_nhoods<S: SingleCellReading>(
         });
     }
 
-    // Gene selection
     if genes.is_empty() {
         return Err(ScErrors::MiloInvalidGeneSelection {
             reason: "no genes supplied".into(),
@@ -223,7 +205,6 @@ pub fn de_nhoods<S: SingleCellReading>(
         });
     }
 
-    // Design
     if n_coef < 2 {
         return Err(ScErrors::MiloInvalidDesign {
             reason: format!("n_coef is {n_coef}, needs at least 2"),
@@ -243,7 +224,6 @@ pub fn de_nhoods<S: SingleCellReading>(
         });
     }
 
-    // Contrast / coefficient
     let valid_test = match tested {
         Tested::Coef(coef) => coef.len() == 1 && coef[0] < n_coef,
         Tested::Contrast {
@@ -262,7 +242,6 @@ pub fn de_nhoods<S: SingleCellReading>(
         });
     }
 
-    // Parameters
     if params.min_cells_per_sample == 0 {
         return Err(ScErrors::MiloInvalidParameter {
             reason: "min_cells_per_sample must be at least 1".into(),
@@ -447,7 +426,7 @@ fn fit_neighbourhood<S: SingleCellReading>(
         filter: params.edger.filter && params.min_count > 0.0,
         ..params.edger
     };
-    let fit = match run_edger_ql_with_filter_after_estimate_disp(
+    let fit = match run_edger_ql_with_filter(
         &counts,
         genes.len(),
         n_samples,
@@ -456,6 +435,7 @@ fn fit_neighbourhood<S: SingleCellReading>(
         &design.tested,
         &edger,
         Some((&samples, filter)),
+        true,
     ) {
         Ok(fit) => fit,
         Err(MethodsErrors::EdgeRsError(EdgeErrors::NoGenesAfterFiltering { .. })) => {
@@ -598,6 +578,90 @@ mod tests {
         }
     }
 
+    /// The skip outcomes of one fit: aliased design columns, a sample with no
+    /// expression in the genes, no gene through the filter and too few
+    /// samples.
+    #[test]
+    fn milode_fit_reports_skip_status() {
+        use bixverse_sc_data::store::in_memory::{InMemoryCounts, NormLayer};
+        use edge_rs::glm::test::Tested;
+
+        // 8 cells, 2 per sample, 3 genes; sample 3 has no counts in gene 0
+        let dense: [[u32; 3]; 8] = [
+            [5, 3, 0],
+            [7, 2, 1],
+            [6, 4, 0],
+            [9, 1, 2],
+            [4, 5, 1],
+            [8, 3, 0],
+            [0, 6, 2],
+            [0, 2, 3],
+        ];
+        let (mut data, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0usize]);
+        for row in &dense {
+            for (g, &v) in row.iter().enumerate().filter(|(_, v)| **v > 0) {
+                data.push(v);
+                indices.push(g as u32);
+            }
+            indptr.push(data.len());
+        }
+        let store = InMemoryCounts::new(
+            &data,
+            &indices,
+            indptr,
+            true,
+            (8, 3),
+            NormLayer::Derived { target_size: 1e4 },
+            None,
+        )
+        .unwrap();
+        let reader = store.cells();
+        let buckets = || {
+            (0..4)
+                .map(|s| (s, vec![2 * s, 2 * s + 1]))
+                .collect::<Vec<_>>()
+        };
+        let de = |design: Vec<f64>| DeDesign {
+            design,
+            n_coef: 2,
+            tested: Tested::Coef(vec![1]),
+        };
+        let fit_with = |genes: &[usize], design: &DeDesign, params: &MiloDeParams| {
+            let mut out = Vec::new();
+            fit_neighbourhood(&reader, genes, buckets(), design, params, &mut out).unwrap()
+        };
+        let fit =
+            |genes: &[usize], design: &DeDesign| fit_with(genes, design, &MiloDeParams::default());
+        let group = de(vec![1., 0., 1., 0., 1., 1., 1., 1.]);
+        let aliased = de(vec![1., 1., 1., 1., 1., 1., 1., 1.]);
+
+        assert_eq!(fit(&[0, 1], &aliased), MiloDeStatus::RankDeficient);
+        assert_eq!(fit(&[0], &group), MiloDeStatus::ZeroLibrary);
+        assert_eq!(
+            fit_with(&[0, 1, 2], &group, &MiloDeParams::new(3, 1e6)),
+            MiloDeStatus::NoGenes
+        );
+        assert_eq!(fit(&[0, 1, 2], &group), MiloDeStatus::Tested);
+        let empty = vec![vec![0, 1], vec![2, 3]];
+        let mut out = Vec::new();
+        assert_eq!(
+            fit_neighbourhood(
+                &reader,
+                &[2],
+                empty
+                    .into_iter()
+                    .enumerate()
+                    .map(|(s, c)| (s * 2, c))
+                    .collect(),
+                &de(vec![1., 0., 1., 0., 1., 1., 1., 1.]),
+                &MiloDeParams::default(),
+                &mut out,
+            )
+            .unwrap(),
+            MiloDeStatus::InsufficientSamples
+        );
+    }
+
     #[test]
     fn milode_preserves_pairs_and_neighbourhood_status() {
         use bixverse_sc_data::store::in_memory::{InMemoryCounts, NormLayer};
@@ -724,10 +788,11 @@ mod tests {
         use bixverse_sc_data::store::in_memory::{InMemoryCounts, NormLayer};
         use edge_rs::glm::test::Tested;
 
-        // MarioniLab/miloDE@8e3c91fe961797eaef76f4a395977e8ba11150dd;
-        // R 4.6.2, edgeR 4.10.7. Follows de_test_single_neighbourhood():
-        // sample pseudobulks, filterByExpr, TMM, estimateDisp, robust glmQLFit,
-        // glmQLFTest and BH. edgeR's default legacy setting is false.
+        // Generated by dev/gen_milode_fixtures.R against miloDE at
+        // MarioniLab/miloDE@8e3c91fe961797eaef76f4a395977e8ba11150dd, edgeR 4.10.7,
+        // R 4.6.1. Follows de_test_single_neighbourhood(): sample pseudobulks,
+        // filterByExpr, TMM, estimateDisp, robust glmQLFit, glmQLFTest and BH.
+        // edgeR's default legacy setting is false.
         const SAMPLES: usize = 6;
         const CELLS_PER_SAMPLE: usize = 4;
         const N_CELLS: usize = SAMPLES * CELLS_PER_SAMPLE;
@@ -837,62 +902,62 @@ mod tests {
         let expected: [[[f64; 5]; 4]; 2] = [
             [
                 [
-                    1.01160656316015,
-                    21.1967635371168,
-                    2.93341803475914e-4,
-                    5.8668360695183e-4,
-                    2.93341803475914e-4,
+                    1.01160654231011,
+                    21.1967626719601,
+                    0.000293341860206168,
+                    0.000586683720412335,
+                    0.000293341860206168,
                 ],
                 [
-                    -1.61434785439577,
-                    55.7973422318979,
-                    1.3342854956276e-6,
-                    5.3371419825105e-6,
-                    2.89095190719321e-6,
+                    -1.61434786375886,
+                    55.7973436074717,
+                    1.33428528794298e-06,
+                    5.33714115177191e-06,
+                    2.89095145720979e-06,
                 ],
                 [
-                    -0.30167858674704,
-                    1.76055041503971,
-                    2.0318195095531e-1,
-                    2.7090926794041e-1,
-                    2.26101775967178e-1,
+                    -0.301678595413245,
+                    1.76055054426551,
+                    0.203181935204825,
+                    0.270909246939766,
+                    0.226101762117462,
                 ],
                 [
-                    -0.13246732033482,
-                    9.3707052097306e-2,
-                    7.63463506775324e-1,
-                    7.63463506775324e-1,
-                    7.63463506775324e-1,
+                    -0.132467310813047,
+                    0.0937070403876504,
+                    0.763463521071823,
+                    0.763463521071823,
+                    0.763463521071823,
                 ],
             ],
             [
                 [
-                    1.56758884659730,
-                    51.1780722646873,
-                    2.2910629964234e-6,
-                    9.1642519856937e-6,
-                    4.25483127907206e-6,
+                    1.5675888686517,
+                    51.1780729059497,
+                    2.29106281851022e-06,
+                    9.16425127404087e-06,
+                    4.25483094866183e-06,
                 ],
                 [
-                    -1.10961676910272,
-                    25.5567997371604,
-                    1.1705919567323e-4,
-                    2.3411839134646e-4,
-                    1.1705919567323e-4,
+                    -1.10961675992052,
+                    25.5567991943144,
+                    0.000117059208309361,
+                    0.000234118416618721,
+                    0.000117059208309361,
                 ],
                 [
-                    0.28357977529975,
-                    1.58499399289862,
-                    2.26101775967178e-1,
-                    3.0146903462290e-1,
-                    2.26101775967178e-1,
+                    0.283579787097187,
+                    1.58499409198527,
+                    0.226101762117462,
+                    0.301469016156616,
+                    0.226101762117462,
                 ],
                 [
-                    0.38418452053160,
-                    8.0894306483904e-1,
-                    3.8177004696560e-1,
-                    3.8177004696560e-1,
-                    7.09001515793261e-1,
+                    0.384184509533627,
+                    0.80894300908171,
+                    0.381770062975849,
+                    0.381770062975849,
+                    0.709001545526576,
                 ],
             ],
         ];

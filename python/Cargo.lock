@@ -1177,7 +1177,8 @@ dependencies = [
 [[package]]
 name = "cnv-sc-rs"
 version = "0.3.0"
-source = "git+https://github.com/bixverse/cnv-sc-rs?branch=feat-ann-search-rs-bump#9e231549dfde970bf4673d3c3ceab2d9d7a10486"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e2131127d4d9ce0a2c8f929700d39d34365b45a1943c539f1574cbb3575f230"
 dependencies = [
  "ann-search-rs",
  "bonsai-rs",
@@ -4445,7 +4446,7 @@ checksum = "aa0b9111761885449e894981fa8051dcf69e0bd114aecbd4bcdd830b6be4ed92"
 dependencies = [
  "libc",
  "ndarray",
- "num-complex 0.4.6",
+ "num-complex 0.2.4",
  "num-integer",
  "num-traits",
  "pyo3",
@@ -5058,7 +5059,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

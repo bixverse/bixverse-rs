@@ -1613,8 +1613,8 @@ pub(crate) fn write_h5_cell_major_cells(
 
 /// Stream h5 CSR data directly to disk with batched reading
 ///
-/// Memory stays bounded by a few slices of [`H5_CSR_SLICE_CELLS`] cells, see
-/// [`write_h5_cell_major_cells`].
+/// Memory stays bounded by a few slices of `H5_CSR_SLICE_CELLS` cells, see
+/// `write_h5_cell_major_cells`.
 ///
 /// ### Params
 ///

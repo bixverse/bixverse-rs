@@ -3078,3 +3078,302 @@ mod tests {
         assert_eq!(bh_z_threshold(mixed.as_ref(), 1.5), -2.0);
     }
 }
+
+/// The driver end to end over [`InMemoryCounts`], the way meta cells run it.
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use approx::assert_relative_eq;
+    use faer::Mat;
+    use tempfile::{NamedTempFile, TempPath};
+
+    use bixverse_sc_data::store::{
+        chunk::{CscGeneChunk, CsrCellChunk, RawCounts},
+        in_memory::InMemoryCounts,
+        reader::ParallelSparseReader,
+        writer::CellGeneSparseWriter,
+    };
+
+    const N_CELLS: usize = 24;
+    const N_GENES: usize = 12;
+    const SIZE_FACTOR: f32 = 1e4;
+
+    /// Deterministic `dense[gene][cell]` counts in the hundreds, the meta cell
+    /// regime; every third gene is sparse.
+    fn synthetic_counts() -> Vec<Vec<u32>> {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut dense = vec![vec![0u32; N_CELLS]; N_GENES];
+        for (gene, row) in dense.iter_mut().enumerate() {
+            for value in row.iter_mut() {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let draw = (state >> 33) as u32;
+                *value = if gene % 3 == 0 && !draw.is_multiple_of(4) {
+                    0
+                } else {
+                    draw % 400 + 1
+                };
+            }
+        }
+        dense
+    }
+
+    /// Total counts per cell.
+    fn library_sizes(dense: &[Vec<u32>]) -> Vec<f32> {
+        (0..N_CELLS)
+            .map(|cell| dense.iter().map(|gene| gene[cell] as f32).sum())
+            .collect()
+    }
+
+    /// The counts as a `(cells, genes)` CSC matrix with both layers.
+    fn to_csc(dense: &[Vec<u32>]) -> CompressedSparseData2<u32, f32> {
+        let lib_sizes = library_sizes(dense);
+        let (mut data, mut data_2, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+        let mut indptr: Vec<u64> = vec![0];
+        for gene in dense {
+            for (cell, &value) in gene.iter().enumerate() {
+                if value > 0 {
+                    data.push(value);
+                    data_2.push((value as f32 / lib_sizes[cell] * SIZE_FACTOR).ln_1p());
+                    indices.push(cell as u32);
+                }
+            }
+            indptr.push(data.len() as u64);
+        }
+        CompressedSparseData2::new_csc(&data, &indices, &indptr, Some(&data_2), (N_CELLS, N_GENES))
+    }
+
+    /// Write the gene-major and cell-major stores of the disk reference.
+    fn write_stores(dense: &[Vec<u32>], genes: &TempPath, cells: &TempPath) {
+        let lib_sizes = library_sizes(dense);
+        let mut gene_writer = CellGeneSparseWriter::new(
+            genes.to_str().unwrap(),
+            false,
+            N_CELLS,
+            N_GENES,
+            SIZE_FACTOR,
+        )
+        .unwrap();
+        for (gene_idx, gene) in dense.iter().enumerate() {
+            let (mut raw, mut idx, mut norms) = (Vec::new(), Vec::new(), Vec::new());
+            for (cell, &value) in gene.iter().enumerate() {
+                if value > 0 {
+                    raw.push(value);
+                    idx.push(cell);
+                    norms.push((value as f32 / lib_sizes[cell] * SIZE_FACTOR).ln_1p());
+                }
+            }
+            gene_writer
+                .write_gene_chunk(CscGeneChunk::from_conversion(
+                    RawCounts::from_u32_auto(&raw),
+                    &norms,
+                    &idx,
+                    gene_idx,
+                    true,
+                ))
+                .unwrap();
+        }
+        gene_writer.finalise().unwrap();
+
+        let mut cell_writer =
+            CellGeneSparseWriter::new(cells.to_str().unwrap(), true, N_CELLS, N_GENES, SIZE_FACTOR)
+                .unwrap();
+        for cell in 0..N_CELLS {
+            let (mut raw, mut idx) = (Vec::new(), Vec::new());
+            for (gene_idx, gene) in dense.iter().enumerate() {
+                if gene[cell] > 0 {
+                    raw.push(gene[cell]);
+                    idx.push(gene_idx as u32);
+                }
+            }
+            cell_writer
+                .write_cell_chunk(CsrCellChunk::from_data(&raw, &idx, cell, SIZE_FACTOR, true))
+                .unwrap();
+        }
+        cell_writer.finalise().unwrap();
+    }
+
+    /// A ring over the cells: two reciprocal neighbours each, distances
+    /// ascending within a row.
+    fn ring_graph() -> (Vec<Vec<usize>>, Vec<Vec<f32>>) {
+        let neighbours = (0..N_CELLS)
+            .map(|i| vec![(i + 1) % N_CELLS, (i + N_CELLS - 1) % N_CELLS])
+            .collect();
+        let distances = (0..N_CELLS)
+            .map(|i| vec![0.5 + (i % 3) as f32 * 0.25, 1.25])
+            .collect();
+        (neighbours, distances)
+    }
+
+    /// Per-gene autocorrelation over the in-memory views, every cell and gene.
+    fn autocor(
+        matrix: &CompressedSparseData2<u32, f32>,
+        graph: &(Vec<Vec<usize>>, Vec<Vec<f32>>),
+        model: &str,
+        graph_params: HotSpotGraphParams,
+    ) -> HotSpotGeneRes {
+        let counts = InMemoryCounts::from_sparse(matrix, Some(SIZE_FACTOR)).unwrap();
+        let (g, c) = (counts.genes(), counts.cells());
+        let cells: Vec<usize> = (0..N_CELLS).collect();
+        let genes: Vec<usize> = (0..N_GENES).collect();
+        Hotspot::new(&g, &c, &cells, &graph.0, &graph.1, Some(graph_params))
+            .unwrap()
+            .compute_all_genes(&genes, model, true, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_in_memory_matches_the_disk_backed_path() {
+        let dense = synthetic_counts();
+        let matrix = to_csc(&dense);
+        let gene_store = NamedTempFile::with_suffix(".bin").unwrap().into_temp_path();
+        let cell_store = NamedTempFile::with_suffix(".bin").unwrap().into_temp_path();
+        write_stores(&dense, &gene_store, &cell_store);
+        let gene_reader = ParallelSparseReader::new(gene_store.to_str().unwrap()).unwrap();
+        let cell_reader = ParallelSparseReader::new(cell_store.to_str().unwrap()).unwrap();
+        let cells: Vec<usize> = (0..N_CELLS).collect();
+        let genes: Vec<usize> = (0..N_GENES).collect();
+        let graph = ring_graph();
+
+        for model in ["danb", "bernoulli", "normal"] {
+            for graph_params in [
+                HotSpotGraphParams::default(),
+                HotSpotGraphParams::new(true, 3.0),
+            ] {
+                let expected = Hotspot::new(
+                    &gene_reader,
+                    &cell_reader,
+                    &cells,
+                    &graph.0,
+                    &graph.1,
+                    Some(graph_params),
+                )
+                .unwrap()
+                .compute_all_genes(&genes, model, true, 0)
+                .unwrap();
+                let actual = autocor(&matrix, &graph, model, graph_params);
+                assert_eq!(actual.gene_idx, expected.gene_idx, "model {model}");
+                for i in 0..expected.gene_idx.len() {
+                    assert_relative_eq!(actual.c[i], expected.c[i], epsilon = 1e-5);
+                    assert_relative_eq!(actual.z[i], expected.z[i], epsilon = 1e-5);
+                    assert_relative_eq!(actual.fdr[i], expected.fdr[i], epsilon = 1e-5);
+                }
+            }
+        }
+
+        let graph_params = HotSpotGraphParams::new(true, 3.0);
+        let expected = Hotspot::new(
+            &gene_reader,
+            &cell_reader,
+            &cells,
+            &graph.0,
+            &graph.1,
+            Some(graph_params),
+        )
+        .unwrap()
+        .compute_gene_cor(&genes, "danb", 0)
+        .unwrap();
+        let counts = InMemoryCounts::from_sparse(&matrix, Some(SIZE_FACTOR)).unwrap();
+        let (g, c) = (counts.genes(), counts.cells());
+        let actual = Hotspot::new(&g, &c, &cells, &graph.0, &graph.1, Some(graph_params))
+            .unwrap()
+            .compute_gene_cor(&genes, "danb", 0)
+            .unwrap();
+        for i in 0..N_GENES {
+            for j in 0..N_GENES {
+                assert_relative_eq!(actual.cor[(i, j)], expected.cor[(i, j)], epsilon = 1e-5);
+                assert_relative_eq!(
+                    actual.z_scores[(i, j)],
+                    expected.z_scores[(i, j)],
+                    epsilon = 1e-5
+                );
+            }
+        }
+        let z = Mat::<f64>::from_fn(N_GENES, N_GENES, |i, j| actual.z_scores[(i, j)] as f64);
+        assert_eq!(hotspot_gene_clusters(z.as_ref(), 0.5, 2).len(), N_GENES);
+    }
+
+    #[test]
+    fn test_csr_input_matches_csc_input() {
+        let csc = to_csc(&synthetic_counts());
+        let csr = csc.transform();
+        let graph = ring_graph();
+        let from_csc = autocor(&csc, &graph, "danb", HotSpotGraphParams::default());
+        let from_csr = autocor(&csr, &graph, "danb", HotSpotGraphParams::default());
+        assert_eq!(from_csr.gene_idx, from_csc.gene_idx);
+        for (a, b) in from_csr.z.iter().zip(&from_csc.z) {
+            assert_relative_eq!(a, b, epsilon = 1e-5);
+        }
+    }
+
+    /// Scaling every count by a constant keeps the detection pattern and
+    /// shifts every `log10(depth)` equally, which the logistic intercept
+    /// absorbs, so the Bernoulli Z scores must not move.
+    #[test]
+    fn test_bernoulli_depends_only_on_detection() {
+        let dense = synthetic_counts();
+        // a power of two keeps the depths and their logs exact in f32
+        let scaled: Vec<Vec<u32>> = dense
+            .iter()
+            .map(|g| g.iter().map(|&v| v * 4).collect())
+            .collect();
+        let graph = ring_graph();
+        let gp = HotSpotGraphParams::default();
+        let base = autocor(&to_csc(&dense), &graph, "bernoulli", gp);
+        let scaled = autocor(&to_csc(&scaled), &graph, "bernoulli", gp);
+        assert_eq!(base.gene_idx, scaled.gene_idx);
+        // the logistic fit runs in f32 and `quantile_cut` nudges its last edge
+        // by an absolute 1e-6, so the binning is only shift-invariant up to
+        // rounding
+        for (a, b) in base.z.iter().zip(&scaled.z) {
+            assert_relative_eq!(a, b, max_relative = 1e-3);
+        }
+    }
+
+    #[test]
+    fn test_none_model_passes_values_through() {
+        let res = autocor(
+            &to_csc(&synthetic_counts()),
+            &ring_graph(),
+            "none",
+            HotSpotGraphParams::default(),
+        );
+        assert_eq!(res.gene_idx.len(), N_GENES);
+        assert!(res.z.iter().all(|z| z.is_finite()));
+    }
+
+    #[test]
+    fn test_all_zero_gene_is_kept_with_finite_z() {
+        let mut dense = synthetic_counts();
+        dense[4] = vec![0u32; N_CELLS];
+        let matrix = to_csc(&dense);
+        for model in ["danb", "bernoulli", "normal"] {
+            let res = autocor(&matrix, &ring_graph(), model, HotSpotGraphParams::default());
+            assert_eq!(res.gene_idx.len(), N_GENES, "{model} dropped a gene");
+            let slot = res.gene_idx.iter().position(|&g| g == 4).unwrap();
+            assert!(res.z[slot].is_finite(), "{model} gave a non-finite Z");
+        }
+    }
+
+    /// A kNN that kept the query point must not change the statistic:
+    /// `make_weights_non_redundant` zeroes the self loop.
+    #[test]
+    fn test_self_loops_do_not_change_the_statistic() {
+        let matrix = to_csc(&synthetic_counts());
+        let mut looped = ring_graph();
+        for (i, row) in looped.0.iter_mut().enumerate() {
+            row.insert(0, i);
+        }
+        for row in looped.1.iter_mut() {
+            row.insert(0, 0.0);
+        }
+        let gp = HotSpotGraphParams::default();
+        let with_loops = autocor(&matrix, &looped, "danb", gp);
+        let clean = autocor(&matrix, &ring_graph(), "danb", gp);
+        assert_eq!(with_loops.gene_idx, clean.gene_idx);
+        for (a, b) in with_loops.z.iter().zip(&clean.z) {
+            assert_relative_eq!(a, b, epsilon = 1e-6);
+        }
+    }
+}

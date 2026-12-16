@@ -8,7 +8,7 @@
 //! identity permutation, flagged and not stored, and a region is a contiguous
 //! feature range.
 //!
-//! Lives in a v5 tail section ([`SectionKind::IntervalIndex`]) and can be
+//! Lives in a v5 tail section (`SectionKind::IntervalIndex`) and can be
 //! attached to a finished store, since gene coordinates arrive from a GTF
 //! after ingest. Section layout (little endian):
 //!

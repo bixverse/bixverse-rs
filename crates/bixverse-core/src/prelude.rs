@@ -71,7 +71,7 @@ pub fn nested_verbosity(verbose: usize) -> Verbosity {
 /// Prints a progress line whenever a sweep crosses a decile of its work.
 ///
 /// Cheap enough to call on every unit of work: it formats nothing unless `done`
-/// and `prev_done` fall either side of a [PROGRESS_STEP_PCT] boundary, or the
+/// and `prev_done` fall either side of a `PROGRESS_STEP_PCT` boundary, or the
 /// sweep has just finished. The verbosity check stays with the caller, since
 /// not every sweep reports its progress at the same level.
 ///

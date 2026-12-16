@@ -538,7 +538,7 @@ where
     /// Generate a new instance with every knob set explicitly
     ///
     /// `robustness_iters > 0` gives Cleveland's LOWESS: fit, downweight the
-    /// points the fit missed by [`bisquare_weights`], refit. R spells this
+    /// points the fit missed by `bisquare_weights`, refit. R spells this
     /// `family = "symmetric"` and statsmodels spells it `lowess(..., it = n)`,
     /// whose default of three is what most reference implementations run.
     ///

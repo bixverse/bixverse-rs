@@ -892,7 +892,8 @@ t_cell_k_sweep = bv.nmf.nmf_k_sweep(
     nmf_consensus_params=NmfConsensusParams(density_threshold=2.0),
 )
 
-t_cell_k_sweep
+with pl.Config(tbl_rows=11):
+    print(t_cell_k_sweep.frame)
 
 # %%
 sweep = t_cell_k_sweep.frame
@@ -911,8 +912,8 @@ plt.show()
 # Error falls monotonically with `k`, so it would happily push you to the
 # largest rank you can afford. Stability is the counterweight: take the last
 # `k` before it falls away, while the error curve is still coming down. Here
-# stability plateaus from 5 to 9 (with a dip at 7) and drops at 10, so that is
-# 9, not the 10 we picked by eye for the runs above. Worth knowing before
+# stability levels off from 5 to 9 (with a bump at 7) and drops at 10, so that
+# is 9, not the 10 we picked by eye for the runs above. Worth knowing before
 # writing up ten programmes when the data supports nine. (Identifying two
 # components is always trivial and unlikely to be the true signal.)
 #

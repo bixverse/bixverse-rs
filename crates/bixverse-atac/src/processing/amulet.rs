@@ -12,7 +12,7 @@
 //! (Poisson, Benjamini-Hochberg); cells above the cutoff are multiplets.
 //!
 //! The fragment file is read once, in chromosome batches (see
-//! [`crate::io::fragments::plan_batches`]); only the sites and one count per
+//! `crate::io::fragments::plan_batches`); only the sites and one count per
 //! cell outlive a batch.
 
 use std::path::Path;

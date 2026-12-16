@@ -19,7 +19,7 @@ const LM_ACTIVITY_CHUNK: usize = 50_000;
 ///
 /// Every cell is one fit over all `total_genes` of the store, the implicit
 /// zeros included, on the normalised counts. Cells are read and scored in
-/// batches of [LM_ACTIVITY_CHUNK].
+/// batches of `LM_ACTIVITY_CHUNK`.
 ///
 /// ### Params
 ///

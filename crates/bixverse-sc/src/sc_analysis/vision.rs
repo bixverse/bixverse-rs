@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 use crate::prelude::*;
+use crate::sc_analysis::ucell::check_gene_indices;
 use crate::sc_processing::knn::knn_distance_weights;
 use bixverse_core::core::math::stats::p_adjust_fdr;
 use bixverse_core::core::math::vector_helpers::rank_vector;
@@ -248,6 +249,12 @@ pub fn calculate_vision<S: SingleCellReading>(
 
     let start_read = Instant::now();
     let no_genes = reader.dims().total_genes;
+    check_gene_indices(
+        gene_signs
+            .iter()
+            .flat_map(|s| s.positive.iter().chain(&s.negative)),
+        no_genes,
+    )?;
     let cell_chunks: Vec<CsrCellChunk> = reader.read_cells_parallel(cells_to_keep)?;
     let end_read = start_read.elapsed();
 
@@ -300,6 +307,12 @@ pub fn calculate_vision_streaming<S: SingleCellReading>(
 
     let total_chunks = cells_to_keep.len().div_ceil(CHUNK_SIZE);
     let no_genes = reader.dims().total_genes;
+    check_gene_indices(
+        gene_signs
+            .iter()
+            .flat_map(|s| s.positive.iter().chain(&s.negative)),
+        no_genes,
+    )?;
 
     let mut all_results: Vec<Vec<f32>> = Vec::with_capacity(cells_to_keep.len());
 
@@ -534,6 +547,7 @@ where
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+    use bixverse_sc_data::store::in_memory::InMemoryCounts;
 
     /// Values from `VISION/R/Projections.R::computeKNNWeights` run on the same
     /// input: `sigma = rowMaxs(d)`, `exp(-1 * (d * d) / sigma^2)`, then divided
@@ -559,6 +573,112 @@ mod tests {
                 assert_relative_eq!(a, b, epsilon = 1e-6);
             }
             assert_relative_eq!(got.iter().sum::<f32>(), 1.0, epsilon = 1e-6);
+        }
+    }
+
+    /// CSR over `dense` with the values as the stored norm and a placeholder
+    /// raw count of one per entry; VISION reads the norm only.
+    fn csr_from_dense(dense: &[Vec<f32>]) -> CompressedSparseData2<u32, f32> {
+        let mut norm: Vec<f32> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut indptr: Vec<u64> = vec![0];
+        for row in dense {
+            for (col, &value) in row.iter().enumerate() {
+                if value != 0.0 {
+                    norm.push(value);
+                    indices.push(col as u32);
+                }
+            }
+            indptr.push(norm.len() as u64);
+        }
+        CompressedSparseData2::new_csr(
+            &vec![1_u32; norm.len()],
+            &indices,
+            &indptr,
+            Some(&norm),
+            (dense.len(), dense[0].len()),
+        )
+    }
+
+    /// The kernel straight off the formula.
+    fn reference_score(row: &[f32], sig: &SignatureGenes) -> f32 {
+        let n = row.len() as f64;
+        let mu = row.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let sum_sq: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let sigma = ((sum_sq / n) - mu * mu).max(0.0).sqrt();
+        let size = (sig.positive.len() + sig.negative.len()) as f64;
+        if size == 0.0 || sigma == 0.0 {
+            return 0.0;
+        }
+        let sum_pos: f64 = sig.positive.iter().map(|&i| row[i] as f64).sum();
+        let sum_neg: f64 = sig.negative.iter().map(|&i| row[i] as f64).sum();
+        (((sum_pos - sum_neg) / size - mu) / sigma) as f32
+    }
+
+    /// Both drivers over the in-memory views of `matrix`, every cell.
+    fn both_drivers(
+        matrix: &CompressedSparseData2<u32, f32>,
+        sigs: &[SignatureGenes],
+    ) -> [Result<Vec<Vec<f32>>, ScErrors>; 2] {
+        let counts = InMemoryCounts::from_sparse(matrix, None).unwrap();
+        let cells: Vec<usize> = (0..matrix.shape.0).collect();
+        [
+            calculate_vision(&counts.cells(), sigs, &cells, 0),
+            calculate_vision_streaming(&counts.cells(), sigs, &cells, 0),
+        ]
+    }
+
+    #[test]
+    fn test_vision_matches_dense_reference_on_both_layouts() {
+        let dense = vec![
+            vec![1.0, 0.0, 3.0, 0.5, 0.0, 2.0],
+            vec![0.0, 4.0, 0.0, 0.0, 1.5, 0.25],
+            vec![2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+            vec![5.0, 5.0, 5.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+        ];
+        let sigs = vec![
+            SignatureGenes {
+                positive: vec![0, 2, 5],
+                negative: vec![],
+            },
+            SignatureGenes {
+                positive: vec![1, 4],
+                negative: vec![3],
+            },
+            SignatureGenes {
+                positive: vec![],
+                negative: vec![],
+            },
+        ];
+        let csr = csr_from_dense(&dense);
+        for matrix in [csr.clone(), csr.transform()] {
+            for scores in both_drivers(&matrix, &sigs) {
+                let scores = scores.unwrap();
+                for (row, got) in dense.iter().zip(&scores) {
+                    for (sig, &g) in sigs.iter().zip(got) {
+                        assert_relative_eq!(g, reference_score(row, sig), epsilon = 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_vision_rejects_out_of_range_gene() {
+        let matrix = csr_from_dense(&[vec![1.0, 0.0, 3.0]]);
+        let sigs = vec![SignatureGenes {
+            positive: vec![0],
+            negative: vec![3],
+        }];
+        for res in both_drivers(&matrix, &sigs) {
+            assert!(matches!(
+                res,
+                Err(ScErrors::Core(CoreErrors::SliceIndexOutOfBounds {
+                    index: 3,
+                    len: 3
+                }))
+            ));
         }
     }
 }

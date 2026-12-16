@@ -19,7 +19,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import duckdb
 import numpy as np
 import polars as pl
-from beartype import beartype
+from beartype import BeartypeConf, beartype
 
 from bixverse import _bixverse
 from bixverse._core import db
@@ -1039,7 +1039,7 @@ def archive_sc_exp(
     return stats
 
 
-@beartype
+@beartype(conf=BeartypeConf(is_pep484_tower=True))
 def upgrade_sc_store(
     sc: SingleCells | str | Path,
     *,
@@ -1071,8 +1071,8 @@ def upgrade_sc_store(
         directory was passed.
 
     Raises:
-        ValueError: If `target_size` is not positive or a header holds
-            another target.
+        BixverseError: If `target_size` is not finite and positive, or a
+            header holds another target.
 
     Examples:
         >>> sc = bv.io.upgrade_sc_store(sc, codec="zstd")
@@ -1083,8 +1083,6 @@ def upgrade_sc_store(
     else:
         directory = Path(sc).expanduser()
         cells, genes = directory / CELLS_BIN, directory / GENES_BIN
-    if target_size is not None and not target_size > 0:
-        raise ValueError(f"target_size must be positive, got {target_size}")
     versions = [_bixverse.file_version(p) for p in (cells, genes)]
     if min(versions) >= 5:
         if verbose:

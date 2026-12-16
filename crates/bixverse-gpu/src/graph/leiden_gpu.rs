@@ -985,7 +985,7 @@ impl LeidenGpuMover<'_> {
 ///
 /// Falls back to the CPU engine with [`LocalMoving::Coloured`] when the graph
 /// has fewer than [`LEIDEN_GPU_MIN_NODES`] nodes, a row longer than
-/// [`PLANE_DEG`] (or 32 plane widths), or the device lacks fixed-width plane
+/// `PLANE_DEG` (or 32 plane widths), or the device lacks fixed-width plane
 /// operations.
 ///
 /// ### Params

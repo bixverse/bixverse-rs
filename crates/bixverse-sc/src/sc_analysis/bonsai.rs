@@ -352,18 +352,29 @@ pub fn read_count_chunk<G: SingleCellReading>(
 ) -> Result<Option<(CountMatrix, Vec<usize>)>, ScErrors> {
     // filtering renumbers cells by their position in `cell_set`, in ascending
     // order, which is the layout `CountMatrix` requires
-    let csc: CompressedSparseData2<u32, f32> =
+    let mut csc: CompressedSparseData2<u32, f32> =
         gene_reader.read_genes_sparse(genes, Some(cell_set), &DataLayerReturn::Raw)?;
 
-    // An empty gene owns no entries, so dropping it only drops its pointer.
+    // compact explicit zeros out in place (an in-memory matrix may store
+    // them), then drop the genes left without entries
     let mut indptr: Vec<usize> = vec![0];
     let mut kept: Vec<usize> = Vec::with_capacity(genes.len());
-    for (&gene, w) in genes.iter().zip(csc.indptr.windows(2)) {
-        if w[1] > w[0] {
-            indptr.push(w[1] as usize);
+    let mut write = 0;
+    for (j, &gene) in genes.iter().enumerate() {
+        for p in csc.indptr[j] as usize..csc.indptr[j + 1] as usize {
+            if csc.data[p] > 0 {
+                csc.data[write] = csc.data[p];
+                csc.indices[write] = csc.indices[p];
+                write += 1;
+            }
+        }
+        if write > indptr[indptr.len() - 1] {
+            indptr.push(write);
             kept.push(gene);
         }
     }
+    csc.data.truncate(write);
+    csc.indices.truncate(write);
 
     if kept.is_empty() {
         return Ok(None);
@@ -403,7 +414,7 @@ pub fn stream_sanity<G, C, F>(
     gene_indices: &[usize],
     gene_chunk: usize,
     verbosity: Verbosity,
-    run_chunk: F,
+    mut run_chunk: F,
 ) -> Result<SanityOutput<f32>, ScErrors>
 where
     G: SingleCellReading,
@@ -417,44 +428,6 @@ where
         .map(|t| t as f64)
         .collect();
 
-    stream_chunks(
-        gene_indices,
-        gene_chunk,
-        &cell_totals,
-        verbosity,
-        |genes| read_count_chunk(gene_reader, genes, &cell_set),
-        run_chunk,
-    )
-}
-
-/// The chunk loop behind [`stream_sanity`], for any source of count chunks.
-///
-/// ### Params
-///
-/// * `gene_indices` - Genes to run, 0-indexed
-/// * `gene_chunk` - Genes per chunk
-/// * `cell_totals` - Total UMI count of every cell (or metacell) over all
-///   genes
-/// * `verbosity` - How much to print
-/// * `read_chunk` - One chunk's counts and the input gene index of each of its
-///   columns, `None` if every gene in it was empty
-/// * `run_chunk` - Sanity over one chunk's counts and the cell totals
-///
-/// ### Returns
-///
-/// As [`stream_sanity`].
-pub fn stream_chunks<R, F>(
-    gene_indices: &[usize],
-    gene_chunk: usize,
-    cell_totals: &[f64],
-    verbosity: Verbosity,
-    mut read_chunk: R,
-    mut run_chunk: F,
-) -> Result<SanityOutput<f32>, ScErrors>
-where
-    R: FnMut(&[usize]) -> Result<Option<(CountMatrix, Vec<usize>)>, ScErrors>,
-    F: FnMut(&CountMatrix, &[f64]) -> Result<SanityOutput<f32>, ScErrors>,
-{
     let started = Instant::now();
     let n_cells = cell_totals.len();
 
@@ -471,10 +444,10 @@ where
 
     let n_chunks = gene_indices.len().div_ceil(gene_chunk.max(1));
     for (i, genes) in gene_indices.chunks(gene_chunk.max(1)).enumerate() {
-        let Some((counts, chunk_genes)) = read_chunk(genes)? else {
+        let Some((counts, chunk_genes)) = read_count_chunk(gene_reader, genes, &cell_set)? else {
             continue;
         };
-        let post = run_chunk(&counts, cell_totals)?;
+        let post = run_chunk(&counts, &cell_totals)?;
         drop(counts);
 
         out.log_fold_changes.extend(post.log_fold_changes);

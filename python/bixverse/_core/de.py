@@ -1555,7 +1555,9 @@ def test_nhoods(
             "SpatialFDR": spatial,
         }
     )
-    return dataclasses.replace(x, nhoods_info=info)
+    # a new test invalidates any grouping built on the previous statistics
+    params = {k: v for k, v in x.params.items() if k != "nhood_groups"}
+    return dataclasses.replace(x, nhoods_info=info, params=params)
 
 
 @beartype(conf=_CONF)
@@ -2171,8 +2173,14 @@ def test_proportions(
             raise ValueError(f"Column '{col}' holds missing values.")
     sample_codes, samples = _factor_codes(_as_character(obs[sample_col]), sample_col)
     group_codes, groups = _factor_codes(_as_character(obs[group_col]), group_col)
-    table = np.zeros((len(groups), len(samples)))
-    np.add.at(table, (group_codes, sample_codes), 1.0)
+    table = (
+        np.bincount(
+            group_codes * len(samples) + sample_codes,
+            minlength=len(groups) * len(samples),
+        )
+        .reshape(len(groups), len(samples))
+        .astype(np.float64)
+    )
 
     obs = obs.with_columns(_as_character(obs[sample_col]))
     if from_obs:

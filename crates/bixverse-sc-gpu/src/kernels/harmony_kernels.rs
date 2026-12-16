@@ -843,7 +843,7 @@ where
     Ok(())
 }
 
-/// Dispatch [`fn@run_sums`]. One workgroup per run.
+/// Dispatch `run_sums`. One workgroup per run.
 ///
 /// ### Params
 ///
@@ -889,7 +889,7 @@ where
     Ok(())
 }
 
-/// Dispatch [`fn@run_weighted_sums`]. One workgroup per run.
+/// Dispatch `run_weighted_sums`. One workgroup per run.
 ///
 /// ### Params
 ///
@@ -942,7 +942,7 @@ where
     Ok(())
 }
 
-/// Dispatch [`fn@reduce_runs`]. One thread per output element.
+/// Dispatch `reduce_runs`. One thread per output element.
 ///
 /// ### Params
 ///
@@ -988,7 +988,7 @@ where
     Ok(())
 }
 
-/// Dispatch [`fn@level_tables`]. One thread per cluster.
+/// Dispatch `level_tables`. One thread per cluster.
 ///
 /// ### Params
 ///

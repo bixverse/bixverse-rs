@@ -6,7 +6,7 @@
 //! feeds blocks through a bounded channel to the parallel parsers. That pass
 //! counts gene nnz, totals every cell and spills each entry into binary bucket
 //! files keyed by the original cell. The cell QC is resolved from those totals
-//! without a second pass (see [`TextPassAcc`]), and the write reads the
+//! without a second pass (see `TextPassAcc`), and the write reads the
 //! buckets back. Input already in cell order skips the per-bucket sort.
 //!
 //! Values are raw counts. `integer` and `real` fields must hold non-negative

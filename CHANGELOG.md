@@ -3,19 +3,18 @@
 ## 0.15.0
 
 Native MiloDE per-neighbourhood differential expression, neighbourhood grouping
-and the sc_analysis::milo module layout, edgeR's quasi-binomial test, and
-ann-search-rs 0.15.0, manifolds-rs 0.12.0, bonsai-rs 0.5.1 and cnv-sc-rs 0.3.0.
-Results can differ at the same seed for k-means and IVF with up to 200
+and the sc_analysis::milo module layout, edgeR's quasi-binomial test, UCell,
+and ann-search-rs 0.15.0, manifolds-rs 0.12.0, bonsai-rs 0.5.1 and cnv-sc-rs
+0.3.0. Results can differ at the same seed for k-means and IVF with up to 200
 centroids, and by ulps for other kNN searches.
 
 ### Changed
 
-- ann-search-rs 0.15.0, manifolds-rs 0.12.0, bonsai-rs 0.5.1 and cnv-sc-rs
-  0.3.0. They cannot mix with the previous releases in one build. k-means and
-  IVF with up to 200 centroids can differ at the same seed, other kNN searches
-  by ulps. Bonsai trees are unchanged.
-- MiloDE defaults to edgeR's current QL path (`legacy = false`), matching the
-  original MiloDE call. Set `MiloDeParams::edger.legacy = true` for legacy fits.
+- ann-search-rs 0.15.0, manifolds-rs 0.12.0, bonsai-rs 0.5.1, cnv-sc-rs 0.3.0,
+  edge-rs 0.6.0 and cubecl-utils-rs 0.3.0. They cannot mix with the previous
+  releases in one build. k-means and IVF with up to 200 centroids can differ
+  at the same seed, other kNN searches by ulps. Bonsai trees are unchanged.
+- rand 0.10, rand_distr 0.6 and statrs 0.19.
 - `aggregate_meta_cells` derives the meta cell norm through the store's
   `norm_value`, so it can differ by an ulp. Meta cell SCENIC with
   `correlated` batching keeps each batch within a gene cluster, as on single
@@ -25,46 +24,51 @@ centroids, and by ulps for other kNN searches.
 
 - `EdgeRQlParams` gains `lfc` and `upshot`, so struct literals without
   `..Default::default()` need them. The defaults give the previous test.
-- `MiloRNhoods::index_cells` is not always ascending: `build_milo_nhoods()`
-  preserves the supplied anchor order. `make_milor_nhoods()` still sorts anchors.
-- MiloRNhoods::kth_distances can now be empty: build_milo_nhoods() consumes
-  adjacency only, so the k-distance weighting is unavailable unless distances
-  are supplied separately.
-- `SparseErrors` and `CoreErrors` gain `MajorRunExceedsBlock`.
+- `SparseErrors` and `CoreErrors` gain `MajorRunExceedsBlock`. `ScErrors`
+  gains `ScoreKnnRowMismatch`, `MiloNhoodCellAxisMismatch`,
+  `MiloInvalidGeneSelection`, `MiloInvalidDesign` and `MiloInvalidParameter`.
 - The GPU kernels `spmm_csr_forward` and `spmm_csc_transpose_reduce` take a
   `row_lo` argument, the first row of the block they work on.
 - `store::gene_file::write_gene_file` takes a `codec: ChunkCodec` after
   `max_nnz_in_memory`. `ChunkCodec::Lz4` writes the same bytes as before.
-- The meta cell twins are gone: `mc_processing` and every `mc_analysis` module
-  but `metacell_density`, `ucell::calculate_ucell_in_memory`,
-  `fast_ranking::rank_within_rows_f32` and `rank_f32` and the GPU
+- The meta cell twins are gone: `mc_processing`, every `mc_analysis` module
+  but `metacell_density`, `fast_ranking::rank_within_rows_f32`, `rank_f32`,
+  `fast_csr_ranking` and `csr_rank_sum_stats_two_groups`,
+  `bonsai::stream_chunks` (use `stream_sanity`), and the GPU
   `run_scenic_grn_in_memory_gpu` and `sanity_bonsai_mc_gpu`. Meta cells run
-  the single-cell drivers over `InMemoryCounts` instead. `nmf_*_run_mc` are
-  `nmf_*_run_sparse`, which take CSR or CSC.
+  the single-cell drivers over `InMemoryCounts` instead. `nmf_*_run_mc` are `nmf_*_run_sparse`, which take
+  CSR or CSC.
 - `fit_residuals_in_memory`, `residual_variance_in_memory` and
   `pca_residuals_in_memory` take `&InMemoryCounts`.
 - `hvg_on_reader` is public. `InMemoryCounts::from_sparse` takes any
   `CompressedSparseData2<T, f32>` with integral raw counts.
+- `calculate_aucell`, `calculate_aucell_streaming` and the VISION drivers
+  return `SliceIndexOutOfBounds` for a gene index past the store instead of
+  panicking.
 
 ### Features
 
+- `sc_analysis::milo`: neighbourhood construction (`build_milo_nhoods`, first
+  or second order, anchors kept in the order given), the greedy cover, DA
+  summaries, miloR's neighbourhood groups and per-neighbourhood (MiloDE, on
+  edgeR's current QL path) and per-group DE. `sc_analysis::milo_r` remains
+  available for existing callers.
 - `methods::dge_bulk::run_edger_binomial` with `EdgeRBinomialParams`: edgeR
   5.0's quasi-binomial test (`binQLFit`, `binQLFTest`) for differential
   proportions, with an optional log2 odds-ratio threshold.
 - `EdgeRQlParams::lfc` and `upshot`: edgeR 5.0's fold-change threshold
   (UPSHOT or TREAT) on the QL F-test. `lfc = 0` is the point null as before.
-- `sc_analysis::milo` exports neighbourhood construction, DA summaries,
-  grouping and per-neighbourhood and group DE. `sc_analysis::milo_r` remains
-  available for existing callers.
+- `sc_analysis::ucell::calculate_ucell`: UCell signature scores.
+- `calculate_aucell_signed`: AUCell on signed sets, UCell v2's delta score
+  (`signed_delta`, `AucellParams::w_neg`).
+- `ucell::smooth_scores_knn`: UCell v2's kNN smoothing for any score matrix.
 - `store::convert::upgrade_store_to_v5_with_target` upgrades a v3 or v4 store
-  whose header lacks the target size (written before the field existed), so
-  its verbatim norms drop instead of widening to f32. A norm one f16 step
-  off its recompute drops too, so such entries move by that step.
-- The sparse PCA on wgpu and MLX (Lanczos and randomised SVD) holds the
-  matrix in row blocks, so it runs past the per-array limit (about a billion
-  non-zeros on wgpu, `i32::MAX` on MLX) instead of refusing.
-- `InMemoryCounts::with_minor_cache` keeps the transpose built by the first
-  read along the other axis, so later reads slice it. Off by default.
+  whose header lacks the target size. A norm one f16 step off its recompute
+  moves by that step.
+- The sparse PCA on wgpu and MLX (Lanczos and randomised SVD) runs past the
+  per-array device limit instead of refusing. Results are unchanged.
+- `InMemoryCounts::with_minor_cache` caches the transposed layout. Off by
+  default; results are unchanged.
 - `plan_major_blocks`, `CompressedSparseData2::plan_minor_blocks` and
   `CompressedSparseData2::minor_band` split a compressed matrix into blocks
   of bounded non-zeros. `store::plan_nnz_ranges` does the same for rows of a
@@ -72,8 +76,8 @@ centroids, and by ulps for other kNN searches.
 
 ### Fixes
 
-- The two-group Wilcoxon DGE and the one-vs-rest marker scan use much less
-  memory on large stores.
+- The two-group Wilcoxon DGE and the one-vs-rest marker scan use less memory
+  on large stores. Results are unchanged.
 - `upgrade_store_to_v5` writes a gene file it rebuilds from a v5 cell file
   with the requested codec instead of always lz4. Reads are unchanged.
 

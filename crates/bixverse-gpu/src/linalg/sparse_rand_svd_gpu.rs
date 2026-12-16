@@ -8,7 +8,7 @@
 //! ### Pipeline
 //!
 //! 1. Upload A in row blocks of both orientations through
-//!    [`SparseOperatorGpu`], plus `mu` and `sigma`. Past the device's
+//!    `SparseOperatorGpu`, plus `mu` and `sigma`. Past the device's
 //!    per-binding limit the matrix spans several blocks; otherwise the CSR is
 //!    built on the device from the one uploaded CSC.
 //! 2. Generate `Omega` on the host pre-scaled by `1/sigma`, upload.
@@ -131,6 +131,7 @@ impl Default for RandSvdGpuParams {
 /// * `GpuBindingTooLarge` if the dense `[n, s]` sketch busts the per-binding
 ///   size limit, checked before anything is uploaded. The sparse matrix is
 ///   split into blocks under that limit instead.
+/// * `MajorRunExceedsBlock` if one gene or cell alone is over that limit.
 /// * `CubeclUtils` if a dispatch grid is over the device limit.
 /// * `FaerCholeskyError` if a CholeskyQR2 pass hits a non-SPD Gram matrix.
 ///
@@ -243,7 +244,6 @@ where
     drop(data);
     let sigma_gpu = GpuTensor::<T>::from_slice(col_stds, vec![m], client)?;
 
-    // Nasty bug:
     // The forward SpMM applies A - 1 mu^T with no scaling, so its dense operand
     // has to arrive pre-divided by sigma, as Omega does. Inside the power loop
     // the transpose kernel divides by sigma^2 instead of sigma, which hands
@@ -273,9 +273,9 @@ where
     let z_buf = GpuTensor::<T>::empty(vec![m, s], client)?;
 
     // CholeskyQR2 scratch, allocated once and reused across all
-    // `n_power_iters + 1` calls. The `[n, s]` buffer is ~520 MB at the
-    // production shape and its first kernel write faults its pages in, so
-    // letting `cholesky_qr2` allocate it per call pays that repeatedly.
+    // `n_power_iters + 1` calls. The `[n, s]` buffer is large and its first
+    // kernel write faults its pages in, so letting `cholesky_qr2` allocate it
+    // per call pays that repeatedly.
     let q1_scratch = GpuTensor::<T>::empty(vec![n, s], client)?;
     let g_scratch = GpuTensor::<T>::empty(vec![s, s], client)?;
 

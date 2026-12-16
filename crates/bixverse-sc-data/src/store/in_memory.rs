@@ -192,8 +192,8 @@ where
     ///
     /// The first read along the minor axis (genes of a CSR, cells of a CSC)
     /// then transposes the whole matrix, both layers, and later reads along
-    /// it are slices. Costs 12 bytes per stored entry for the lifetime of the
-    /// counts, so use it for small matrices read along both axes, such as
+    /// it are slices. Costs about 12 bytes per stored entry, plus the
+    /// transposed offsets, for the lifetime of the counts, so use it for small matrices read along both axes, such as
     /// meta cells, not for a full single-cell dataset.
     ///
     /// ### Returns
@@ -1115,6 +1115,38 @@ where
             .collect())
     }
 
+    /// Read the NNZ for the given genes without materialising them
+    ///
+    /// Run lengths on a CSC matrix, an index histogram on a CSR one, so a
+    /// caller sizing gene batches never pays a transpose.
+    ///
+    /// ### Params
+    ///
+    /// * `indices` - Gene indices
+    ///
+    /// ### Returns
+    ///
+    /// NNZ counts in the order given by `indices`, or
+    /// [`ScDataErrors::ChunkIndexNotFound`] past the gene axis.
+    fn read_gene_nnz(&self, indices: &[usize]) -> Result<Vec<usize>, ScDataErrors> {
+        let counts = self.counts;
+        if !counts.cell_major {
+            return indices
+                .iter()
+                .map(|&g| counts.major_run(g).map(|run| run.hi - run.lo))
+                .collect();
+        }
+        let n_genes = counts.shape.1;
+        if let Some(&g) = indices.iter().find(|&&g| g >= n_genes) {
+            return Err(ScDataErrors::ChunkIndexNotFound(g));
+        }
+        let mut nnz = vec![0usize; n_genes];
+        for idx in counts.indices {
+            nnz[idx.to_usize().unwrap()] += 1;
+        }
+        Ok(indices.iter().map(|&g| nnz[g]).collect())
+    }
+
     /// Dimensions and orientation of the view.
     ///
     /// ### Returns
@@ -1468,6 +1500,26 @@ mod tests {
             assert_eq!(cells.indices, csr.indices);
             assert_eq!(cells.data, csr.data);
             assert_eq!(cells.data_2, csr.data_2);
+        }
+    }
+
+    /// Gene NNZ without materialising agrees with the gene chunks on both
+    /// layouts and refuses an index past the gene axis.
+    #[test]
+    fn test_read_gene_nnz_matches_chunks() {
+        for matrix in both_layouts() {
+            let counts = InMemoryCounts::from_sparse(&matrix, None).unwrap();
+            let genes = counts.genes();
+            let n = genes.dims().total_genes;
+            let want: Vec<usize> = genes
+                .read_gene_parallel(&(0..n).collect::<Vec<_>>())
+                .unwrap()
+                .iter()
+                .map(|c| c.nnz)
+                .collect();
+            assert_eq!(genes.get_all_gene_nnz().unwrap(), want);
+            assert_eq!(genes.read_gene_nnz(&[2, 0]).unwrap(), [want[2], want[0]]);
+            assert!(genes.read_gene_nnz(&[n]).is_err());
         }
     }
 

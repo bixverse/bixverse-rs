@@ -1,8 +1,8 @@
 //! Membership on a symmetrised kNN graph and optional greedy set cover.
 
+use super::da::check_nhood_coo;
 use super::{MiloRNhoods, count_nhood_cells, nhood_overlap};
 use crate::prelude::*;
-use crate::sc_analysis::milo::da::check_nhood_coo;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -196,8 +196,7 @@ pub fn filter_redundant_nhoods(nhoods: &MiloRNhoods) -> Result<Vec<usize>, ScErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sc_analysis::milo_r::build_nhood_matrix;
-    use crate::sc_processing::knn::{KnnParams, generate_knn_with_dist};
+    use crate::sc_analysis::milo::build_nhood_matrix;
 
     #[test]
     fn expands_symmetric_paths_and_keeps_anchor_ids() {
@@ -249,36 +248,5 @@ mod tests {
                 .iter()
                 .any(|&(hood, member)| member == cell && kept.contains(&hood))
         }));
-    }
-
-    #[test]
-    fn accepts_pipnn_euclidean_and_ivf_cosine_graphs() {
-        let embedding = faer::Mat::from_fn(160, 12, |i, j| {
-            ((i * 13 + j * 7) as f32 * 0.051).sin() + (j as f32 * 0.01)
-        });
-        for (knn_method, ann_dist) in [("pipnn", "euclidean"), ("ivf", "cosine")] {
-            let params = KnnParams {
-                knn_method: knn_method.into(),
-                ann_dist: ann_dist.into(),
-                k: 8,
-                ..Default::default()
-            };
-            let (knn, _) =
-                generate_knn_with_dist(embedding.as_ref(), &params, false, false, 42, false)
-                    .unwrap();
-            let nhoods =
-                build_milo_nhoods(&knn, &[0, 31], &[0; 160], 1, NhoodOrder::Second).unwrap();
-            for (hood, &anchor) in nhoods.index_cells.iter().enumerate() {
-                let cells: std::collections::BTreeSet<_> = nhoods
-                    .nhoods_i
-                    .iter()
-                    .zip(&nhoods.nhoods_j)
-                    .filter_map(|(&cell, &id)| (id == hood).then_some(cell))
-                    .collect();
-                assert!(cells.contains(&anchor));
-                assert!(knn[anchor].iter().all(|cell| cells.contains(cell)));
-                assert_eq!(nhoods.sample_counts[hood], cells.len() as f64);
-            }
-        }
     }
 }

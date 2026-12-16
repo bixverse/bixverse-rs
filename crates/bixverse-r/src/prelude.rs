@@ -1,5 +1,5 @@
 //! Re-exports for `use bixverse_r::prelude::*`: the facade prelude plus the R
-//! conversion helpers and [`FromRList`](crate::FromRList).
+//! conversion helpers and [`FromRList`].
 
 pub use bixverse_rs::prelude::*;
 

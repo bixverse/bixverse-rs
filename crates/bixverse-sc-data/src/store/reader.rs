@@ -162,8 +162,8 @@ pub trait SingleCellReading: Send + Sync {
     ///
     /// Same matrix as [`Self::read_genes_sparse`] followed by a transpose,
     /// without ever holding the CSC next to the CSR. Genes are read in batches
-    /// of [`CSR_GENE_BATCH`]; each batch is transposed locally into
-    /// [`CSR_ROW_BLOCKS_PER_THREAD`] row blocks per thread, so the scatter
+    /// of `CSR_GENE_BATCH`; each batch is transposed locally into
+    /// `CSR_ROW_BLOCKS_PER_THREAD` row blocks per thread, so the scatter
     /// stays cache sized and no count pass is needed. The final CSR is then
     /// assembled block by block, freeing each block as it is copied. The
     /// output is zero-allocated and only commits as it is written, so the peak
@@ -2499,7 +2499,7 @@ impl SingleCellReading for ParallelSparseReader {
     ///
     /// Direct, so a caller already inside a rayon loop over cells does not
     /// pay a nested one-element parallel read. Skips the prefetch, which
-    /// only fires above [`PREFETCH_MIN_BYTES`].
+    /// only fires above `PREFETCH_MIN_BYTES`.
     ///
     /// ### Params
     ///
@@ -2564,7 +2564,7 @@ impl SingleCellReading for ParallelSparseReader {
     /// Read a batch of cells straight into CSR
     ///
     /// Decompresses each cell into the worker's scratch buffer and appends
-    /// its payload in place, see [`read_fused`].
+    /// its payload in place, see `read_fused`.
     ///
     /// ### Params
     ///
@@ -2589,7 +2589,7 @@ impl SingleCellReading for ParallelSparseReader {
     ///
     /// Decompresses each gene into the worker's scratch buffer and appends
     /// its payload in place, filtering through a dense cell map built once
-    /// per call, see [`read_fused`].
+    /// per call, see `read_fused`.
     ///
     /// ### Params
     ///

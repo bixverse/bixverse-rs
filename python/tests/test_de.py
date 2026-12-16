@@ -681,3 +681,8 @@ def test_group_nhoods_and_group_tests(sc, milo):
     assert dge.height > 0 and dge["fdr"].is_between(0, 1).all()
     with pytest.raises(bv.BixverseError, match="group"):
         de.find_nhood_group_markers(sc, grouped, 10_000)
+    # a new test invalidates the grouping
+    retested = de.test_nhoods(grouped, "~ condition", _design_df(milo))
+    assert "nhood_groups" not in retested.params
+    with pytest.raises(ValueError, match="group_nhoods"):
+        de.find_nhood_group_markers(sc, retested, big)

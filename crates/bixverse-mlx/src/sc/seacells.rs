@@ -276,7 +276,7 @@ impl TiledCsr {
 /// `t1` and `K²Aᵀ` are uploaded with their tile segment tables once per B
 /// update in [FwArgminB::begin]; `K²B` and `B` are uploaded per Frank-Wolfe
 /// iteration. No buffer here is `n × k` dense and the per-lane register state
-/// is fixed by [B_TILE], so there is no ceiling on `k`.
+/// is fixed by `B_TILE`, so there is no ceiling on `k`.
 pub struct MlxFwArgminB {
     /// Stream all kernels run on
     s: Stream,

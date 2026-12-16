@@ -272,6 +272,65 @@ fn fit_apr_on_readers<G: SingleCellReading, C: SingleCellReading>(
     }
 }
 
+/// Fit the residual model of `params` over a pair of readers.
+///
+/// ### Params
+///
+/// * `gene_reader` - Gene-major reader
+/// * `cell_reader` - Cell-major reader over the same cells
+/// * `cells` - The cells to fit, in the readers' numbering
+/// * `groups` - Optional group id per cell of `cells`
+/// * `covariates` - Cell-level covariates aligned to `cells`, empty for none
+/// * `params` - The method and its parameters
+/// * `opts` - Disk batching, seed and reporting
+/// * `library_sizes` - Library size per cell of `cells`; only scTransform
+///   reads it
+///
+/// ### Returns
+///
+/// The [`ResidualModel`].
+#[allow(clippy::too_many_arguments)]
+fn fit_model<G, C, L>(
+    gene_reader: &G,
+    cell_reader: &C,
+    cells: &[usize],
+    groups: Option<&[u32]>,
+    covariates: SctCovariates,
+    params: ResidualParams,
+    opts: SctStreamOpts,
+    library_sizes: L,
+) -> Result<ResidualModel, ScErrors>
+where
+    G: SingleCellReading,
+    C: SingleCellReading,
+    L: FnOnce() -> Result<Vec<f64>, ScErrors>,
+{
+    Ok(match params {
+        ResidualParams::Sct(sct_params) => {
+            covariates.validate(cells.len())?;
+            let library_sizes = library_sizes()?;
+            let log10_umi: Vec<f64> = library_sizes.iter().map(|&s| s.log10()).collect();
+            let fit = fit_sct_on_reader(
+                gene_reader,
+                cells,
+                groups,
+                &library_sizes,
+                &covariates,
+                &sct_params,
+                opts,
+            )?;
+            ResidualModel::Sct {
+                fit,
+                log10_umi,
+                covariates,
+            }
+        }
+        ResidualParams::Apr(apr_params) => ResidualModel::Apr {
+            fit: fit_apr_on_readers(gene_reader, cell_reader, cells, groups, &apr_params, opts)?,
+        },
+    })
+}
+
 /// Fit a residual model over a cell selection of an on-disk experiment.
 ///
 /// The library sizes for scTransform are read from the store rather than
@@ -311,71 +370,40 @@ pub fn fit_residuals_on_store(
     let n_total = gene_reader.dims().total_cells;
     let subset = CellSubset::load(f_path_cell, cell_set, n_total, opts.verbose > 0)?;
 
+    let library_sizes = || -> Result<Vec<f64>, ScErrors> {
+        Ok(cell_reader
+            .read_cell_library_sizes(cell_set)?
+            .into_iter()
+            .map(|s| s as f64)
+            .collect())
+    };
+
     // the drivers see the renumbered subset; the fit keeps the original
     // selection as its cells
-    let model = match params {
-        ResidualParams::Sct(sct_params) => {
-            covariates.validate(cell_set.len())?;
-            let library_sizes: Vec<f64> = cell_reader
-                .read_cell_library_sizes(cell_set)?
-                .into_iter()
-                .map(|s| s as f64)
-                .collect();
-            let log10_umi: Vec<f64> = library_sizes.iter().map(|&s| s.log10()).collect();
-
-            let fit = match &subset {
-                Some(sub) => {
-                    let counts = sub.counts()?;
-                    fit_sct_on_reader(
-                        &counts.genes(),
-                        &sub.local,
-                        groups,
-                        &library_sizes,
-                        &covariates,
-                        &sct_params,
-                        opts,
-                    )?
-                }
-                None => fit_sct_on_reader(
-                    &gene_reader,
-                    cell_set,
-                    groups,
-                    &library_sizes,
-                    &covariates,
-                    &sct_params,
-                    opts,
-                )?,
-            };
-            ResidualModel::Sct {
-                fit,
-                log10_umi,
+    let model = match &subset {
+        Some(sub) => {
+            let counts = sub.counts()?;
+            fit_model(
+                &counts.genes(),
+                &counts.cells(),
+                &sub.local,
+                groups,
                 covariates,
-            }
+                params,
+                opts,
+                library_sizes,
+            )?
         }
-        ResidualParams::Apr(apr_params) => {
-            let fit = match &subset {
-                Some(sub) => {
-                    let counts = sub.counts()?;
-                    fit_apr_on_readers(
-                        &counts.genes(),
-                        &counts.cells(),
-                        &sub.local,
-                        groups,
-                        &apr_params,
-                        opts,
-                    )?
-                }
-                None => fit_apr_on_readers(
-                    &gene_reader,
-                    &cell_reader,
-                    cell_set,
-                    groups,
-                    &apr_params,
-                    opts,
-                )?,
-            };
-            ResidualModel::Apr { fit }
-        }
+        None => fit_model(
+            &gene_reader,
+            &cell_reader,
+            cell_set,
+            groups,
+            covariates,
+            params,
+            opts,
+            library_sizes,
+        )?,
     };
 
     Ok(ResidualFit {
@@ -548,10 +576,10 @@ pub fn sct_corrected_counts_on_store<P: AsRef<Path>>(
 
 /// Fit a residual model over an in-memory count matrix, e.g. meta cells.
 ///
-/// The in-memory twin of [`fit_residuals_on_store`]: every row is a fitted
-/// cell, in row order, so the fit's `cell_indices` are `0..n_rows`. Meta cell
-/// counts are summed UMIs, so the negative binomial the models describe is
-/// still defined, just at a far greater depth than a single cell.
+/// [`fit_residuals_on_store`] over `counts`: every row is a fitted cell, in
+/// row order, so the fit's `cell_indices` are `0..n_rows`. Meta cell counts
+/// are summed UMIs, so the negative binomial the models describe is still
+/// defined, just at a far greater depth than a single cell.
 ///
 /// ### Params
 ///
@@ -577,45 +605,23 @@ where
     I: Copy + ToPrimitive + Send + Sync,
 {
     let gene_reader = counts.genes();
-    let n_cells = gene_reader.dims().total_cells;
-    let cell_set: Vec<usize> = (0..n_cells).collect();
-
-    let model = match params {
-        ResidualParams::Sct(sct_params) => {
-            covariates.validate(n_cells)?;
-            let library_sizes: Vec<f64> = gene_reader
+    let cell_set: Vec<usize> = (0..gene_reader.dims().total_cells).collect();
+    let model = fit_model(
+        &gene_reader,
+        &counts.cells(),
+        &cell_set,
+        groups,
+        covariates,
+        params,
+        opts,
+        || {
+            Ok(gene_reader
                 .read_cell_library_sizes(&cell_set)?
                 .into_iter()
                 .map(|s| s as f64)
-                .collect();
-            let log10_umi: Vec<f64> = library_sizes.iter().map(|&s| s.log10()).collect();
-            let fit = fit_sct_on_reader(
-                &gene_reader,
-                &cell_set,
-                groups,
-                &library_sizes,
-                &covariates,
-                &sct_params,
-                opts,
-            )?;
-            ResidualModel::Sct {
-                fit,
-                log10_umi,
-                covariates,
-            }
-        }
-        ResidualParams::Apr(apr_params) => {
-            let fit = fit_apr_on_readers(
-                &gene_reader,
-                &counts.cells(),
-                &cell_set,
-                groups,
-                &apr_params,
-                opts,
-            )?;
-            ResidualModel::Apr { fit }
-        }
-    };
+                .collect())
+        },
+    )?;
 
     Ok(ResidualFit {
         model,
@@ -626,7 +632,7 @@ where
 /// Residual variance per gene and group, and the residual HVGs, over an
 /// in-memory count matrix.
 ///
-/// The in-memory twin of [`residual_variance_on_store`].
+/// [`residual_variance_on_store`] over `counts`.
 ///
 /// ### Params
 ///
@@ -664,7 +670,7 @@ where
 
 /// PCA on the residuals of a model fitted on an in-memory count matrix.
 ///
-/// The in-memory twin of [`pca_residuals_on_store`].
+/// [`pca_residuals_on_store`] over `counts`.
 ///
 /// ### Params
 ///

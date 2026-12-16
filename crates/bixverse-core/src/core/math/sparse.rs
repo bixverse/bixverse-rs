@@ -584,7 +584,7 @@ pub fn sparse_col_moments(
 ///
 /// One correlation per entry of `pairs`, in the same order, clamped to
 /// `[-1, 1]`. A column whose standard deviation is below
-/// [`SPARSE_COR_SD_EPS`] yields `0.0`.
+/// `SPARSE_COR_SD_EPS` yields `0.0`.
 pub fn sparse_pairwise_correlations(
     moments: &[SparseColMoments],
     pairs: &[(usize, usize)],
@@ -765,7 +765,7 @@ pub struct LanczosResult {
     pub restarts: usize,
 }
 
-/// Ritz pairs and convergence diagnostics from [lanczos_thick_restart] and
+/// Ritz pairs and convergence diagnostics from `lanczos_thick_restart` and
 /// [block_lanczos_thick_restart].
 #[derive(Clone, Debug)]
 pub struct RitzPairs {
@@ -1200,7 +1200,7 @@ where
 /// Compute the largest eigenpairs of a symmetric sparse matrix, with
 /// diagnostics.
 ///
-/// Thick-restarted Lanczos, see [lanczos_thick_restart] for the algorithm.
+/// Thick-restarted Lanczos, see `lanczos_thick_restart` for the algorithm.
 ///
 /// ### Params
 ///
@@ -1542,7 +1542,7 @@ fn orthonormalise_block(
 /// Largest eigenpairs of a symmetric operator via block thick-restarted
 /// Lanczos.
 ///
-/// The block twin of [lanczos_thick_restart], with the same structure: an
+/// The block twin of `lanczos_thick_restart`, with the same structure: an
 /// explicit projection `H = V^T A V` (arrow-shaped after a restart),
 /// classical Gram-Schmidt with a DGKS-conditional second pass, Rayleigh-Ritz,
 /// and a thick restart that keeps the best Ritz vectors plus the residual
@@ -1892,7 +1892,7 @@ where
 ///
 /// Only one orientation of the matrix is used: the one whose major axis is
 /// the longer dimension, so `A x` and `A^T x` are a gather and a scatter into
-/// a short buffer ([major_gather], [minor_scatter]). An input in the other
+/// a short buffer (`major_gather`, `minor_scatter`). An input in the other
 /// orientation is transposed once, which holds a second copy next to the
 /// borrowed input; callers that can should hand over the long-major form and
 /// drop theirs. Values are read in their stored type and widened per element.

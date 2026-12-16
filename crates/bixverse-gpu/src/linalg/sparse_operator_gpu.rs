@@ -1,8 +1,8 @@
 //! The implicitly centred and scaled operator of the GPU sparse SVDs, held in
 //! blocks of rows of each orientation.
 //!
-//! wgpu caps every kernel argument at the device's per-binding size, so one
-//! array of values or indices stops at about a billion non-zeros. Both
+//! wgpu caps every kernel argument at the device's per-binding size (and the
+//! kernels index with u32), so one array of values or indices has a limit. Both
 //! products are row-wise over their own orientation and every output row
 //! depends only on its own sparse row plus global per-column terms, so each
 //! orientation is split by its rows: cells in CSR blocks, genes in CSC blocks.
@@ -46,7 +46,10 @@ fn usable_binding_bytes(client: &Client) -> usize {
 }
 
 /// Most non-zeros one block may hold: the largest value or index array that
-/// fits one binding.
+/// fits one binding, and never more than a u32 `indptr` can address.
+///
+/// The u32 cap matters on Vulkan with 64-bit shader indexing, where cubecl
+/// reports the whole heap as the page limit.
 ///
 /// ### Params
 ///
@@ -57,7 +60,7 @@ fn usable_binding_bytes(client: &Client) -> usize {
 /// The non-zeros per block.
 pub(crate) fn binding_block_nnz<T>(client: &Client) -> usize {
     let elem = std::mem::size_of::<T>().max(std::mem::size_of::<u32>());
-    usable_binding_bytes(client) / elem
+    (usable_binding_bytes(client) / elem).min(u32::MAX as usize)
 }
 
 /// Fail before any upload if a dense `[rows, width]` buffer of `T` will not

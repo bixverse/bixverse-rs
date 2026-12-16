@@ -164,7 +164,7 @@ pub struct PeakCallParams {
     pub min_length: Option<u32>,
     /// Largest gap merged into one peak; `None` takes MACS's tag size: 1 for
     /// insertions, the truncated mean length of the group's first
-    /// [`TAG_SIZE_SAMPLE`] fragments on the file's first chromosome for
+    /// `TAG_SIZE_SAMPLE` fragments on the file's first chromosome for
     /// fragment starts.
     pub max_gap: Option<u32>,
     /// Memory budget of the tags read at once in pass 1, in GB. With a tabix

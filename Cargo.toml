@@ -101,7 +101,3 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 # anndata Zarr (v2 and v3); same version and codecs as scx-core, so one copy
 zarrs = { version = "0.23.14", default-features = false, features = ["filesystem", "sharding", "crc32c", "zstd", "gzip", "zlib"] }
 zstd = "0.14.5"
-
-[patch.crates-io]
-# Until cnv-sc-rs 0.3.0 is on crates.io.
-cnv-sc-rs = { git = "https://github.com/bixverse/cnv-sc-rs", branch = "feat-ann-search-rs-bump" }

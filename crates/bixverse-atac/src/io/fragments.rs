@@ -702,8 +702,8 @@ fn example_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
 /// * `path` - The fragment file
 /// * `barcodes` - The requested cells, as indexed
 /// * `index` - Their index
-/// * `targets` - See [`Tally::check`]
-/// * `what` - See [`Tally::check`]
+/// * `targets` - See `Tally::check`
+/// * `what` - See `Tally::check`
 /// * `init` - New accumulator
 /// * `fold` - Consumer of `(accumulator, chromosome, fragments)`
 /// * `reduce` - Merge of two accumulators

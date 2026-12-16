@@ -4899,7 +4899,7 @@ impl FromRList for AprGroupedFit {
     /// Rebuild an [AprGroupedFit] from the list [`AprGroupedFit::to_r_list`]
     /// produced.
     ///
-    /// There is no shared gene axis to carry: [`AprResiduals::new`] derives it
+    /// There is no shared gene axis to carry: `AprResiduals::new` derives it
     /// from the per-model sets, so the round trip is the models, the per-cell
     /// totals and the group map.
     ///

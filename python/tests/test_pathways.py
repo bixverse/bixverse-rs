@@ -296,7 +296,7 @@ def test_smooth_scores_round_trip(sc):
     assert smooth.columns == ("type_1_knn", "type_2_knn")
     assert smooth.shape == res.shape
     np.testing.assert_array_equal(smooth.cell_indices, res.cell_indices)
-    same = pathways.smooth_scores(sc, res, decay=1.0)
+    same = pathways.smooth_scores(sc, res, decay=1)
     np.testing.assert_array_equal(same.values, res.values)
     up = pathways.smooth_scores(sc, res, up_only=True)
     assert np.all(up.values >= res.values)

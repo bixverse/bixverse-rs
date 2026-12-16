@@ -178,36 +178,32 @@ pub fn signed_delta(pos: f32, neg: f32, w_neg: f32) -> f32 {
     (pos - w_neg * neg).max(0.0)
 }
 
-/// Check every signature index against the gene axis
+/// Check every gene index of a set of signatures against the gene axis
 ///
-/// The kernel indexes a dense row directly, so an out of range gene has to
-/// error here rather than panic inside a rayon worker.
+/// The scoring kernels index a dense per-cell row directly, so an out of range
+/// gene has to error here rather than panic inside a rayon worker.
 ///
 /// ### Params
 ///
-/// * `sigs` - The signatures
+/// * `genes` - Every gene index of every signature
 /// * `n_genes` - Number of genes, the exclusive bound
 ///
 /// ### Returns
 ///
 /// `Ok(())`, or [CoreErrors::SliceIndexOutOfBounds] for the first offending
 /// index.
-fn validate_signatures(sigs: &[UcellSignature], n_genes: usize) -> Result<(), ScErrors> {
-    for sig in sigs {
-        if let Some(&gene) = sig
-            .positive
-            .iter()
-            .chain(&sig.negative)
-            .find(|&&g| g >= n_genes)
-        {
-            return Err(CoreErrors::SliceIndexOutOfBounds {
-                index: gene,
-                len: n_genes,
-            }
-            .into());
+pub(crate) fn check_gene_indices<'a>(
+    mut genes: impl Iterator<Item = &'a usize>,
+    n_genes: usize,
+) -> Result<(), ScErrors> {
+    match genes.find(|&&g| g >= n_genes) {
+        Some(&index) => Err(CoreErrors::SliceIndexOutOfBounds {
+            index,
+            len: n_genes,
         }
+        .into()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Write one cell's capped descending midranks into the dense rank row
@@ -436,7 +432,11 @@ pub fn calculate_ucell<S: SingleCellReading>(
     validate_params(&params)?;
 
     let n_genes = reader.dims().total_genes;
-    validate_signatures(sigs, n_genes)?;
+    check_gene_indices(
+        sigs.iter()
+            .flat_map(|s| s.positive.iter().chain(&s.negative)),
+        n_genes,
+    )?;
 
     let chunk_size = if streaming {
         STREAM_CHUNK_SIZE
@@ -457,8 +457,11 @@ pub fn calculate_ucell<S: SingleCellReading>(
                 || UcellScratch::new(n_genes, max_rank),
                 |scratch, cell| {
                     scratch.entries.clear();
+                    // explicit zeros are unexpressed, as in pyUCell
                     scratch.entries.extend(
-                        (0..cell.indices.len()).map(|i| (cell.data_raw.get(i), cell.indices[i])),
+                        (0..cell.indices.len())
+                            .map(|i| (cell.data_raw.get(i), cell.indices[i]))
+                            .filter(|e| e.0 > 0),
                     );
                     score_cell(scratch, sigs, &params)
                 },
@@ -492,7 +495,8 @@ pub fn calculate_ucell<S: SingleCellReading>(
 /// * `scores` - Row-major scores, cells x score columns
 /// * `n_cols` - Number of score columns
 /// * `knn` - Row-major neighbour indices, cells x `k_knn`, nearest first, self
-///   excluded
+///   excluded. A row that holds its own cell weighs it twice; pyUCell strips
+///   self loops, this does not
 /// * `k_knn` - Neighbours per row in `knn`
 /// * `k` - Neighbours to use, at most `k_knn`
 /// * `decay` - Weight decay per neighbour rank, in `[0, 1]`
@@ -808,6 +812,24 @@ mod tests {
         let counts = InMemoryCounts::from_sparse(&csr, None).unwrap();
         let in_memory =
             calculate_ucell(&counts.cells(), &sigs, &cells, Some(params), false, 0).unwrap();
+
+        // every zero stored explicitly scores as if it were left out
+        let flat: Vec<u32> = dense.concat();
+        let all_stored = CompressedSparseData2::from_parts(
+            flat.clone(),
+            (0..dense.len()).flat_map(|_| 0..8_u32).collect(),
+            (0..=dense.len() as u64).map(|r| r * 8).collect(),
+            Some(flat.iter().map(|&v| v as f32).collect()),
+            CompressedSparseFormat::Csr,
+            (dense.len(), 8),
+        );
+        let stored = InMemoryCounts::from_sparse(&all_stored, None).unwrap();
+        // a cap of 8 puts the zero blocks' midranks under it
+        let wide = UcellParams::new(8, 1.0, MissingGenes::Impute);
+        assert_eq!(
+            calculate_ucell(&stored.cells(), &sigs, &cells, Some(wide), false, 0).unwrap(),
+            calculate_ucell(&counts.cells(), &sigs, &cells, Some(wide), false, 0).unwrap()
+        );
 
         for streaming in [false, true] {
             let got = calculate_ucell(&reader, &sigs, &cells, Some(params), streaming, 0).unwrap();

@@ -416,7 +416,7 @@ pub fn run_nebula<S: SingleCellReading>(
 ///
 /// Everything around the fit is adapter work that the GPU path shares verbatim,
 /// so the one call that differs is a parameter. See
-/// [`bixverse_sc_gpu::nebula_gpu::run_nebula_gpu`] for the other caller.
+/// `bixverse_sc_gpu::nebula_gpu::run_nebula_gpu` for the other caller.
 ///
 /// ### Params
 ///

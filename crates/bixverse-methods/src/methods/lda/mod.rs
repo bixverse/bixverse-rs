@@ -161,7 +161,7 @@ pub struct LdaParams<F: BixverseFloat> {
     /// Maximum fixed-point iterations of the per-document E-step.
     pub inner_max_iter: usize,
     /// Relative L1 change in `gamma` below which the per-document E-step
-    /// stops. Relative rather than absolute, see [vb::e_step_document].
+    /// stops. Relative rather than absolute, see `vb::e_step_document`.
     pub inner_tol: F,
     /// Cadence, in iterations, for evaluating the bound and testing `tol`.
     pub check_every: usize,

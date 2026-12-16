@@ -6,7 +6,8 @@ reports the crate it vendored as `bixverse.__core_version__`.
 ## 0.5.2
 
 Builds against the `bixverse-rs` workspace at 0.15.0 (ann-search-rs 0.15.0,
-bonsai-rs 0.5.1) and needs `manifolds-rs` 0.9.0. Results can differ at the same
+bonsai-rs 0.5.1, cnv-sc-rs 0.3.0, edge-rs 0.6.0) and needs the `manifolds-rs`
+wheel 0.9.0 (crate 0.12.0). Results can differ at the same
 seed for k-means and IVF with up to 200 centroids, for kNN searches by ulps,
 and for every embedding with the spectral init (`bv.embed.umap`, `densmap`,
 `forceatlas2` by default), whose init now converges on large data.
@@ -21,6 +22,11 @@ and for every embedding with the spectral init (`bv.embed.umap`, `densmap`,
   miloR's neighbourhood groups and the expression tests on them.
 - `bv.de.test_proportions`: edgeR's quasi-binomial test on cell population
   proportions per sample.
+- `bv.pathways.ucell` with `UcellParams`: UCell signature scores.
+- `bv.pathways.aucell` and `ucell` take signed sets, `{"pos": [...], "neg":
+  [...]}`, and return UCell v2's delta score; `AucellParams.w_neg` weighs the
+  negative half.
+- `bv.pathways.smooth_scores`: UCell v2's kNN smoothing for any score matrix.
 - `EdgerQlParams` and `bv.de.test_nhoods` take `lfc` and `upshot`, a
   fold-change threshold on the QL test. The default `lfc=0.0` leaves results
   unchanged.
@@ -34,13 +40,19 @@ and for every embedding with the spectral init (`bv.embed.umap`, `densmap`,
 **Changed**
 
 - Meta cell methods run the single-cell implementations over the in-memory
-  counts. Meta cell norms can move by an ulp, `bv.pathways.aucell` and
-  `ucell` on `MetaCells` rank the normalised rather than the raw counts, and
-  meta cell `scenic_grn` with `correlated` batching keeps each batch within
-  a gene cluster, so its importances differ at the same seed.
-- The `mc_*` extension functions take the raw and normalised layers
+  counts. Meta cell norms can move by an ulp, and meta cell `scenic_grn` with
+  `correlated` batching keeps each batch within a gene cluster, so its
+  importances differ at the same seed. Meta cell raw counts must be
+  non-negative integers; fractional ones now raise.
+- The internal `_bixverse.mc_*` functions take the raw and normalised layers
   (`raw, norm, indices, indptr, shape`); `mc_hvg`, `mc_pca` and
   `mc_scenic_grn` take cell or gene indices instead of a subset matrix.
+- The Wilcoxon markers (`find_markers`, `find_all_markers`) use less memory
+  on large stores. Results are unchanged.
+- The GPU wheel's sparse PCA runs past the per-array device limit instead of
+  refusing. Results are unchanged.
+- `bv.io.upgrade_sc_store` writes a gene file it rebuilds from a v5 cell file
+  with the requested codec instead of always lz4. Reads are unchanged.
 
 ## 0.5.1
 

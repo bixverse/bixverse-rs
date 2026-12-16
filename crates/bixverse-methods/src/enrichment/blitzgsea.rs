@@ -167,14 +167,14 @@ impl BlitzGseaParams {
     /// ### Params
     ///
     /// * `permutations` - Random gene sets per anchor size. Defaults to
-    ///   [`BLITZ_DEFAULT_PERMUTATIONS`]
+    ///   `BLITZ_DEFAULT_PERMUTATIONS`
     /// * `anchors` - Log-spaced anchor sizes requested. Defaults to
-    ///   [`BLITZ_DEFAULT_ANCHORS`]
+    ///   `BLITZ_DEFAULT_ANCHORS`
     /// * `symmetric` - Pool both tails into one gamma. Defaults to `false`,
     ///   though a low permutation count forces it on regardless
     /// * `centre` - Centre the signature before scoring. Defaults to `true`
     /// * `ks_test` - Run the goodness-of-fit diagnostic. Defaults to `true`
-    /// * `seed` - Random seed. Defaults to [`BLITZ_DEFAULT_SEED`]
+    /// * `seed` - Random seed. Defaults to `BLITZ_DEFAULT_SEED`
     ///
     /// ### Returns
     ///

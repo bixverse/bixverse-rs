@@ -63,6 +63,22 @@ Worked through in [Differential expression with donor structure](../vignettes/di
         - get_differential_abundance_res
         - get_index_cells
         - get_params
+        - filter_nhoods
+        - de_nhoods
+        - MiloDe
+        - group_nhoods
+        - find_nhood_group_markers
+        - test_nhood_group_dge
+
+## Proportions
+
+::: bixverse.de
+    options:
+      show_root_heading: false
+      show_root_toc_entry: false
+      heading_level: 3
+      members:
+        - test_proportions
 
 ## MELD
 

@@ -6,7 +6,7 @@
 //!
 //! * [`fn@spmm_csr_forward`] computes `Y = A * X - 1 * c^T - r * x_sum^T` where
 //!   `c` is a precomputed correction vector and `r` is a per-row offset vector.
-//! * [`fn@spmm_csc_transpose`] computes
+//! * `spmm_csc_transpose` computes
 //!   `Z = (A^T * Q - mu * q_sum^T - 1 * d^T) / sigma` where `d` is a
 //!   precomputed column offset vector.
 //!
@@ -382,7 +382,7 @@ pub fn spmm_csr_plain<S: Float, A: Float>(
 
 /// Plain transpose SpMM: `Z = A^T * Q`.
 ///
-/// [`fn@spmm_csc_transpose`] with the centring and scaling terms dropped, for
+/// `spmm_csc_transpose` with the centring and scaling terms dropped, for
 /// the same reasons as [`fn@spmm_csr_plain`]. Uses the CSC of A, which is
 /// structurally a CSR of `A^T`.
 ///
@@ -843,7 +843,7 @@ where
     Ok(())
 }
 
-/// Dispatch [`fn@spmm_csc_transpose`] with shape and layout checks on the
+/// Dispatch `spmm_csc_transpose` with shape and layout checks on the
 /// sparse matrix.
 ///
 /// As with the forward launcher, dense tensors are not shape-checked here.
