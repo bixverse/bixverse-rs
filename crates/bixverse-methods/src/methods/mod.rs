@@ -8,9 +8,13 @@ pub mod coremo;
 pub mod dge_bulk;
 pub mod dgrdl;
 pub mod diffcor;
+/// Weighted gene co-expression network analysis.
+pub mod dynamic_tree_cut;
 pub mod graph_diffusions;
+pub mod hdwgcna;
 pub mod ica;
 pub mod lda;
+pub mod module_programmes;
 pub mod multi_cca;
 pub mod nmf_bulk;
 pub mod nmf_hals;
