@@ -15,6 +15,12 @@ use bixverse_sc_data::store::chunk::CsrCellChunk;
 /// read without growing peak memory much.
 const QC_CELL_BATCH_SIZE: usize = 100_000;
 
+/// Genes read per batch by [get_gene_set_perc_from_genes].
+///
+/// Bounds the raw gene chunks held at once for large gene sets; mitochondrial
+/// or ribosomal sets fit in a single batch.
+const QC_GENE_BATCH_SIZE: usize = 256;
+
 /// Fraction of a barcode's library taken by some subset of its counts.
 ///
 /// Guards the zero-library case. A barcode with no counts at all is reachable
@@ -387,6 +393,78 @@ pub fn get_gene_set_perc_streaming<S: SingleCellReading>(
         println!(
             "Finished the gene set proportion calculations: {:.2?}",
             end_total
+        );
+    }
+
+    Ok(results)
+}
+
+/// Calculates the percentage within the gene set(s) from the gene-based store
+///
+/// Same output as [get_gene_set_perc], but reads only the genes of the sets
+/// from the gene-based store and scatters their raw counts into per-cell sums,
+/// so the cost scales with the non-zeros of the sets rather than of the whole
+/// matrix. Library sizes come from the cell-based store's library table.
+///
+/// ### Params
+///
+/// * `gene_reader` - Reader over the gene-based count store.
+/// * `cell_reader` - Reader over the matching cell-based count store.
+/// * `gene_indices` - Vector of index positions of the genes of interest
+/// * `cell_indices` - Vector of cell positions to use.
+/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
+///   verbosity.
+///
+/// ### Returns
+///
+/// A vector with the percentages of these genes over the total reads.
+pub fn get_gene_set_perc_from_genes<G: SingleCellReading, C: SingleCellReading>(
+    gene_reader: &G,
+    cell_reader: &C,
+    gene_indices: Vec<Vec<u32>>,
+    cell_indices: &[usize],
+    verbose: usize,
+) -> Result<Vec<Vec<f32>>, ScErrors> {
+    let verbosity = parse_verbosity_level(verbose);
+    let start_total = Instant::now();
+
+    let dims = gene_reader.dims();
+    let library_sizes = cell_reader.read_cell_library_sizes(cell_indices)?;
+    let mut sums = vec![0u64; dims.total_cells];
+
+    let results = gene_indices
+        .iter()
+        .map(|gene_set| {
+            // a gene listed twice counts once, as in the mask of the cell path
+            let mut genes: Vec<usize> = gene_set
+                .iter()
+                .map(|&g| g as usize)
+                .filter(|&g| g < dims.total_genes)
+                .collect();
+            genes.sort_unstable();
+            genes.dedup();
+
+            sums.fill(0);
+            for batch in genes.chunks(QC_GENE_BATCH_SIZE) {
+                for chunk in gene_reader.read_gene_parallel_raw(batch)? {
+                    for (k, &cell) in chunk.indices.iter().enumerate() {
+                        sums[cell as usize] += chunk.data_raw.get(k) as u64;
+                    }
+                }
+            }
+
+            Ok(cell_indices
+                .iter()
+                .zip(&library_sizes)
+                .map(|(&c, &lib)| fraction_of_library(sums[c] as f32, lib))
+                .collect())
+        })
+        .collect::<Result<Vec<Vec<f32>>, ScErrors>>()?;
+
+    if verbosity.normal_verbosity() {
+        println!(
+            "Finished the gene set proportion calculations: {:.2?}",
+            start_total.elapsed()
         );
     }
 

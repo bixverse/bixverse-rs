@@ -11,7 +11,7 @@
 //! caller can cast them to a DuckDB ENUM.
 
 use hdf5::File;
-use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType, ZstdLevel};
+use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType};
 use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DataType, DoubleType, Int32Type};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
@@ -25,13 +25,10 @@ use crate::h5::h5ad_frame::{ColumnData, H5adFrame, read_frame};
 use crate::h5::tenx::{TenxVersion, read_string_dataset};
 use crate::prelude::*;
 
-/// Rows per Parquet row group. DuckDB parallelises a scan over row groups, so
-/// a multi-million row table should not land in one. Not tuned.
-const ROW_GROUP_ROWS: usize = 1 << 20;
-
-/// zstd level for the column chunks. The file is read once and deleted, so the
-/// fastest level is the right trade.
-const ZSTD_LEVEL: i32 = 1;
+/// Rows per Parquet row group, DuckDB's own row group size. DuckDB scans one
+/// row group per thread, so a table of a million cells needs several of them
+/// to ingest in parallel.
+const ROW_GROUP_ROWS: usize = 122_880;
 
 ///////////
 // Types //
@@ -367,8 +364,8 @@ fn write_optional<T: DataType>(
     Ok(())
 }
 
-/// Write the columns to a Parquet file, all OPTIONAL, zstd, row groups of
-/// [`ROW_GROUP_ROWS`]
+/// Write the columns to a Parquet file, all OPTIONAL, uncompressed (the file
+/// is read once and deleted), row groups of [`ROW_GROUP_ROWS`]
 ///
 /// ### Params
 ///
@@ -409,7 +406,7 @@ fn write_parquet(
     );
     let props = Arc::new(
         WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::try_new(ZSTD_LEVEL)?))
+            .set_compression(Compression::UNCOMPRESSED)
             .build(),
     );
 

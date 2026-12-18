@@ -16,8 +16,9 @@ default = ["analysis"]
 ## and with it `faer`, SIMD and nearest neighbour search. Switch it off for a
 ## reader that only needs the store formats.
 analysis = ["dep:bixverse-core", "dep:faer"]
-## The h5ad and 10x h5 readers and writers. Pulls in HDF5.
-h5 = ["dep:hdf5", "dep:hdf5-sys", "dep:ndarray"]
+## The h5ad and 10x h5 readers and writers. Pulls in HDF5, and libdeflate
+## (C, built with `cc`) for the parallel chunk inflate.
+h5 = ["dep:hdf5", "dep:hdf5-sys", "dep:ndarray", "dep:libdeflater"]
 ## Compile the bundled HDF5 C library from source. Leave it off to link an
 ## external libhdf5 found via `HDF5_DIR` or pkg-config, which is what the R
 ## package does on Windows: `hdf5-metno-src` names its output with the host
@@ -64,6 +65,7 @@ hdf5-sys = { workspace = true, optional = true }
 indexmap.workspace = true
 libm.workspace = true
 lz4_flex.workspace = true
+libdeflater = { workspace = true, optional = true }
 memchr.workspace = true
 memmap2.workspace = true
 ndarray = { workspace = true, optional = true }

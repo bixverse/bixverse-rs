@@ -3,13 +3,13 @@
 Versions here track the Python package, not the `bixverse-rs` crate. A wheel
 reports the crate it vendored as `bixverse.__core_version__`.
 
-## 0.5.2
+## 0.6.0
 
 Builds against the `bixverse-rs` workspace at 0.15.0 (ann-search-rs 0.15.0,
 bonsai-rs 0.5.1, cnv-sc-rs 0.3.0, edge-rs 0.6.0) and needs the `manifolds-rs`
 wheel 0.9.0 (crate 0.12.0). Results can differ at the same
-seed for k-means and IVF with up to 200 centroids, for kNN searches by ulps,
-and for every embedding with the spectral init (`bv.embed.umap`, `densmap`,
+seed for k-means and IVF with up to 200 centroids, Leiden, the sparse PCA,
+for kNN searches by ulps, and for every embedding with the spectral init (`bv.embed.umap`, `densmap`,
 `forceatlas2` by default), whose init now converges on large data.
 
 **Features**
@@ -53,6 +53,19 @@ and for every embedding with the spectral init (`bv.embed.umap`, `densmap`,
   refusing. Results are unchanged.
 - `bv.io.upgrade_sc_store` writes a gene file it rebuilds from a v5 cell file
   with the requested codec instead of always lz4. Reads are unchanged.
+- Leiden (`bv.graph.find_clusters`, and fast clusters with
+  `algorithm="leiden"`) defaults to `local_moving="coloured"`. Partitions
+  differ at the same seed; `local_moving="queue"` gives the previous ones.
+  Louvain partitions on large graphs can differ too.
+- The sparse PCA differs by ulps at the same seed, and now repeats bit for bit
+  across runs, which it did not.
+- `bv.qc.gene_set_proportions` reads only the set's genes from the gene file
+  when the store has one. Results are unchanged. The internal
+  `_bixverse.gene_set_perc` takes `f_path_gene` after `f_path_cell`.
+- Loading a CSR h5ad reads the counts one time fewer, and h5 chunks inflate
+  through libdeflate. Stores are unchanged.
+- `bv.nmf.nmf_k_sweep` (CPU, GPU, MLX) seeds each rank from the rank, not its
+  position in `k_range`. Sweep results differ at the same seed.
 
 ## 0.5.1
 

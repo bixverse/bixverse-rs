@@ -14,6 +14,7 @@ use std::time::Instant;
 use crate::graph::graph_structures::UnionFind;
 use crate::prelude::*;
 use bixverse_core::core::math::sparse::{CompressedSparseData2, CompressedSparseFormat};
+use bixverse_sparse::sparse::ScatterPtr;
 
 ///////////
 // Const //
@@ -23,9 +24,13 @@ use bixverse_core::core::math::sparse::{CompressedSparseData2, CompressedSparseF
 /// rescue.
 const MIN_COMPONENT_SIZE: usize = 10;
 
-/// Rows per rayon task in the sNN pass. Each task owns one `n`-long score
-/// buffer, so this bounds how often that buffer is allocated rather than how
-/// the work is balanced.
+/// Most per-row counters the sNN transpose holds across its blocks (`u32`
+/// each), so the number of parallel blocks shrinks on very large graphs
+/// rather than the memory growing with the thread count.
+const SNN_TRANSPOSE_MAX_COUNTS: usize = 1 << 26;
+
+/// Rows per rayon task in the sNN pass. The `n`-long score buffer is reused
+/// across the tasks of a worker, so this only sets the balancing grain.
 const SNN_ROW_CHUNK: usize = 2048;
 
 /// umap-learn's `SMOOTH_K_TOLERANCE`: binary-search tolerance and the
@@ -731,58 +736,60 @@ where
     lower
         .par_chunks_mut(SNN_ROW_CHUNK)
         .enumerate()
-        .for_each(|(c, chunk)| {
-            let mut scores = vec![u32::MAX; n];
-            let mut added: Vec<u32> = Vec::with_capacity(256);
-            for (off, out) in chunk.iter_mut().enumerate() {
-                let j = c * SNN_ROW_CHUNK + off;
-                added.clear();
-                for r in 0..=k {
-                    let v = if r == 0 {
-                        j
-                    } else {
-                        idx[j * k + r - 1] as usize
-                    };
-                    for &(o, o_rank) in &rev[rev_ptr[v]..rev_ptr[v + 1]] {
-                        if (o as usize) >= j {
-                            continue;
-                        }
-                        let s = &mut scores[o as usize];
-                        match similarity {
-                            SnnSimilarity::Jaccard => {
-                                if *s == u32::MAX {
-                                    *s = 1;
-                                    added.push(o);
-                                } else {
-                                    *s += 1;
-                                }
+        .for_each_init(
+            || (vec![u32::MAX; n], Vec::<u32>::with_capacity(256)),
+            |(scores, added), (c, chunk)| {
+                for (off, out) in chunk.iter_mut().enumerate() {
+                    let j = c * SNN_ROW_CHUNK + off;
+                    added.clear();
+                    for r in 0..=k {
+                        let v = if r == 0 {
+                            j
+                        } else {
+                            idx[j * k + r - 1] as usize
+                        };
+                        // each reverse list ascends in o
+                        for &(o, o_rank) in &rev[rev_ptr[v]..rev_ptr[v + 1]] {
+                            if (o as usize) >= j {
+                                break;
                             }
-                            SnnSimilarity::Rank => {
-                                let comb = r as u32 + o_rank;
-                                if *s == u32::MAX {
-                                    *s = comb;
-                                    added.push(o);
-                                } else if comb < *s {
-                                    *s = comb;
+                            let s = &mut scores[o as usize];
+                            match similarity {
+                                SnnSimilarity::Jaccard => {
+                                    if *s == u32::MAX {
+                                        *s = 1;
+                                        added.push(o);
+                                    } else {
+                                        *s += 1;
+                                    }
+                                }
+                                SnnSimilarity::Rank => {
+                                    let comb = r as u32 + o_rank;
+                                    if *s == u32::MAX {
+                                        *s = comb;
+                                        added.push(o);
+                                    } else if comb < *s {
+                                        *s = comb;
+                                    }
                                 }
                             }
                         }
                     }
+                    added.sort_unstable();
+                    out.extend(added.iter().filter_map(|&o| {
+                        let s = scores[o as usize];
+                        let w: T = match similarity {
+                            SnnSimilarity::Jaccard => snn_weight(s, 0, k, similarity),
+                            SnnSimilarity::Rank => snn_weight(0, s, k, similarity),
+                        };
+                        (w >= prune).then_some((o, w))
+                    }));
+                    for &o in added.iter() {
+                        scores[o as usize] = u32::MAX;
+                    }
                 }
-                added.sort_unstable();
-                out.extend(added.iter().filter_map(|&o| {
-                    let s = scores[o as usize];
-                    let w: T = match similarity {
-                        SnnSimilarity::Jaccard => snn_weight(s, 0, k, similarity),
-                        SnnSimilarity::Rank => snn_weight(0, s, k, similarity),
-                    };
-                    (w >= prune).then_some((o, w))
-                }));
-                for &o in &added {
-                    scores[o as usize] = u32::MAX;
-                }
-            }
-        });
+            },
+        );
 
     let n_rescued = if rescue {
         rescue_small_components(idx, k, n, similarity, &mut lower)
@@ -796,7 +803,10 @@ where
 /// Mirror sorted lower-triangle lists into a symmetric CSR.
 ///
 /// Row `r` holds its own lower list followed by the `j > r` that listed it,
-/// in ascending `j`, so every row comes out sorted.
+/// in ascending `j`, so every row comes out sorted. The mirrored half is a
+/// counting-sort transpose over blocks of `j`: each block counts its entries
+/// per row, the counts turn into per-block cursors, and the blocks scatter in
+/// parallel into disjoint slots, in block order within every row.
 ///
 /// ### Params
 ///
@@ -810,18 +820,42 @@ fn lower_to_graph<T>(lower: &[Vec<(u32, T)>], n: usize) -> SparseGraph<T>
 where
     T: BixverseFloat + Send + Sync + Sum,
 {
-    let mut lens: Vec<usize> = lower.iter().map(|r| r.len()).collect();
-    for row in lower {
-        for &(i, _) in row {
-            lens[i as usize] += 1;
-        }
+    let n_blocks = rayon::current_num_threads()
+        .min(SNN_TRANSPOSE_MAX_COUNTS / n.max(1))
+        .max(1);
+    let block = n.div_ceil(n_blocks).max(1);
+
+    // per block, then turned in place into each block's first slot per row,
+    // relative to the row start; a row's degree fits a u32
+    let mut rel: Vec<Vec<u32>> = lower
+        .par_chunks(block)
+        .map(|rows| {
+            let mut counts = vec![0u32; n];
+            for row in rows {
+                for &(i, _) in row {
+                    counts[i as usize] += 1;
+                }
+            }
+            counts
+        })
+        .collect();
+    let mut running: Vec<u32> = lower.par_iter().map(|r| r.len() as u32).collect();
+    for counts in &mut rel {
+        counts
+            .par_iter_mut()
+            .zip(running.par_iter_mut())
+            .for_each(|(c, r)| {
+                let cnt = *c;
+                *c = *r;
+                *r += cnt;
+            });
     }
+    let lens: Vec<usize> = running.iter().map(|&r| r as usize).collect();
     let ptr = offsets(&lens);
     let mut indices = vec![0u32; ptr[n]];
     let mut data = vec![T::zero(); ptr[n]];
 
-    // own lower entries first, in parallel
-    let mut cursor: Vec<usize> = (0..n).map(|r| ptr[r] + lower[r].len()).collect();
+    // own lower entries first
     row_slices_mut(&mut indices, &ptr)
         .into_par_iter()
         .zip(row_slices_mut(&mut data, &ptr))
@@ -832,15 +866,30 @@ where
                 dx[e] = v;
             }
         });
-    // then the upper half, ascending j keeps each row sorted
-    for (j, row) in lower.iter().enumerate() {
-        for &(i, v) in row {
-            let p = &mut cursor[i as usize];
-            indices[*p] = j as u32;
-            data[*p] = v;
-            *p += 1;
-        }
-    }
+
+    let idx_ptr = ScatterPtr(indices.as_mut_ptr());
+    let data_ptr = ScatterPtr(data.as_mut_ptr());
+    lower
+        .par_chunks(block)
+        .zip(rel.par_iter_mut())
+        .enumerate()
+        .for_each(|(b, (rows, cursor))| {
+            let (idx_ptr, data_ptr) = (&idx_ptr, &data_ptr);
+            for (off, row) in rows.iter().enumerate() {
+                let j = (b * block + off) as u32;
+                for &(i, v) in row {
+                    let i = i as usize;
+                    let p = ptr[i] + cursor[i] as usize;
+                    cursor[i] += 1;
+                    // SAFETY: slot `p` lies in this block's run of row `i`,
+                    // which the cursors reserved for it alone
+                    unsafe {
+                        idx_ptr.write(p, j);
+                        data_ptr.write(p, v);
+                    }
+                }
+            }
+        });
     csr_to_graph(ptr, indices, data, n)
 }
 

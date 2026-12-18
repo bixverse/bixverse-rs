@@ -489,11 +489,10 @@ fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> s
 ///
 /// `true` if the stream inflated to exactly `dst.len()` bytes.
 fn inflate(src: &[u8], dst: &mut [u8]) -> bool {
-    let mut stream = flate2::Decompress::new(true);
-    matches!(
-        stream.decompress(src, dst, flate2::FlushDecompress::Finish),
-        Ok(flate2::Status::StreamEnd)
-    ) && stream.total_out() as usize == dst.len()
+    // libdeflate decodes a whole buffer at once, the shape of an h5 chunk
+    libdeflater::Decompressor::new()
+        .zlib_decompress(src, dst)
+        .is_ok_and(|n| n == dst.len())
 }
 
 /// Undo the HDF5 shuffle filter.

@@ -411,23 +411,20 @@ def get_ids(con: duckdb.DuckDBPyConnection, table: Table) -> np.ndarray:
     """
     key, id_col = TABLE_KEYS[table]
     check_table(con, table)
-    rows = con.execute(
-        f"SELECT {_qi(key)}, {_qi(id_col)} FROM {_qi(table)} ORDER BY {_qi(key)}"
-    ).fetchall()
-    idx = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
-    if not np.array_equal(idx, np.arange(1, len(rows) + 1)):
+    frame = _fetch(
+        con, f"SELECT {_qi(key)}, {_qi(id_col)} FROM {_qi(table)} ORDER BY {_qi(key)}"
+    )
+    if not np.array_equal(frame[key].to_numpy(), np.arange(1, frame.height + 1)):
         raise ValueError(f"{table}.{key} is not a contiguous 1..n index")
-    return np.array([r[1] for r in rows], dtype=object)
+    return np.asarray(frame[id_col].to_list(), dtype=object)
 
 
 @beartype
 def get_cells_to_keep(con: duckdb.DuckDBPyConnection) -> np.ndarray:
     """0-based indices of the cells with `to_keep = TRUE`, ascending."""
     check_table(con, "obs")
-    rows = con.execute(
-        "SELECT cell_idx FROM obs WHERE to_keep ORDER BY cell_idx"
-    ).fetchall()
-    return np.fromiter((r[0] - 1 for r in rows), dtype=np.uint32, count=len(rows))
+    frame = _fetch(con, "SELECT cell_idx FROM obs WHERE to_keep ORDER BY cell_idx")
+    return (frame["cell_idx"].to_numpy() - 1).astype(np.uint32)
 
 
 #####################

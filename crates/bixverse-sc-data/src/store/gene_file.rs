@@ -36,6 +36,15 @@ const GENE_FILE_READ_BATCH: usize = 2_048;
 /// than the whole phase.
 const GENE_FILE_WRITE_BATCH: usize = 1_024;
 
+/// Pairs buffered per gene in the single-layer scatter before they are copied
+/// out as one block.
+///
+/// Each worker scatters into thousands of gene runs at once, far more write
+/// streams than a core tracks, so storing pairs one by one misses on nearly
+/// every write. The buffers cost `GENE_FILE_WC_PAIRS * 8` bytes per gene of
+/// the phase and worker. Not tuned.
+const GENE_FILE_WC_PAIRS: usize = 16;
+
 /// Stored bytes per non-zero in the phase buffers: raw `u32` and cell index
 /// `u32`. Callers size `max_nnz_in_memory` from it (the R side divides its
 /// memory budget by it).
@@ -359,6 +368,12 @@ fn write_gene_file_impl(
             .par_iter()
             .zip(cursors.par_chunks_mut(n_phase.max(1)))
             .try_for_each(|(&(start, end), cursor)| {
+                // the whole Sync wrapper, not its raw pointer field
+                let pair_ptr = &pair_ptr;
+                // per-gene write-combining blocks of the pairs path
+                let wc_len = if pairs_path { n_phase } else { 0 };
+                let mut wc = vec![[0u32; 2]; wc_len * GENE_FILE_WC_PAIRS];
+                let mut fill = vec![0u8; wc_len];
                 for batch_start in (start..end).step_by(GENE_FILE_READ_BATCH) {
                     let batch_end = (batch_start + GENE_FILE_READ_BATCH).min(end);
                     if skip_norm {
@@ -393,16 +408,33 @@ fn write_gene_file_impl(
                                 let hi = genes.partition_point(|&g| (g as usize) < g1);
                                 for k in lo..hi {
                                     let local = genes[k] as usize - g0;
+                                    if pairs_path {
+                                        let f = fill[local] as usize;
+                                        let block = local * GENE_FILE_WC_PAIRS;
+                                        wc[block + f] = [counts[k], cell as u32];
+                                        if f + 1 < GENE_FILE_WC_PAIRS {
+                                            fill[local] += 1;
+                                            continue;
+                                        }
+                                        // SAFETY: as below; the block is the
+                                        // next GENE_FILE_WC_PAIRS slots of the run
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                wc[block..].as_ptr(),
+                                                pair_ptr.0.add(cursor[local]),
+                                                GENE_FILE_WC_PAIRS,
+                                            );
+                                        }
+                                        cursor[local] += GENE_FILE_WC_PAIRS;
+                                        fill[local] = 0;
+                                        continue;
+                                    }
                                     let pos = cursor[local];
                                     cursor[local] += 1;
                                     // SAFETY: as below
                                     unsafe {
-                                        if pairs_path {
-                                            pair_ptr.write(pos, [counts[k], cell as u32]);
-                                        } else {
-                                            raw_ptr.write(pos, counts[k]);
-                                            idx_ptr.write(pos, cell as u32);
-                                        }
+                                        raw_ptr.write(pos, counts[k]);
+                                        idx_ptr.write(pos, cell as u32);
                                     }
                                 }
                             },
@@ -428,6 +460,16 @@ fn write_gene_file_impl(
                                 idx_ptr.write(pos, cell_id);
                             }
                         }
+                    }
+                }
+                for (local, &f) in fill.iter().enumerate().filter(|&(_, &f)| f > 0) {
+                    // SAFETY: as above; the partial block ends the run
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            wc[local * GENE_FILE_WC_PAIRS..].as_ptr(),
+                            pair_ptr.0.add(cursor[local]),
+                            f as usize,
+                        );
                     }
                 }
                 Ok::<(), ScDataErrors>(())

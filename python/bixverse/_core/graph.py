@@ -447,8 +447,7 @@ def find_clusters(
         min_gain: With a negative `n_iterations`, also stop once an
             iteration gains no more than this.
         local_moving: `"queue"` (Traag's sequential queue) or `"coloured"`
-            (parallel colour classes on large levels). `None` is `"queue"` for
-            Leiden and `"coloured"` for Louvain.
+            (parallel colour classes on large levels). `None` is `"coloured"`.
         node_order: Visit order of the queue, `"bfs"` (sweep in BFS order
             from a random start, about half the work) or `"shuffle"` (as
             igraph). `None` is `"bfs"` for Leiden and `"shuffle"` for

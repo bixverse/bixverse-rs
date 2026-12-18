@@ -21,7 +21,8 @@ pub enum NmfPreprocessing {
     None,
     /// Scale each column (features) by the standard deviation.
     SdScaling,
-    /// Scale each column (features) by the squared standard deviation.
+    /// Scale each column (features) by the square root of the standard
+    /// deviation.
     SqrtSdScaling,
 }
 

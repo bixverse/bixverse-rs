@@ -33,7 +33,8 @@ use bixverse_methods::methods::nmf_hals::nmf_preprocessing::{
 };
 use bixverse_methods::methods::nmf_hals::sparse::SparseInput;
 use bixverse_methods::methods::nmf_hals::{
-    HalsOpts, NmfInit, NmfInput, NmfResult, StabilisedNmfResult, nndsvd_from_svd, random_init,
+    HalsOpts, NmfInit, NmfInput, NmfResult, StabilisedNmfResult, check_solver_args,
+    nndsvd_from_svd, random_init,
 };
 
 ////////////
@@ -322,7 +323,8 @@ impl HalsKernels {
     /// X[i, s]) / G[r, r])` for every `r` in order. Covers the H sweep with
     /// `X = H^T`, `G = W^T W`, `P = (W^T V)^T`, and the W sweep with `X = W`,
     /// `G = H H^T`, `P = V H^T`. A component with a non-positive Gram diagonal
-    /// is skipped, as on the CPU.
+    /// is skipped. The CPU sweeps write `eps` there instead, so the two differ on
+    /// a fully collapsed component.
     ///
     /// ### Params
     ///
@@ -817,6 +819,8 @@ impl MlxNmfSolve {
 /// ### Errors
 ///
 /// * `MlxNmfRankTooLarge` if `k` is zero or above [`NMF_MAX_RANK`].
+/// * `InvalidArgument` if `k` is above `min(m, n)`, or if `max_iter` or
+///   `check_every` is 0, as on the CPU.
 /// * `NmfRankTooLarge` if NNDSVD is requested and `V` has fewer than `k`
 ///   singular values.
 /// * `MlxError` from the device path.
@@ -828,6 +832,7 @@ pub fn nmf_hals_mlx_device(
 ) -> Result<MlxNmfSolve, MlxErrors> {
     check_rank(k)?;
     let (m, n) = v.shape();
+    check_solver_args((m, n), k, opts.max_iter, opts.check_every)?;
     let sq_frob = v.sq_frob();
     let verbosity = parse_verbosity_level(verbose);
 
@@ -883,9 +888,7 @@ pub fn nmf_hals_mlx_device(
         }
     }
 
-    // `n_iter == 0` when `max_iter` is zero, and zero is a multiple of
-    // everything, so without the first clause the loss stays at infinity.
-    if n_iter == 0 || !n_iter.is_multiple_of(opts.check_every) {
+    if !n_iter.is_multiple_of(opts.check_every) {
         final_loss = objective(v, &w, &h_t, k)?;
     }
     eval_all(&[&w, &h_t], false)?;
@@ -951,7 +954,8 @@ pub fn nmf_hals_mlx(
 /// ### Returns
 ///
 /// A [`StabilisedNmfResult`] with column-bound `W`, per-run `H`, per-run losses
-/// and convergence flags, and the index of the lowest-loss run.
+/// and convergence flags, and the index of the lowest-loss run. `InvalidArgument`
+/// for `n_runs == 0` and for the arguments [`nmf_hals_mlx_device`] rejects.
 pub fn stabilised_nmf_mlx(
     v: &impl MlxNmfData,
     k: usize,
@@ -960,7 +964,10 @@ pub fn stabilised_nmf_mlx(
     opts: &HalsOpts<f32>,
     verbose: usize,
 ) -> Result<StabilisedNmfResult<f32>, MlxErrors> {
-    assert!(n_runs >= 1, "n_runs must be >= 1");
+    if n_runs == 0 {
+        let err = CoreErrors::InvalidArgument("NMF: n_runs must be at least 1".into());
+        return Err(MethodsErrors::from(err).into());
+    }
     let verbosity = parse_verbosity_level(verbose);
     let inner_verbose = verbose.saturating_sub(1);
 
@@ -968,7 +975,7 @@ pub fn stabilised_nmf_mlx(
     for i in 0..n_runs {
         let opts_i = HalsOpts {
             init: NmfInit::Random {
-                seed: base_seed + i as u64,
+                seed: base_seed.wrapping_add(i as u64),
             },
             ..opts.clone()
         };
@@ -1257,7 +1264,12 @@ pub fn nmf_consensus_mlx(
 /// * `v` - Device-resident `V`
 /// * `k_range` - Ranks to evaluate, non-empty, every entry at least two
 /// * `n_runs` - Restarts per rank, at least two
-/// * `base_seed` - Seed offset; each rank gets a disjoint block of seeds
+/// * `base_seed` - Seed offset. Rank `k` restarts from seed
+///   `base_seed.wrapping_add(k * n_runs)`, so ranks never share a restart and a
+///   row does not depend on where `k` sits in `k_range`. To reproduce the row
+///   for `k`, call [`nmf_consensus_mlx`] with `base_seed` set to
+///   `base_seed.wrapping_add((k * n_runs) as u64)` and the same `n_runs`, `opts`
+///   and `params`.
 /// * `opts` - Solver options; the `init` field is ignored by the restarts
 /// * `params` - Optional [`ConsensusParams`], defaulted if `None`
 /// * `verbose` - `0` silent, `1` normal, `2` detailed
@@ -1291,6 +1303,11 @@ pub fn nmf_k_sweep_mlx(
     if let Some(&k) = k_range.iter().find(|&&k| k < 2) {
         return Err(MethodsErrors::NmfConsensusInvalidK { k }.into());
     }
+    // Reject an impossible rank before any restart runs, not midway through.
+    for &k in k_range {
+        check_rank(k)?;
+        check_solver_args(v.shape(), k, opts.max_iter, opts.check_every)?;
+    }
 
     let params = params.unwrap_or_default();
     let verbosity = parse_verbosity_level(verbose);
@@ -1309,12 +1326,15 @@ pub fn nmf_k_sweep_mlx(
             );
         }
 
-        let seed = base_seed + (i * n_runs) as u64;
+        let seed = base_seed.wrapping_add((k * n_runs) as u64);
         let restarts = stabilised_nmf_mlx(v, k, n_runs, seed, opts, inner_verbose)?;
 
+        // Every pooled component the filter did not keep counts as dropped.
+        let mut dropped_on_failure = 0;
         let clusters = match consensus_from_restarts(&restarts, k, &params, inner_verbose) {
             Ok(clusters) => Some(clusters),
             Err(MethodsErrors::NmfConsensusTooFewComponents { n_surviving, .. }) => {
+                dropped_on_failure = k * n_runs - n_surviving;
                 if verbosity.normal_verbosity() {
                     println!(
                         "  k = {}: only {} components survived the density filter (need {}); stability not scored",
@@ -1332,7 +1352,10 @@ pub fn nmf_k_sweep_mlx(
             best_error: restarts.losses[restarts.best_idx] / denom,
             median_error: median(&restarts.losses) / denom,
             consensus_failed: clusters.is_none(),
-            n_dropped: clusters.as_ref().map(|c| c.n_dropped).unwrap_or(k * n_runs),
+            n_dropped: clusters
+                .as_ref()
+                .map(|c| c.n_dropped)
+                .unwrap_or(dropped_on_failure),
             n_empty_clusters: clusters.as_ref().map(|c| c.n_empty_clusters).unwrap_or(0),
             n_converged: restarts.converged.iter().filter(|&&c| c).count(),
         });
@@ -1874,19 +1897,44 @@ mod tests {
         }
     }
 
+    /// Arguments the solver cannot honour are an `Err`, as on the CPU.
     #[test]
-    fn test_zero_iterations_reports_a_finite_loss() {
+    fn test_rejects_invalid_arguments() {
         let (m, n, k) = (30usize, 20usize, 3usize);
         let v = build_v(m, n, k);
         let input = MlxDenseNmfInput::new(v.as_ref()).unwrap();
-        let opts = HalsOpts::<f32> {
-            max_iter: 0,
+        let ok = HalsOpts::<f32> {
+            max_iter: 20,
             init: NmfInit::Random { seed: 1 },
             ..HalsOpts::default()
         };
-        let res = nmf_hals_mlx(&input, k, &opts, 0).unwrap();
-        assert_eq!(res.n_iter, 0);
-        assert!(res.final_loss.is_finite());
+        let zero_iter = HalsOpts {
+            max_iter: 0,
+            ..ok.clone()
+        };
+        let no_check = HalsOpts {
+            check_every: 0,
+            ..ok.clone()
+        };
+        let invalid = |e: MlxErrors| {
+            matches!(
+                e,
+                MlxErrors::Methods(MethodsErrors::Core(CoreErrors::InvalidArgument(_)))
+            )
+        };
+
+        for (k, opts) in [(n + 1, &ok), (k, &zero_iter), (k, &no_check)] {
+            assert!(invalid(nmf_hals_mlx(&input, k, opts, 0).err().unwrap()));
+            assert!(invalid(
+                nmf_k_sweep_mlx(&input, &[2, k], 2, 0, opts, None, 0)
+                    .err()
+                    .unwrap()
+            ));
+        }
+        assert!(invalid(
+            stabilised_nmf_mlx(&input, k, 0, 0, &ok, 0).err().unwrap()
+        ));
+        assert!(nmf_hals_mlx(&input, n, &ok, 0).is_ok());
     }
 
     /// Exact rank-k product with clearly separated components.

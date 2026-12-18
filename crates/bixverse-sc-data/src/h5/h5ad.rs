@@ -525,7 +525,9 @@ pub fn write_h5_counts<P: AsRef<Path>>(
 ///
 /// This function will avoid (as far as possible) loading in the data into
 /// memory and leverage direct streaming to disk where possible. Works best
-/// with data that is already stored in CSR on disk (assuming genes * cells).
+/// with data that is already stored in CSR on disk (assuming genes * cells):
+/// that layout takes [`write_h5_csr_fused`], which decompresses the values
+/// once.
 ///
 /// ### Params
 ///
@@ -559,6 +561,33 @@ pub fn stream_h5_counts<P: AsRef<Path>>(
     max_nnz_in_memory: Option<usize>,
     verbose: bool,
 ) -> Result<(usize, usize, CellQuality), ScDataErrors> {
+    let format = parse_h5ad_format(h5ad_format)
+        .ok_or_else(|| ScDataErrors::UnsupportedH5adFormat(h5ad_format.to_string()))?;
+    if matches!(format, H5ADFormat::Csr) {
+        check_ann_filters(h5_path.as_ref(), &raw_slot, &format)?;
+        if verbose {
+            println!("Reading CSR h5ad: gene pass, then QC while writing the cells...");
+        }
+        let (file_quality, mut cell_qc) = write_h5_csr_fused(
+            h5_path.as_ref(),
+            bin_path.as_ref(),
+            (no_cells, no_genes),
+            cell_quality,
+            &raw_slot,
+            verbose,
+        )?;
+        if verbose {
+            print_h5ad_quality(&file_quality, (no_cells, no_genes));
+        }
+        cell_qc.set_cell_indices(&file_quality.cells_to_keep);
+        cell_qc.set_gene_indices(&file_quality.genes_to_keep);
+        return Ok((
+            file_quality.cells_to_keep.len(),
+            file_quality.genes_to_keep.len(),
+            cell_qc,
+        ));
+    }
+
     if verbose {
         println!("Step 1/3: Analysing data structure and calculating QC metrics...");
     }
@@ -1089,6 +1118,52 @@ pub(crate) struct CsrQualityStats {
     pub cell_lib: Vec<f64>,
 }
 
+/// Cells per gene of a cell-major (CSR) matrix, from the gene indices alone.
+///
+/// The first pass of [`write_h5_csr_fused`]: `min_cells` needs only the
+/// indices, so the values are not decompressed here.
+///
+/// ### Params
+///
+/// * `indptr` - Per-cell offsets, `n_cells + 1` long
+/// * `n_genes` - Genes (columns); indices at or above it are not counted
+/// * `read` - Reads the gene indices of an entry range
+///
+/// ### Returns
+///
+/// Stored entries per gene, or the first read error.
+fn csr_gene_cells<R>(indptr: &[usize], n_genes: usize, read: R) -> Result<Vec<usize>, ScDataErrors>
+where
+    R: Fn(std::ops::Range<usize>) -> Result<Vec<u32>, ScDataErrors> + Sync,
+{
+    let n_cells = indptr.len() - 1;
+    let blocks: Vec<usize> = (0..n_cells).step_by(H5_SCAN_CHUNK).collect();
+    let counts = blocks
+        .par_iter()
+        .map(|&start| {
+            let end = (start + H5_SCAN_CHUNK).min(n_cells);
+            let mut counts = vec![0u32; n_genes];
+            if indptr[start] < indptr[end] {
+                for g in read(indptr[start]..indptr[end])? {
+                    if let Some(c) = counts.get_mut(g as usize) {
+                        *c += 1;
+                    }
+                }
+            }
+            Ok::<_, ScDataErrors>(counts)
+        })
+        .try_reduce(
+            || vec![0u32; n_genes],
+            |mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+                Ok(a)
+            },
+        )?;
+    Ok(counts.into_iter().map(|c| c as usize).collect())
+}
+
 /// Cell QC statistics over the genes that pass `min_cells`, in one read of
 /// the matrix.
 ///
@@ -1477,6 +1552,10 @@ const H5_READ_AHEAD: usize = 2;
 /// smaller slices leave the encoder idle between serial appends.
 const H5_CSR_SLICE_CELLS: usize = 8_192;
 
+/// `(nnz, lib_size, written)` of [`write_h5_cell_major_cells`], one entry per
+/// written cell; `written` holds the file-local index of each.
+type WrittenCells = (Vec<usize>, Vec<usize>, Vec<usize>);
+
 /// Write cells from cell-major compressed h5 data into the cell-based binary.
 ///
 /// Shared by the h5ad CSR and the 10x paths, which store the same layout: one
@@ -1497,11 +1576,15 @@ const H5_CSR_SLICE_CELLS: usize = 8_192;
 /// * `cell_offset` - Output index of the first written cell
 /// * `target_size` - Target size for the library normalisation
 /// * `writer` - Cell-based writer to append to
+/// * `cell_filter` - Drop the cells below `min_unique_genes` or
+///   `min_lib_size` over the kept genes while writing, so the caller needs no
+///   QC pass over the values. `None` writes every cell of `cells_to_keep`.
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
 ///
-/// `(nnz, lib_size)` per written cell.
+/// `(nnz, lib_size, written)` per written cell, `written` the file-local
+/// index of each.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_h5_cell_major_cells(
     file_path: &Path,
@@ -1513,14 +1596,16 @@ pub(crate) fn write_h5_cell_major_cells(
     cell_offset: usize,
     target_size: f32,
     writer: &mut CellGeneSparseWriter,
+    cell_filter: Option<&MinCellQuality>,
     verbose: bool,
-) -> Result<(Vec<usize>, Vec<usize>), ScDataErrors> {
+) -> Result<WrittenCells, ScDataErrors> {
     let total_cells = cells_to_keep.len();
     let batches: Vec<&[usize]> = cells_to_keep.chunks(H5_CSR_SLICE_CELLS).collect();
     let num_batches = batches.len();
 
     let mut nnz = Vec::with_capacity(total_cells);
     let mut lib_size = Vec::with_capacity(total_cells);
+    let mut written = Vec::with_capacity(total_cells);
 
     if verbose {
         println!(
@@ -1572,7 +1657,33 @@ pub(crate) fn write_h5_cell_major_cells(
                 .recv()
                 .expect("h5 reader thread sends one slice per batch or an error")?;
 
-            let built = batch
+            // the same rule as the QC pass of the other paths: genes and
+            // library over the kept genes, the library summed in f64
+            let kept: Vec<usize> = match cell_filter {
+                None => batch.to_vec(),
+                Some(qc) => {
+                    let pass: Vec<bool> = batch
+                        .par_iter()
+                        .map(|&old| {
+                            let (mut genes, mut lib) = (0usize, 0.0f64);
+                            for idx in indptr[old] - start..indptr[old + 1] - start {
+                                if remap(gene_map, indices[idx] as usize).is_some() {
+                                    genes += 1;
+                                    lib += data[idx] as f64;
+                                }
+                            }
+                            genes >= qc.min_unique_genes && lib >= qc.min_lib_size as f64
+                        })
+                        .collect();
+                    batch
+                        .iter()
+                        .zip(pass)
+                        .filter_map(|(&c, p)| p.then_some(c))
+                        .collect()
+                }
+            };
+
+            let built = kept
                 .par_iter()
                 .enumerate()
                 .map_init(Vec::<(u32, u32)>::new, |buf, (k, &old)| {
@@ -1593,14 +1704,16 @@ pub(crate) fn write_h5_cell_major_cells(
                 payloads.push(payload);
             }
             writer.write_compressed_cell_chunks(&payloads)?;
-            offset += batch.len();
+            offset += kept.len();
+            written.extend_from_slice(&kept);
 
             if verbose
                 && (batch_idx % (num_batches / 10).max(1) == 0 || batch_idx == num_batches - 1)
             {
+                let seen = ((batch_idx + 1) * H5_CSR_SLICE_CELLS).min(total_cells);
                 println!(
                     "  Processed {} / {} cells",
-                    offset.separate_with_underscores(),
+                    seen.separate_with_underscores(),
                     total_cells.separate_with_underscores()
                 );
             }
@@ -1608,7 +1721,7 @@ pub(crate) fn write_h5_cell_major_cells(
         Ok(())
     })?;
 
-    Ok((nnz, lib_size))
+    Ok((nnz, lib_size, written))
 }
 
 /// Stream h5 CSR data directly to disk with batched reading
@@ -1655,7 +1768,7 @@ pub fn write_h5_csr_streaming<P: AsRef<Path>>(
 
     let start_write = Instant::now();
 
-    let (nnz, lib_size) = write_h5_cell_major_cells(
+    let (nnz, lib_size, _) = write_h5_cell_major_cells(
         file_path.as_ref(),
         raw_slot.get_data(),
         raw_slot.get_indices(),
@@ -1665,6 +1778,7 @@ pub fn write_h5_csr_streaming<P: AsRef<Path>>(
         0,
         cell_qc.target_size,
         &mut writer,
+        None,
         verbose,
     )?;
 
@@ -1680,6 +1794,94 @@ pub fn write_h5_csr_streaming<P: AsRef<Path>>(
         lib_size,
         nnz,
     })
+}
+
+/// QC and write a CSR h5ad in two passes, the values decompressed once.
+///
+/// Pass one reads only the gene indices to find the genes in at least
+/// `min_cells` cells. Pass two is [`write_h5_cell_major_cells`] over every
+/// cell, which drops the cells failing `min_unique_genes` or `min_lib_size`
+/// over the kept genes as it writes. Same store and the same kept cells as
+/// [`parse_h5_csr_quality`] followed by [`write_h5_csr_streaming`].
+///
+/// ### Params
+///
+/// * `file_path` - Path to the h5ad file
+/// * `bin_path` - Path to the to-be-written binary file for the cell data
+/// * `shape` - Tuple with `(no_cells, no_genes)`
+/// * `cell_qc` - Minimum cell and gene quality
+/// * `raw_slot` - Where to find the raw counts in the h5ad object, see
+///   [RawDataSlot]
+/// * `verbose` - Controls verbosity of the function
+///
+/// ### Returns
+///
+/// The kept cells and genes, and `(nnz, lib_size)` per written cell.
+fn write_h5_csr_fused(
+    file_path: &Path,
+    bin_path: &Path,
+    shape: (usize, usize),
+    cell_qc: MinCellQuality,
+    raw_slot: &RawDataSlot,
+    verbose: bool,
+) -> Result<(CellOnFileQuality, CellQuality), ScDataErrors> {
+    let file = AnnFile::open(file_path)?;
+    check_h5ad_is_raw(&file, raw_slot, None)?;
+    let indptr = file.indptr(raw_slot.get_indptr())?;
+
+    let pass_time = Instant::now();
+    let indices_rd = file.array(raw_slot.get_indices())?;
+    let gene_cells = csr_gene_cells(&indptr, shape.1, |r| indices_rd.read::<u32>(r))?;
+    let genes_to_keep: Vec<usize> = (0..shape.1)
+        .filter(|&g| gene_cells[g] >= cell_qc.min_cells)
+        .collect();
+    if verbose {
+        println!(
+            "  Gene pass: {} / {} genes in at least {} cells, {:.2?}",
+            genes_to_keep.len().separate_with_underscores(),
+            shape.1.separate_with_underscores(),
+            cell_qc.min_cells,
+            pass_time.elapsed()
+        );
+    }
+
+    let write_time = Instant::now();
+    let mut writer = CellGeneSparseWriter::new(
+        bin_path,
+        true,
+        shape.0,
+        genes_to_keep.len(),
+        cell_qc.target_size,
+    )?;
+    let all_cells: Vec<usize> = (0..shape.0).collect();
+    let (nnz, lib_size, cells_to_keep) = write_h5_cell_major_cells(
+        file_path,
+        raw_slot.get_data(),
+        raw_slot.get_indices(),
+        &indptr,
+        &all_cells,
+        &dense_index_map(&genes_to_keep),
+        0,
+        cell_qc.target_size,
+        &mut writer,
+        Some(&cell_qc),
+        verbose,
+    )?;
+    writer.update_header_no_cells(cells_to_keep.len());
+    writer.finalise()?;
+    if verbose {
+        println!("  Writing complete in {:.2?}", write_time.elapsed());
+    }
+
+    Ok((
+        CellOnFileQuality::new(cells_to_keep, genes_to_keep),
+        CellQuality {
+            cell_indices: Vec::new(),
+            gene_indices: Vec::new(),
+            lib_size,
+            nnz,
+        },
+    ))
 }
 
 /////////////////////////

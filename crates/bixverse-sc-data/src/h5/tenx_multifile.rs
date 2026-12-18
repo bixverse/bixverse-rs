@@ -289,7 +289,7 @@ fn write_tenx_file_cells(
         .read_1d()?
         .to_vec();
 
-    let (nnz, lib_size) = write_h5_cell_major_cells(
+    let (nnz, lib_size, _) = write_h5_cell_major_cells(
         Path::new(&task.h5_path),
         task.version.get_data(),
         task.version.get_indices(),
@@ -299,6 +299,7 @@ fn write_tenx_file_cells(
         cell_offset,
         target_size,
         writer,
+        None,
         false,
     )?;
 

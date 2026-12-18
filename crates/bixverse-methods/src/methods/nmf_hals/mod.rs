@@ -67,8 +67,8 @@ pub fn parse_nmf_init(s: &str, seed: usize) -> Option<NmfInit> {
 ///
 /// ### Params
 ///
-/// * `m` - Number of features
-/// * `n` - Number of samples
+/// * `m` - Number of rows of V, the samples (e.g. cells)
+/// * `n` - Number of columns of V, the features (e.g. genes)
 /// * `k` - Number of components to return
 /// * `sq_frob` - The squared Frobenius norm for scaling
 /// * `seed` - Seed for reproducibility
@@ -109,8 +109,8 @@ pub fn random_init<F: BixverseFloat>(
 /// * `svd` - The Singular Value Decomposition results to use for
 ///   initialisation.
 /// * `k` - Number of components to return
-/// * `m` - Number of features
-/// * `n` - Number of samples
+/// * `m` - Number of rows of V, the samples (e.g. cells)
+/// * `n` - Number of columns of V, the features (e.g. genes)
 ///
 /// ### Returns
 ///
@@ -215,7 +215,10 @@ pub fn nndsvd_from_svd<F: BixverseFloat>(
 pub struct HalsOpts<F: BixverseFloat> {
     /// Maximum number of outer iterations.
     pub max_iter: usize,
-    /// Relative objective decrease below which the solver stops.
+    /// Convergence tolerance. Every `check_every` iterations (from the second
+    /// check on) the solver stops if `|loss_prev - loss| / max(||V||_F^2, 1)` is
+    /// below it: the change in the objective as a fraction of the energy of V,
+    /// not of the objective itself.
     pub tol: F,
     /// Floor applied to W and H entries on every sweep.
     pub eps: F,
@@ -281,7 +284,8 @@ where
 pub struct HalsOptsSpec {
     /// Maximum number of outer iterations
     pub max_iter: usize,
-    /// Relative objective decrease below which the solver stops
+    /// Convergence tolerance on `|loss_prev - loss| / max(||V||_F^2, 1)`, see
+    /// [HalsOpts::tol]
     pub tol: f64,
     /// Floor applied to W and H entries on every sweep
     pub eps: f64,
@@ -353,7 +357,10 @@ pub struct NmfResult<F: BixverseFloat> {
     pub final_loss: F,
     /// Number of outer iterations actually performed.
     pub n_iter: usize,
-    /// True if the relative tolerance was met before `max_iter`.
+    /// True if `|loss_prev - loss| / max(||V||_F^2, 1) < tol` at an objective
+    /// check before `max_iter`. The objective is evaluated every `check_every`
+    /// iterations and compared with the previous check, so it needs at least two
+    /// checks; `false` if `max_iter` ran out first.
     pub converged: bool,
 }
 
@@ -390,15 +397,14 @@ pub trait NmfInput<F: BixverseFloat> {
     /// * `out` - Output buffer `k x n`. Overwritten on return.
     fn wt_v(&self, w: MatRef<F>, out: &mut Mat<F>);
 
-    /// Gram matrix W^T W.
+    /// Compute V H^T.
     ///
-    /// Computes the symmetric Gram matrix using a triangular matmul, then
-    /// mirrors the lower triangle into the upper half.
+    /// Writes the product `V H^T` into a caller-owned buffer.
     ///
     /// ### Params
     ///
-    /// * `w` - Left factor, shape `m x k`.
-    /// * `out` - Output buffer `k x k`. Overwritten on return.
+    /// * `h` - Right factor, shape `k x n`.
+    /// * `out` - Output buffer `m x k`. Overwritten on return.
     fn v_ht(&self, h: MatRef<F>, out: &mut Mat<F>);
 
     /// Top-k truncated SVD of V.
@@ -506,6 +512,9 @@ where
             for r in 0..k {
                 let brr = b_rows[r * k + r];
                 if brr <= F::zero() {
+                    // A dead component (zero W column) would stay at 0 for every
+                    // sweep if skipped; the floor lets the next W sweep see it.
+                    col[r] = eps;
                     continue;
                 }
                 let inv_brr = F::one() / brr;
@@ -570,6 +579,10 @@ where
                 for c in 0..k {
                     let dcc = d_cols[c * k + c];
                     if dcc <= F::zero() {
+                        // Same as in the row sweep: revive instead of skipping.
+                        for ii in 0..rows {
+                            scratch[ii * k + c] = eps;
+                        }
                         continue;
                     }
                     let inv_dcc = F::one() / dcc;
@@ -690,6 +703,37 @@ pub fn compute_objective<F: BixverseFloat + Send + Sync>(
 // Main //
 //////////
 
+/// Reject arguments the solver cannot honour.
+///
+/// ### Params
+///
+/// * `shape` - `(m, n)` of V.
+/// * `k` - Number of components.
+/// * `max_iter` - Maximum number of iterations.
+/// * `check_every` - Cadence of the objective evaluation.
+///
+/// ### Returns
+///
+/// `Ok(())`, or [`CoreErrors::InvalidArgument`] naming the first bad argument.
+pub fn check_solver_args(
+    shape: (usize, usize),
+    k: usize,
+    max_iter: usize,
+    check_every: usize,
+) -> Result<(), MethodsErrors> {
+    let max_k = shape.0.min(shape.1);
+    let problem = if k == 0 || k > max_k {
+        format!("NMF: k must be between 1 and min(m, n) = {max_k}, got {k}")
+    } else if max_iter == 0 {
+        "NMF: max_iter must be at least 1".to_string()
+    } else if check_every == 0 {
+        "NMF: check_every must be at least 1".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(CoreErrors::InvalidArgument(problem).into())
+}
+
 /// Frobenius HALS NMF.
 ///
 /// Runs HALS on any backend implementing [`NmfInput`]. Initialises W and H via
@@ -708,7 +752,11 @@ pub fn compute_objective<F: BixverseFloat + Send + Sync>(
 /// ### Returns
 ///
 /// An [`NmfResult`] containing W, H, the final reconstruction loss, the iter
-/// count, and whether the relative tolerance was met.
+/// count, and whether the loss change between two consecutive checks (every
+/// `check_every` iterations), divided by `max(||V||_F^2, 1)`, fell below `tol`.
+/// [`CoreErrors::InvalidArgument`]
+/// (wrapped in [`MethodsErrors::Core`]) if `k` is 0 or above `min(m, n)`, or if
+/// `max_iter` or `check_every` is 0.
 pub fn nmf_hals<F, In>(
     v: &In,
     k: usize,
@@ -720,6 +768,7 @@ where
     In: NmfInput<F> + Sync,
 {
     let (m, n) = v.shape();
+    check_solver_args((m, n), k, opts.max_iter, opts.check_every)?;
     let sq_frob = v.sq_frob();
 
     let verbosity = parse_verbosity_level(verbose);
@@ -805,7 +854,9 @@ where
         }
     }
 
-    if !n_iter.is_multiple_of(opts.check_every) {
+    // Defensive: `check_solver_args` rejects `max_iter = 0`, but 0 is a multiple of
+    // everything, so without this clause a zero-iteration run would report infinity.
+    if n_iter == 0 || !n_iter.is_multiple_of(opts.check_every) {
         gram_wt_w(w.as_ref(), &mut wtw);
         v.wt_v(w.as_ref(), &mut wtv);
         gram_h_ht(h.as_ref(), &mut hht);
@@ -868,7 +919,9 @@ pub struct StabilisedNmfResult<F: BixverseFloat> {
 /// ### Returns
 ///
 /// A [`StabilisedNmfResult`] with column-bound `W`, per-run `H`, per-run
-/// losses and convergence flags, and the index of the best run.
+/// losses and convergence flags, and the index of the best run. The same
+/// [`CoreErrors::InvalidArgument`] as [`nmf_hals`] for a bad `k`, `max_iter` or
+/// `check_every`, and for `n_runs == 0`.
 pub fn stabilised_nmf<F, In>(
     v: &In,
     k: usize,
@@ -881,7 +934,10 @@ where
     F: BixverseFloat + Send + Sync,
     In: NmfInput<F> + Sync,
 {
-    assert!(n_runs >= 1, "n_runs must be >= 1");
+    if n_runs == 0 {
+        return Err(CoreErrors::InvalidArgument("NMF: n_runs must be at least 1".into()).into());
+    }
+    check_solver_args(v.shape(), k, opts.max_iter, opts.check_every)?;
 
     let verbosity = parse_verbosity_level(verbose);
     let cores = rayon::current_num_threads();
@@ -897,13 +953,10 @@ where
             .into_par_iter()
             .map(|i| {
                 let opts_i = HalsOpts {
-                    max_iter: opts.max_iter,
-                    tol: opts.tol,
-                    eps: opts.eps,
-                    check_every: opts.check_every,
                     init: NmfInit::Random {
-                        seed: base_seed + i as u64,
+                        seed: base_seed.wrapping_add(i as u64),
                     },
+                    ..opts.clone()
                 };
                 let inner_verbose = verbose.saturating_sub(1);
 
@@ -1264,5 +1317,154 @@ mod tests {
             }
         }
         assert!(max_diff > 1e-6, "init field was not overridden to Random");
+    }
+
+    /// Fixed, deterministic, full-rank 40 x 30 input for the golden snapshot.
+    fn golden_input() -> Mat<f64> {
+        Mat::from_fn(40, 30, |i, j| {
+            ((i * 31 + j * 17 + (i * j) % 7) % 13) as f64 / 3.0 + 0.1
+        })
+    }
+
+    /// Snapshot of the solver's exact output on [golden_input]. It pins `nmf_hals`
+    /// (NNDSVD), `stabilised_nmf` and `nmf_consensus` bit for bit, so any change
+    /// to results shows up as a diff here rather than going unnoticed.
+    #[test]
+    fn golden_snapshot() {
+        use crate::methods::nmf_hals::consensus::nmf_consensus;
+
+        let v = golden_input();
+        let input = DenseInput::new(v.as_ref()).unwrap();
+        let opts = HalsOpts::<f64>::new(60, 1e-6, 1e-12, 5, NmfInit::Nndsvd);
+
+        let single = nmf_hals(&input, 4, &opts, 0).unwrap();
+        assert_rel(single.final_loss, f64::from_bits(4651834230142658904));
+        assert_eq!(single.n_iter, 60);
+
+        let restarts = stabilised_nmf(&input, 4, 4, 7, &opts, 0).unwrap();
+        let expected = [
+            4652037636924052272u64,
+            4651841454221381416,
+            4651991992039065600,
+            4651940332472103712,
+        ];
+        assert_eq!(restarts.losses.len(), expected.len());
+        for (l, b) in restarts.losses.iter().zip(expected) {
+            assert_rel(*l, f64::from_bits(b));
+        }
+
+        let cons = nmf_consensus(&input, 3, 6, 11, &opts, None, 0).unwrap();
+        let labels: Vec<usize> = cons.clusters.labels.iter().map(|l| l.unwrap()).collect();
+        assert_eq!(
+            labels,
+            [2, 0, 1, 2, 1, 0, 0, 1, 2, 0, 2, 1, 1, 0, 2, 2, 0, 1]
+        );
+        assert_rel(cons.clusters.stability, f64::from_bits(4605187366728236789));
+        assert_rel(cons.error, f64::from_bits(4594769138845319200));
+    }
+
+    /// Relative 1e-6: loose enough for BLAS / FMA / SIMD-width drift across
+    /// machines (the values were bit-identical through every PR 0 commit on
+    /// x86), tight enough that any real behaviour change fails.
+    fn assert_rel(got: f64, want: f64) {
+        assert!(
+            (got - want).abs() <= 1e-6 * want.abs(),
+            "golden drift: got {got:e}, want {want:e}"
+        );
+    }
+
+    /// A dense backend whose SVD reports exactly zero singular values past
+    /// `rank`, the way NNDSVD meets a k above the numerical rank. The dense SVD
+    /// itself returns tiny non-zero values there, which would not exercise the
+    /// dead-component path.
+    struct ZeroTailInput<'a> {
+        inner: DenseInput<'a, f64>,
+        rank: usize,
+    }
+
+    impl NmfInput<f64> for ZeroTailInput<'_> {
+        fn shape(&self) -> (usize, usize) {
+            self.inner.shape()
+        }
+        fn sq_frob(&self) -> f64 {
+            self.inner.sq_frob()
+        }
+        fn wt_v(&self, w: MatRef<f64>, out: &mut Mat<f64>) {
+            self.inner.wt_v(w, out)
+        }
+        fn v_ht(&self, h: MatRef<f64>, out: &mut Mat<f64>) {
+            self.inner.v_ht(h, out)
+        }
+        fn top_k_svd(&self, k: usize) -> Result<SvdResults<f64>, MethodsErrors> {
+            let mut svd = self.inner.top_k_svd(k)?;
+            for s in svd.s.iter_mut().skip(self.rank) {
+                *s = 0.0;
+            }
+            Ok(svd)
+        }
+    }
+
+    /// A component NNDSVD leaves at exactly zero (k above the rank) must be
+    /// revived by the sweeps rather than stay dead for the whole fit.
+    #[test]
+    fn nndsvd_dead_components_are_revived() {
+        let (m, n, k, rank) = (12, 10, 4, 2);
+        let w_true: Mat<f64> = Mat::from_fn(m, rank, |i, j| ((i * 3 + j) % 4 + 1) as f64);
+        let h_true: Mat<f64> = Mat::from_fn(rank, n, |i, j| ((i * 2 + j) % 3 + 1) as f64);
+        let v_mat: Mat<f64> = Mat::from_fn(m, n, |i, j| {
+            (0..rank).map(|r| w_true[(i, r)] * h_true[(r, j)]).sum()
+        });
+        let input = ZeroTailInput {
+            inner: DenseInput::new(v_mat.as_ref()).unwrap(),
+            rank,
+        };
+        let opts = HalsOpts::<f64>::new(50, 1e-9, 1e-10, 5, NmfInit::Nndsvd);
+
+        let res = nmf_hals(&input, k, &opts, 0).unwrap();
+
+        for c in 0..k {
+            assert!(
+                (0..m).any(|i| res.w[(i, c)] > 0.0),
+                "W column {c} is all zero"
+            );
+            assert!((0..n).any(|j| res.h[(c, j)] > 0.0), "H row {c} is all zero");
+        }
+        assert!(res.final_loss.is_finite());
+    }
+
+    /// Arguments the solver cannot honour are an `Err`, not a panic, an
+    /// infinite loss or a silently disabled convergence check.
+    #[test]
+    fn solver_rejects_invalid_arguments() {
+        let v_mat: Mat<f64> = Mat::from_fn(10, 8, |i, j| (i + 2 * j + 1) as f64);
+        let input = DenseInput::new(v_mat.as_ref()).unwrap();
+        let ok = HalsOpts::<f64>::new(20, 1e-6, 1e-12, 5, NmfInit::Nndsvd);
+        let random = HalsOpts::<f64>::new(20, 1e-6, 1e-12, 5, NmfInit::Random { seed: 1 });
+        let invalid = |r: Result<_, MethodsErrors>| {
+            matches!(r, Err(MethodsErrors::Core(CoreErrors::InvalidArgument(_))))
+        };
+
+        // k = 0 and k above min(m, n), for both initialisations (random init
+        // used to run on a k above the rank without complaint).
+        assert!(invalid(nmf_hals(&input, 0, &ok, 0).map(|_| ())));
+        assert!(invalid(nmf_hals(&input, 9, &ok, 0).map(|_| ())));
+        assert!(invalid(nmf_hals(&input, 9, &random, 0).map(|_| ())));
+        let mut opts = ok.clone();
+        opts.max_iter = 0;
+        assert!(invalid(nmf_hals(&input, 2, &opts, 0).map(|_| ())));
+        let mut opts = ok.clone();
+        opts.check_every = 0;
+        assert!(invalid(nmf_hals(&input, 2, &opts, 0).map(|_| ())));
+        // k = min(m, n) is still allowed.
+        assert!(nmf_hals(&input, 8, &random, 0).is_ok());
+
+        assert!(invalid(stabilised_nmf(&input, 2, 0, 0, &ok, 0).map(|_| ())));
+        assert!(invalid(stabilised_nmf(&input, 0, 2, 0, &ok, 0).map(|_| ())));
+        assert!(invalid(stabilised_nmf(&input, 9, 2, 0, &ok, 0).map(|_| ())));
+        let mut opts = ok.clone();
+        opts.max_iter = 0;
+        assert!(invalid(
+            stabilised_nmf(&input, 2, 2, 0, &opts, 0).map(|_| ())
+        ));
     }
 }

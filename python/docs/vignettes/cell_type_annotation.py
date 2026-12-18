@@ -231,8 +231,8 @@ bv.graph.find_clusters(
 #   no more than this in modularity.
 # - `local_moving`: `"queue"` is Traag's sequential queue, `"coloured"` moves the
 #   nodes of one colour class in parallel. The latter only kicks in on the
-#   larger levels of the graph, so on 6k cells don't expect much. Leiden
-#   defaults to the queue, Louvain to colour classes.
+#   larger levels of the graph, so on 6k cells don't expect much. Both
+#   default to colour classes.
 # - `node_order`: the visit order of the queue, `"bfs"` (Leiden's default) or
 #   `"shuffle"` (Louvain's).
 

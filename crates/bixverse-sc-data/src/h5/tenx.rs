@@ -623,7 +623,7 @@ pub fn write_h5_tenx_streaming<P: AsRef<Path>>(
 
     let start_write = Instant::now();
 
-    let (nnz, lib_size) = write_h5_cell_major_cells(
+    let (nnz, lib_size, _) = write_h5_cell_major_cells(
         file_path.as_ref(),
         version.get_data(),
         version.get_indices(),
@@ -633,6 +633,7 @@ pub fn write_h5_tenx_streaming<P: AsRef<Path>>(
         0,
         cell_qc.target_size,
         &mut writer,
+        None,
         verbose,
     )?;
 

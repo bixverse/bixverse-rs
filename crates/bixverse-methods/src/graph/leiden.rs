@@ -13,13 +13,14 @@
 //! cache-local and needs about half the node evaluations, at slightly lower
 //! modularity on graphs with many small clusters.
 //!
-//! Defaults differ per algorithm: Leiden runs the queue in BFS order,
-//! Louvain runs [`LocalMoving::Coloured`], which parallelises local moving on
-//! large levels and stays independent of the thread count. Louvain has no
-//! refinement to repair the snowballing of an ordered sweep, so it never
-//! defaults to BFS order.
+//! Both algorithms default to [`LocalMoving::Coloured`], which parallelises
+//! local moving on large levels and stays independent of the thread count.
+//! The small levels take the queue, in BFS order for Leiden and shuffled for
+//! Louvain: Louvain has no refinement to repair the snowballing of an ordered
+//! sweep.
 //!
-//! Determinism: the queue is sequential and seeded. Refinement
+//! Determinism: the queue is sequential and seeded, the colour classes are
+//! drawn from a seeded order and applied in node order. Refinement
 //! runs in parallel over clusters, each cluster with its own RNG derived from
 //! `(seed, iteration, level, cluster)`, and aggregation is parallel over
 //! refined clusters with a fixed reduction order. The partition therefore
@@ -45,10 +46,12 @@ use crate::prelude::*;
 /// resolutions (fast_clusters), where small levels are not worth a fork.
 const LEIDEN_PAR_MIN_NODES: usize = 4096;
 
-/// Safety cap on rounds of the parallel local-moving modes. Each round only
-/// revisits nodes whose neighbourhood changed, so real graphs stop far below
-/// it.
-const PAR_MOVE_MAX_ROUNDS: usize = 1000;
+/// Sweeps over the colour classes per coloured local-moving phase. Past the
+/// first few sweeps each one moves a few percent of the nodes at the price of
+/// a parallel call per class; those moves are left to the next level and the
+/// next iteration, which leaves the modularity within its seed-to-seed
+/// spread on kNN graphs.
+const COLOURED_MAX_SWEEPS: usize = 10;
 
 /// Nodes per rayon task when deciding moves in parallel. Per-node work follows
 /// the degree, so small tasks balance better.
@@ -73,14 +76,15 @@ const QUALITY_CHUNK: usize = 4096;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum LocalMoving {
     /// Traag's fast local moving: a sequential queue of unstable nodes
-    #[default]
     Queue,
     /// Greedy colour classes of a seeded node order. Each class decides its
     /// moves in parallel against the state frozen at its start (no two nodes
     /// of a class are neighbours, so their edge weights to clusters are
     /// exact), then applies them in node order, re-checking each gain against
-    /// the live cluster totals. The scheme is the one in `clust-libreville-rs`
-    /// and `leiden-rs`.
+    /// the live cluster totals, for a fixed number of sweeps over the
+    /// classes. The scheme is the one in `clust-libreville-rs` and
+    /// `leiden-rs`.
+    #[default]
     Coloured,
 }
 
@@ -188,8 +192,9 @@ pub fn parse_leiden_iterations(v: f64) -> Option<Option<usize>> {
 /// * `node_order` - Visit order of the queue, also on the small levels of a
 ///   parallel mode; the colouring ignores it
 ///
-/// Leiden defaults to the queue in BFS order, Louvain to coloured local
-/// moving with shuffled small levels, see [`LeidenParams::for_algorithm`].
+/// Both default to coloured local moving; the small levels run the queue in
+/// BFS order for Leiden and shuffled for Louvain, see
+/// [`LeidenParams::for_algorithm`].
 ///
 /// Deserialises from the keys of the R `leiden_params` list, see
 /// [`LeidenParamsSpec`].
@@ -245,8 +250,8 @@ impl LeidenParams {
         }
     }
 
-    /// Defaults of Leiden (`refine`) or Louvain: Leiden runs the queue in BFS
-    /// order, Louvain coloured local moving with shuffled small levels.
+    /// Defaults of Leiden (`refine`) or Louvain: both run coloured local
+    /// moving, Leiden with BFS-ordered small levels, Louvain with shuffled ones.
     ///
     /// ### Params
     ///
@@ -281,7 +286,8 @@ impl LeidenParams {
 
 impl Default for LeidenParams {
     /// Leiden defaults. Match `igraph::cluster_leiden(objective_function =
-    /// "modularity")` except for the BFS node order.
+    /// "modularity")` except for the coloured local moving and the BFS node
+    /// order.
     ///
     /// ### Returns
     ///
@@ -294,7 +300,7 @@ impl Default for LeidenParams {
             min_gain: 0.0,
             refine: true,
             seed: 42,
-            local_moving: LocalMoving::Queue,
+            local_moving: LocalMoving::Coloured,
             node_order: NodeOrder::Bfs,
         }
     }
@@ -1220,8 +1226,9 @@ fn seeded_colouring<G: LevelGraph>(g: &G, rng: &mut StdRng) -> (Vec<Vec<u32>>, V
 /// Local moving over greedy colour classes, see [`LocalMoving::Coloured`].
 ///
 /// Colours come from [`seeded_colouring`]. Each class keeps a list of its
-/// pending nodes; the classes are swept in turn until none is pending, so a
-/// sweep costs what its pending nodes cost.
+/// pending nodes; the classes are swept in turn until none is pending or
+/// after [`COLOURED_MAX_SWEEPS`] sweeps, so a sweep costs what its pending
+/// nodes cost.
 ///
 /// ### Params
 ///
@@ -1258,7 +1265,7 @@ fn move_nodes_coloured<G: LevelGraph>(
     let mut changed = false;
     let mut evals = 0usize;
 
-    'sweeps: for _ in 0..PAR_MOVE_MAX_ROUNDS {
+    'sweeps: for _ in 0..COLOURED_MAX_SWEEPS {
         if lists.iter().all(|l| l.is_empty()) {
             break;
         }
@@ -2150,13 +2157,14 @@ where
 
 /// Leiden community detection on modularity.
 ///
-/// Mirrors `igraph::cluster_leiden(objective_function = "modularity")`.
+/// Mirrors `igraph::cluster_leiden(objective_function = "modularity")`,
+/// except for the local moving and node order, see [`LeidenParams`].
 /// Communities are guaranteed to be connected.
 ///
 /// ### Params
 ///
 /// * `graph` - Undirected [`SparseGraph`]
-/// * `params` - Optional [`LeidenParams`]; defaults match igraph
+/// * `params` - Optional [`LeidenParams`]; `None` takes the Leiden defaults
 ///
 /// ### Returns
 ///
@@ -2460,7 +2468,7 @@ mod tests {
         let leiden = parse(true, None, None).unwrap();
         assert_eq!(
             (leiden.local_moving, leiden.node_order),
-            (LocalMoving::Queue, NodeOrder::Bfs)
+            (LocalMoving::Coloured, NodeOrder::Bfs)
         );
         let louvain = parse(false, None, None).unwrap();
         assert_eq!(

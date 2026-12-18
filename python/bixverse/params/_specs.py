@@ -1730,8 +1730,7 @@ class FastClusterParams:
             no more than this in modularity.
         local_moving: `"queue"` is Traag's sequential queue. `"coloured"` moves the
             nodes of one colour class in parallel, which only kicks in on larger
-            levels of the graph. `None` is `"queue"` for Leiden and `"coloured"`
-            for Louvain.
+            levels of the graph. `None` is `"coloured"`.
         node_order: Visit order of the queue, `"bfs"` (sweep in BFS order from a
             random start) or `"shuffle"` (as igraph). `None` is `"bfs"` for Leiden
             and `"shuffle"` for Louvain.

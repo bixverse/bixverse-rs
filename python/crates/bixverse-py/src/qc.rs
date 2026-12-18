@@ -5,8 +5,8 @@
 
 use bixverse_core::core::math::stats::{mad_outlier as mad_outlier_core, parse_outlier_type};
 use bixverse_sc::sc_processing::qc::{
-    get_gene_set_perc, get_gene_set_perc_streaming, get_top_genes_perc,
-    get_top_genes_perc_streaming,
+    get_gene_set_perc, get_gene_set_perc_from_genes, get_gene_set_perc_streaming,
+    get_top_genes_perc, get_top_genes_perc_streaming,
 };
 use bixverse_sc_data::store::reader::ParallelSparseReader;
 use numpy::{IntoPyArray, PyReadonlyArray1};
@@ -135,24 +135,28 @@ pub fn top_genes_perc<'py>(
 
 /// Share of each cell's library taken by each of several gene sets
 ///
-/// The twin of `rs_sc_get_gene_set_perc`.
+/// The twin of `rs_sc_get_gene_set_perc`. With a gene-based binary only the
+/// genes of the sets are read from it; without one every cell is read from
+/// the cell-based binary.
 ///
 /// ### Params
 ///
 /// * `f_path_cell` - The cell-based binary
+/// * `f_path_gene` - The gene-based binary, `None` for a cell-only store
 /// * `gene_sets` - One array of 0-based gene indices per set
 /// * `cell_indices` - 0-based cells, in the order the output takes
-/// * `streaming` - Read the cells in batches
+/// * `streaming` - Read the cells in batches; only used without a gene file
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
 ///
 /// One `float64` array per gene set, one entry per cell.
 #[pyfunction]
-#[pyo3(signature = (f_path_cell, gene_sets, cell_indices, streaming, verbose = 1))]
+#[pyo3(signature = (f_path_cell, f_path_gene, gene_sets, cell_indices, streaming, verbose = 1))]
 pub fn gene_set_perc<'py>(
     py: Python<'py>,
     f_path_cell: &str,
+    f_path_gene: Option<&str>,
     gene_sets: Vec<PyReadonlyArray1<'py, u32>>,
     cell_indices: PyReadonlyArray1<'py, u32>,
     streaming: bool,
@@ -165,11 +169,16 @@ pub fn gene_set_perc<'py>(
         .collect::<PyResult<Vec<Vec<u32>>>>()?;
     let res = py
         .detach(|| {
-            let reader = ParallelSparseReader::new(f_path_cell)?;
-            if streaming {
-                get_gene_set_perc_streaming(&reader, sets, &cells, verbose)
-            } else {
-                get_gene_set_perc(&reader, sets, &cells, verbose)
+            let cell_reader = ParallelSparseReader::new(f_path_cell)?;
+            match f_path_gene {
+                Some(path) => {
+                    let gene_reader = ParallelSparseReader::new(path)?;
+                    get_gene_set_perc_from_genes(&gene_reader, &cell_reader, sets, &cells, verbose)
+                }
+                None if streaming => {
+                    get_gene_set_perc_streaming(&cell_reader, sets, &cells, verbose)
+                }
+                None => get_gene_set_perc(&cell_reader, sets, &cells, verbose),
             }
         })
         .map_err(BvErr::from)?;

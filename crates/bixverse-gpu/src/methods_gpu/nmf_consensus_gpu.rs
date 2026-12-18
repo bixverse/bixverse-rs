@@ -31,8 +31,8 @@ use bixverse_methods::methods::nmf_hals::nmf_preprocessing::{
 };
 use bixverse_methods::methods::nmf_hals::sparse::SparseInput;
 use bixverse_methods::methods::nmf_hals::{
-    HalsOpts, NmfResult, StabilisedNmfResult, nmf_preprocessing::nmf_process_dense,
-    nmf_preprocessing::nmf_process_sparse,
+    HalsOpts, NmfResult, StabilisedNmfResult, check_solver_args,
+    nmf_preprocessing::nmf_process_dense, nmf_preprocessing::nmf_process_sparse,
 };
 
 /////////////
@@ -61,7 +61,10 @@ fn resolve_preprocessing(preprocessing: &str) -> NmfPreprocessing {
     })
 }
 
-/// The relative-error denominator, floored at one.
+/// The relative-error denominator: `||V||_F^2`, or one when that is zero (or
+/// not positive), so an all-zero V does not divide by zero. Not floored at one
+/// for a small positive norm; the convergence test uses `max(sq_frob, 1)`
+/// instead.
 ///
 /// ### Params
 ///
@@ -69,7 +72,7 @@ fn resolve_preprocessing(preprocessing: &str) -> NmfPreprocessing {
 ///
 /// ### Returns
 ///
-/// `max(sq_frob, 1)`.
+/// `sq_frob` if it is above zero, otherwise `1`.
 fn error_denominator(sq_frob: f32) -> f32 {
     if sq_frob > 0.0 { sq_frob } else { 1.0 }
 }
@@ -179,7 +182,12 @@ where
 /// * `v` - Device-resident `V`
 /// * `k_range` - Ranks to evaluate, non-empty, every entry at least two
 /// * `n_runs` - Restarts per rank, at least two
-/// * `base_seed` - Seed offset; each rank gets a disjoint block of seeds
+/// * `base_seed` - Seed offset. Rank `k` restarts from seed
+///   `base_seed.wrapping_add(k * n_runs)`, so ranks never share a restart and a
+///   row does not depend on where `k` sits in `k_range`. To reproduce the row
+///   for `k`, call [`nmf_consensus_gpu`] with `base_seed` set to
+///   `base_seed.wrapping_add((k * n_runs) as u64)` and the same `n_runs`, `opts`
+///   and `params`.
 /// * `opts` - Solver options; the `init` field is ignored by the restarts
 /// * `params` - Optional [`ConsensusParams`], defaulted if `None`
 /// * `scratch` - Reusable device buffers, sized for at least `max(k_range)`
@@ -219,6 +227,10 @@ where
     if let Some(&k) = k_range.iter().find(|&&k| k < 2) {
         return Err(MethodsErrors::NmfConsensusInvalidK { k }.into());
     }
+    // Reject an impossible rank before any restart runs, not midway through.
+    for &k in k_range {
+        check_solver_args(v.shape(), k, opts.max_iter, opts.check_every)?;
+    }
 
     let params = params.unwrap_or_default();
     let verbosity = parse_verbosity_level(verbose);
@@ -235,7 +247,7 @@ where
             );
         }
 
-        let seed = base_seed + (i * n_runs) as u64;
+        let seed = base_seed.wrapping_add((k * n_runs) as u64);
         let restarts = stabilised_nmf_gpu(
             v,
             k,
@@ -247,6 +259,8 @@ where
             verbose.saturating_sub(1),
         )?;
 
+        // Every pooled component the filter did not keep counts as dropped.
+        let mut dropped_on_failure = 0;
         let clusters = match consensus_from_restarts(
             &restarts,
             k,
@@ -255,6 +269,7 @@ where
         ) {
             Ok(clusters) => Some(clusters),
             Err(MethodsErrors::NmfConsensusTooFewComponents { n_surviving, .. }) => {
+                dropped_on_failure = k * n_runs - n_surviving;
                 if verbosity.normal_verbosity() {
                     println!(
                         "  k = {}: only {} components survived the density filter (need {}); stability not scored",
@@ -272,7 +287,10 @@ where
             best_error: restarts.losses[restarts.best_idx] / denom,
             median_error: median(&restarts.losses) / denom,
             consensus_failed: clusters.is_none(),
-            n_dropped: clusters.as_ref().map(|c| c.n_dropped).unwrap_or(k * n_runs),
+            n_dropped: clusters
+                .as_ref()
+                .map(|c| c.n_dropped)
+                .unwrap_or(dropped_on_failure),
             n_empty_clusters: clusters.as_ref().map(|c| c.n_empty_clusters).unwrap_or(0),
             n_converged: restarts.converged.iter().filter(|&&c| c).count(),
         });
@@ -867,6 +885,50 @@ mod tests {
                 assert!(row.stability.is_finite());
             }
         }
+    }
+
+    // The sweep's seed rule is the one its docs state, so `nmf_consensus` at that
+    // seed reproduces the row whatever the position of k in the range.
+    #[test]
+    fn test_k_sweep_row_is_reproduced_by_consensus() {
+        if try_device().is_none() {
+            return;
+        }
+        let (k, n_runs, base_seed) = (3usize, 3usize, 5usize);
+        let v = rank_k_input(30, 20, 3);
+
+        let rows = nmf_k_sweep_run_gpu(
+            v.as_ref(),
+            &[2, 3, 4],
+            "none",
+            Some(test_opts()),
+            None,
+            n_runs,
+            base_seed,
+            WgpuDevice::default().clone().into(),
+            0,
+        )
+        .unwrap();
+
+        let fit = nmf_consensus_run_gpu(
+            v.as_ref(),
+            k,
+            "none",
+            Some(test_opts()),
+            None,
+            n_runs,
+            base_seed + k * n_runs,
+            WgpuDevice::default().clone().into(),
+            0,
+        )
+        .unwrap();
+
+        let best = fit.run_errors.iter().copied().fold(f32::INFINITY, f32::min);
+        assert_eq!(
+            rows[1].stability.to_bits(),
+            fit.clusters.stability.to_bits()
+        );
+        assert_eq!(rows[1].best_error.to_bits(), best.to_bits());
     }
 
     #[test]

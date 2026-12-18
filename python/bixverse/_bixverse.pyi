@@ -293,6 +293,7 @@ def top_genes_perc(
 ) -> list[np.ndarray]: ...
 def gene_set_perc(
     f_path_cell: str,
+    f_path_gene: str | None,
     gene_sets: list[np.ndarray],
     cell_indices: np.ndarray,
     streaming: bool,

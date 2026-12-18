@@ -85,6 +85,11 @@ pub type SingleCellPcaRes<E = ScErrors> = Result<(Mat<f32>, Mat<f32>, Vec<f32>),
 pub type SingleCellPcaResStats =
     Result<(Mat<f32>, Mat<f32>, Vec<f32>, Vec<f32>, Vec<f32>), ScErrors>;
 
+/// Rows per block of the sparse column statistics. Fixed rather than derived
+/// from the thread count, so the summation order and with it the statistics
+/// are the same on any machine and in every run. Not tuned.
+const COL_STATS_BLOCK: usize = 8192;
+
 ////////////
 // Params //
 ////////////
@@ -722,26 +727,33 @@ fn sparse_csr_column_stats(
         let (s, e) = (csr.indptr[i] as usize, csr.indptr[i + 1] as usize);
         (&csr.indices[s..e], &values[s..e])
     };
-    let add = |mut a: Vec<f64>, b: Vec<f64>| {
-        a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
-        a
+    // per-block partials summed in block order, so the result does not
+    // depend on how rayon splits the rows
+    let block_sums = |per_row: &(dyn Fn(usize, &mut [f64]) + Sync)| -> Vec<f64> {
+        let partial: Vec<Vec<f64>> = (0..n.div_ceil(COL_STATS_BLOCK))
+            .into_par_iter()
+            .map(|b| {
+                let mut acc = vec![0.0; 2 * m];
+                for i in b * COL_STATS_BLOCK..((b + 1) * COL_STATS_BLOCK).min(n) {
+                    per_row(i, &mut acc);
+                }
+                acc
+            })
+            .collect();
+        partial.into_iter().fold(vec![0.0; 2 * m], |mut a, b| {
+            a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
+            a
+        })
     };
 
     // pass 1: column sums of A, and the nnz per column
-    let sums = (0..n)
-        .into_par_iter()
-        .fold(
-            || vec![0.0; 2 * m],
-            |mut acc, i| {
-                let (idx, val) = row(i);
-                for (&j, &x) in idx.iter().zip(val) {
-                    acc[j as usize] += x as f64;
-                    acc[m + j as usize] += 1.0;
-                }
-                acc
-            },
-        )
-        .reduce(|| vec![0.0; 2 * m], add);
+    let sums = block_sums(&|i, acc| {
+        let (idx, val) = row(i);
+        for (&j, &x) in idx.iter().zip(val) {
+            acc[j as usize] += x as f64;
+            acc[m + j as usize] += 1.0;
+        }
+    });
     let mu_a: Vec<f64> = sums[..m].iter().map(|&s| s / n_f).collect();
 
     let (m_bar, var_m, m_centered) = if let Some(off) = row_offsets {
@@ -754,23 +766,16 @@ fn sparse_csr_column_stats(
     };
 
     // pass 2: squared deviations of the non-zeros, and the CLR cross term
-    let dev = (0..n)
-        .into_par_iter()
-        .fold(
-            || vec![0.0; 2 * m],
-            |mut acc, i| {
-                let (idx, val) = row(i);
-                let mc = m_centered.as_ref().map_or(0.0, |mc| mc[i]);
-                for (&j, &x) in idx.iter().zip(val) {
-                    let (j, x) = (j as usize, x as f64);
-                    let d = x - mu_a[j];
-                    acc[j] += d * d;
-                    acc[m + j] += x * mc;
-                }
-                acc
-            },
-        )
-        .reduce(|| vec![0.0; 2 * m], add);
+    let dev = block_sums(&|i, acc| {
+        let (idx, val) = row(i);
+        let mc = m_centered.as_ref().map_or(0.0, |mc| mc[i]);
+        for (&j, &x) in idx.iter().zip(val) {
+            let (j, x) = (j as usize, x as f64);
+            let d = x - mu_a[j];
+            acc[j] += d * d;
+            acc[m + j] += x * mc;
+        }
+    });
 
     let means = mu_a.iter().map(|&mu| mu - m_bar).collect();
     let stds = (0..m)

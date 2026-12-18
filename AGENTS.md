@@ -52,7 +52,7 @@ Features live on the crate that owns the dependency; the facade and `bixverse-r`
 
 - `bixverse-core`: `accelerate` (Apple Accelerate GEMM via `ann-search-rs/accelerate`)
 - `bixverse-methods`: `dge` (pulls in `edge-rs`; `methods::dge_bulk`)
-- `bixverse-sc-data`: `h5` (the h5ad and 10x h5 readers; pulls in `hdf5`, `hdf5-sys`, `ndarray`), `hdf5-static`, `hdf5-filters`, `parquet` (implies `h5`; `obs_var` writes the h5ad obs / var and 10x barcodes / features to Parquet; pulls in `parquet` without arrow). `flate2` on the pure Rust `zlib-rs` backend is always on: gzipped MTX and the parallel h5 chunk inflate
+- `bixverse-sc-data`: `h5` (the h5ad and 10x h5 readers; pulls in `hdf5`, `hdf5-sys`, `ndarray` and `libdeflater`, which builds the C libdeflate with `cc` for the parallel h5 chunk inflate), `hdf5-static`, `hdf5-filters`, `parquet` (implies `h5`; `obs_var` writes the h5ad obs / var and 10x barcodes / features to Parquet; pulls in `parquet` without arrow). `flate2` on the pure Rust `zlib-rs` backend is always on: gzipped MTX
 - `bixverse-sc`: `multi-modal`, `bonsai` (pulls in `bonsai-rs` with `sanity`; Sanity is only ever named through `bonsai_rs::sanity_sc_rs`), `cnv` (pulls in `cnv-sc-rs`; `sc_analysis::cnv` re-exports it as `cnv_sc_rs`, so the bindings need no direct dependency)
 - `bixverse-sc-gpu`: `bonsai` (the GPU Sanity to Bonsai path)
 - `bixverse-sc-data`: `zarr` (implies `h5`; the h5ad ingest paths, scans and obs / var frames also open an anndata Zarr store through `h5::ann_store::AnnFile`), `zarr-blosc` (zarr v2's default codec; builds C++ snappy, so the R build leaves it off)

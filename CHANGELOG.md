@@ -6,7 +6,7 @@ Native MiloDE per-neighbourhood differential expression, neighbourhood grouping
 and the sc_analysis::milo module layout, edgeR's quasi-binomial test, UCell,
 and ann-search-rs 0.15.0, manifolds-rs 0.12.0, bonsai-rs 0.5.1 and cnv-sc-rs
 0.3.0. Results can differ at the same seed for k-means and IVF with up to 200
-centroids, and by ulps for other kNN searches.
+centroids, Leiden and the sparse PCA, and by ulps for other kNN searches.
 
 ### Changed
 
@@ -15,10 +15,21 @@ centroids, and by ulps for other kNN searches.
   releases in one build. k-means and IVF with up to 200 centroids can differ
   at the same seed, other kNN searches by ulps. Bonsai trees are unchanged.
 - rand 0.10, rand_distr 0.6 and statrs 0.19.
+- The `h5` feature pulls in libdeflater, which compiles the C libdeflate with
+  `cc`, for the h5 chunk inflate. Stores are unchanged.
 - `aggregate_meta_cells` derives the meta cell norm through the store's
   `norm_value`, so it can differ by an ulp. Meta cell SCENIC with
   `correlated` batching keeps each batch within a gene cluster, as on single
   cells, so its importances differ at the same seed.
+- Leiden defaults to coloured local moving (`LocalMoving::Coloured`), as
+  Louvain already did. Partitions differ at the same seed;
+  `local_moving = "queue"` gives the previous ones. Coloured local moving
+  stops after ten sweeps over the colour classes, so Louvain partitions on
+  large graphs can differ too.
+- Loading a CSR h5ad reads the counts one time fewer, and `obs_var` writes
+  uncompressed Parquet. Stores and tables are unchanged.
+- The sparse PCA sums each row product in four accumulators, so scores and
+  loadings differ by ulps at the same seed.
 
 ### Breaking
 
@@ -69,6 +80,8 @@ centroids, and by ulps for other kNN searches.
   per-array device limit instead of refusing. Results are unchanged.
 - `InMemoryCounts::with_minor_cache` caches the transposed layout. Off by
   default; results are unchanged.
+- `get_gene_set_perc_from_genes`: gene set fractions read from the gene file,
+  only the set's genes. Results equal `get_gene_set_perc`.
 - `plan_major_blocks`, `CompressedSparseData2::plan_minor_blocks` and
   `CompressedSparseData2::minor_band` split a compressed matrix into blocks
   of bounded non-zeros. `store::plan_nnz_ranges` does the same for rows of a
@@ -80,6 +93,18 @@ centroids, and by ulps for other kNN searches.
   on large stores. Results are unchanged.
 - `upgrade_store_to_v5` writes a gene file it rebuilds from a v5 cell file
   with the requested codec instead of always lz4. Reads are unchanged.
+- The sparse PCA column statistics no longer depend on how rayon splits the
+  rows, so the PCA repeats bit for bit at the same seed.
+- `nmf_k_sweep` (CPU, GPU, MLX) seeds each rank's restarts from the rank, not
+  its position in the range. Sweep results differ at the same seed.
+- `nmf_k_sweep` reports the components actually dropped in `n_dropped` on a
+  failed rank, not `k * n_runs`.
+- The CPU HALS sweeps revive components that NNDSVD leaves at exactly zero.
+  Only fits from such a start differ; GPU and MLX still skip them.
+- NMF on CPU, GPU and MLX returns `InvalidArgument` for a rank above
+  `min(m, n)` and for a zero `max_iter`, `check_every` or `n_runs`, instead of
+  panicking or running. Sweeps check every rank before they start. Valid
+  input gives the same results.
 
 ## 0.14.0
 

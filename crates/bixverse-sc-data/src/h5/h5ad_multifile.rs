@@ -447,7 +447,7 @@ fn write_h5_csr_cells(
         file.indptr(task.raw_slot.get_indptr())?
     };
 
-    let (nnz, lib_size) = write_h5_cell_major_cells(
+    let (nnz, lib_size, _) = write_h5_cell_major_cells(
         Path::new(&task.h5_path),
         task.raw_slot.get_data(),
         task.raw_slot.get_indices(),
@@ -457,6 +457,7 @@ fn write_h5_csr_cells(
         cell_offset,
         target_size,
         writer,
+        None,
         false,
     )?;
 

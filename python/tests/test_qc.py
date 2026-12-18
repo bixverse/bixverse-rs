@@ -43,15 +43,21 @@ def _metrics(n: int = 50, seed: int = 1) -> dict[str, np.ndarray]:
 #################
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_gene_set_proportions_match_dense(exp, streaming):
+@pytest.mark.parametrize(
+    ("streaming", "gene_file"), [(False, False), (True, False), (False, True)]
+)
+def test_gene_set_proportions_match_dense(exp, streaming, gene_file):
     sc, dense = exp
-    sets = {"a": ["gene_00", "gene_03"], "b": ["gene_05"]}
+    if gene_file:
+        # with a gene file only the set's genes are read, from it
+        bv._bixverse.generate_gene_based_data(sc.cells_path, sc.genes_path, None, 0)
+    sets = {"a": ["gene_00", "gene_03", "gene_00"], "b": ["gene_05"]}
     qc.gene_set_proportions(sc, sets, streaming=streaming)
     obs = sc.obs()
     total = dense.sum(axis=1)
     for name, genes in sets.items():
-        cols = [int(g.split("_")[1]) for g in genes]
+        # a gene listed twice counts once
+        cols = sorted({int(g.split("_")[1]) for g in genes})
         want = np.where(total > 0, dense[:, cols].sum(axis=1) / total, 0.0)
         np.testing.assert_allclose(obs[name].to_numpy(), want, rtol=1e-6)
         assert obs[name].dtype == pl.Float64

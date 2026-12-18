@@ -552,9 +552,10 @@ bv.graph.find_clusters(sc, res=1.0, name="leiden_clusters")
   `pipnn_ef_search` (default 64), its graph degree `pipnn_r`.
 - `find_clusters()` writes 0-based `Int32` labels, 0 the largest community,
   to obs column `name` (default `"leiden_clustering"`, also for Louvain).
-  Both algorithms run 2 iterations by default (`n_iterations`). Leiden visits
-  nodes in BFS order (`node_order="bfs"`), Louvain moves them in parallel
-  colour classes on large levels (`local_moving="coloured"`).
+  Both algorithms run 2 iterations by default (`n_iterations`) and move
+  nodes in parallel colour classes on large levels
+  (`local_moving="coloured"`); small levels run a queue, in BFS order for
+  Leiden (`node_order="bfs"`) and shuffled for Louvain.
   `local_moving="queue"`, `node_order="shuffle"` is igraph's order.
 - `get_connectivities(sc).scipy_csr()` gives scipy; hand the three vectors to
   igraph or networkx.

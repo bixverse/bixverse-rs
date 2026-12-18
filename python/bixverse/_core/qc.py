@@ -1,7 +1,8 @@
 """Cell QC: per-cell metrics, MAD and hard-threshold outlier calls.
 
-The metric passes (`gene_set_proportions`, `top_genes_perc`) read the cell
-store in Rust and write their columns to obs. The outlier calls
+The metric passes read the store in Rust and write their columns to obs:
+`gene_set_proportions` only the set's genes from the gene store,
+`top_genes_perc` every cell from the cell store. The outlier calls
 (`run_cell_qc`, `flag_cells`, `rescue_cells`) work on plain vectors: they
 return a `CellQc` record, `get_data` turns it into an obs frame for
 `SingleCells.add_obs`, and the cell filter stays with the caller.
@@ -665,8 +666,9 @@ def gene_set_proportions(
         sc: The experiment.
         gene_set_list: Set name to gene ids, as in `sc.gene_ids()`. Unknown
             ids warn and drop.
-        streaming: Read the cells in batches. `None` streams above
-            `N_CELLS_STREAMING_THRESHOLD` kept cells.
+        streaming: Read the cells in batches. Only used on a store without
+            a gene file; with one, only the set's genes are read. `None`
+            streams above `N_CELLS_STREAMING_THRESHOLD` kept cells.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
@@ -684,6 +686,7 @@ def gene_set_proportions(
     sets = [sc.gene_indices(list(gene_set_list[n])) for n in names]
     res = _bixverse.gene_set_perc(
         str(sc.cells_path),
+        str(sc.genes_path) if sc.genes_path.is_file() else None,
         sets,
         sc.cells_to_keep,
         _auto_streaming(sc.n_cells, streaming),

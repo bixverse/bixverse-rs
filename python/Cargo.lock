@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "bixverse-gpu-py"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "ann-search-rs",
  "bixverse-core",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "bixverse-py"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "bixverse-atac",
  "bixverse-core",
@@ -804,6 +804,7 @@ dependencies = [
  "hdf5-metno-sys",
  "indexmap",
  "libc",
+ "libdeflater",
  "libm",
  "lz4_flex 0.14.2",
  "memchr",
@@ -3729,6 +3730,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libdeflate-sys"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
+dependencies = [
+ "libdeflate-sys",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4739,7 +4758,6 @@ dependencies = [
  "num-traits",
  "seq-macro",
  "twox-hash",
- "zstd 0.14.5",
 ]
 
 [[package]]
@@ -5102,7 +5120,7 @@ checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
 
 [[package]]
 name = "py-common"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "bixverse-methods",
  "bixverse-sc",

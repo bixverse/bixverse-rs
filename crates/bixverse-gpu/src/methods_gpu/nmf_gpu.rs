@@ -1,6 +1,7 @@
 //! GPU HALS NMF: solver, backends and restarts.
 //!
-//! Mirrors [`bixverse_methods::methods::nmf_hals`] iteration for iteration, but keeps `V`,
+//! Mirrors [`bixverse_methods::methods::nmf_hals`] iteration for iteration (except on a
+//! component with a zero Gram diagonal, which the CPU floors at `eps` and the GPU skips), but keeps `V`,
 //! `W`, `H` and every intermediate on the device for the whole solve. Only the
 //! objective comes back, once per convergence check, as a small partials vector
 //! the host finishes in f64.
@@ -26,7 +27,8 @@ use bixverse_core::core::math::pca_svd::SvdResults;
 use bixverse_methods::methods::nmf_hals::dense::DenseInput;
 use bixverse_methods::methods::nmf_hals::sparse::SparseInput;
 use bixverse_methods::methods::nmf_hals::{
-    HalsOpts, NmfInit, NmfResult, StabilisedNmfResult, nndsvd_from_svd, random_init,
+    HalsOpts, NmfInit, NmfResult, StabilisedNmfResult, check_solver_args, nndsvd_from_svd,
+    random_init,
 };
 
 ////////////////////
@@ -729,6 +731,8 @@ fn upload_factors(
 ///
 /// ### Errors
 ///
+/// * `InvalidArgument` if `k` is 0 or above `min(m, n)`, or if `max_iter` or
+///   `check_every` is 0, as on the CPU.
 /// * `GpuNmfRankTooLarge` if `k` is above what the sweep is compiled for.
 /// * `NmfRankTooLarge` if NNDSVD is requested and `V` has fewer than `k`
 ///   singular values.
@@ -744,6 +748,8 @@ pub fn nmf_hals_gpu<In>(
 where
     In: GpuNmfData,
 {
+    let (m, n) = v.shape();
+    check_solver_args((m, n), k, opts.max_iter, opts.check_every)?;
     if sweep_tier(k).is_none() || k > scratch.k_max {
         return Err(GpuErrors::GpuNmfRankTooLarge {
             k,
@@ -751,7 +757,6 @@ where
         });
     }
 
-    let (m, n) = v.shape();
     let sq_frob = v.sq_frob();
     let verbosity = parse_verbosity_level(verbose);
 
@@ -854,7 +859,8 @@ where
 /// ### Returns
 ///
 /// A [`StabilisedNmfResult`] with column-bound `W`, per-run `H`, per-run losses
-/// and convergence flags, and the index of the lowest-loss run.
+/// and convergence flags, and the index of the lowest-loss run. `InvalidArgument`
+/// for `n_runs == 0` and for the arguments [`nmf_hals_gpu`] rejects.
 #[allow(clippy::too_many_arguments)]
 pub fn stabilised_nmf_gpu<In>(
     v: &In,
@@ -869,7 +875,10 @@ pub fn stabilised_nmf_gpu<In>(
 where
     In: GpuNmfData,
 {
-    assert!(n_runs >= 1, "n_runs must be >= 1");
+    if n_runs == 0 {
+        let err = CoreErrors::InvalidArgument("NMF: n_runs must be at least 1".into());
+        return Err(MethodsErrors::from(err).into());
+    }
 
     let verbosity = parse_verbosity_level(verbose);
     let inner_verbose = verbose.saturating_sub(1);
@@ -877,13 +886,10 @@ where
     let mut runs: Vec<NmfResult<f32>> = Vec::with_capacity(n_runs);
     for i in 0..n_runs {
         let opts_i = HalsOpts {
-            max_iter: opts.max_iter,
-            tol: opts.tol,
-            eps: opts.eps,
-            check_every: opts.check_every,
             init: NmfInit::Random {
-                seed: base_seed + i as u64,
+                seed: base_seed.wrapping_add(i as u64),
             },
+            ..opts.clone()
         };
 
         runs.push(nmf_hals_gpu(v, k, &opts_i, scratch, client, inner_verbose)?);
@@ -2039,8 +2045,10 @@ mod tests {
         ));
     }
 
+    /// Arguments the solver cannot honour are an `Err`, as on the CPU, not a
+    /// panic or an infinite loss.
     #[test]
-    fn test_zero_iterations_reports_a_finite_loss() {
+    fn test_rejects_invalid_arguments() {
         let Some(device) = try_device() else {
             return;
         };
@@ -2048,19 +2056,76 @@ mod tests {
 
         let (m, n, k) = (24usize, 18usize, 3usize);
         let v = build_v(m, n, k);
-        let opts = HalsOpts::<f32> {
-            max_iter: 0,
+        let gpu_in = GpuDenseNmfInput::new(v.as_ref(), &client).unwrap();
+        let scratch = NmfGpuScratch::new(m, n, k, 1e-10, &client).unwrap();
+        let ok = HalsOpts::<f32> {
+            max_iter: 20,
             tol: 1e-6,
             eps: 1e-10,
-            check_every: 10,
+            check_every: 5,
             init: NmfInit::Nndsvd,
         };
+        let invalid = |r: Result<(), GpuErrors>| {
+            matches!(
+                r,
+                Err(GpuErrors::Methods(MethodsErrors::Core(
+                    CoreErrors::InvalidArgument(_)
+                )))
+            )
+        };
 
-        let gpu_in = GpuDenseNmfInput::new(v.as_ref(), &client).unwrap();
-        let scratch = NmfGpuScratch::new(m, n, k, opts.eps, &client).unwrap();
-        let res = nmf_hals_gpu(&gpu_in, k, &opts, &scratch, &client, 0).unwrap();
-        assert!(res.final_loss.is_finite(), "loss was left at infinity");
-        assert_eq!(res.n_iter, 0);
-        assert!(!res.converged);
+        assert!(invalid(
+            nmf_hals_gpu(&gpu_in, 0, &ok, &scratch, &client, 0).map(|_| ())
+        ));
+        assert!(invalid(
+            nmf_hals_gpu(&gpu_in, n + 1, &ok, &scratch, &client, 0).map(|_| ())
+        ));
+        let zero_iter = HalsOpts {
+            max_iter: 0,
+            ..ok.clone()
+        };
+        assert!(invalid(
+            nmf_hals_gpu(&gpu_in, k, &zero_iter, &scratch, &client, 0).map(|_| ())
+        ));
+        let no_check = HalsOpts {
+            check_every: 0,
+            ..ok.clone()
+        };
+        assert!(invalid(
+            nmf_hals_gpu(&gpu_in, k, &no_check, &scratch, &client, 0).map(|_| ())
+        ));
+
+        // n_runs = 0 used to assert.
+        assert!(invalid(
+            stabilised_nmf_gpu(&gpu_in, k, 0, 0, &ok, &scratch, &client, 0).map(|_| ())
+        ));
+        assert!(
+            stabilised_nmf_gpu(&gpu_in, k, 1, 0, &ok, &scratch, &client, 0).is_ok(),
+            "a single restart is valid"
+        );
+    }
+
+    #[test]
+    fn test_multiple_run_rejects_zero_runs() {
+        let Some(device) = try_device() else {
+            return;
+        };
+        let v = build_v(24, 18, 3);
+        let r = crate::methods_gpu::nmf_consensus_gpu::nmf_multiple_run_gpu(
+            v.as_ref(),
+            3,
+            "none",
+            None,
+            0,
+            0,
+            cubecl::Device::from(device),
+            0,
+        );
+        assert!(matches!(
+            r,
+            Err(GpuErrors::Methods(MethodsErrors::Core(
+                CoreErrors::InvalidArgument(_)
+            )))
+        ));
     }
 }
