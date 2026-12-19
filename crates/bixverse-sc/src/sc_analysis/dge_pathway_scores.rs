@@ -70,7 +70,7 @@ pub struct DgeAurocMultiRes {
     pub lfc: Vec<Vec<f32>>,
     /// Proportion of cells expressing the gene in each comparison group.
     pub prop_other: Vec<Vec<f32>>,
-    /// Tie-corrected Mann-Whitney Z-scores per comparison.
+    /// Mann-Whitney Z-scores per comparison.
     pub z_scores: Vec<Vec<f64>>,
     /// P-values per comparison.
     pub p_vals: Vec<Vec<f64>>,
@@ -113,13 +113,13 @@ pub struct DgeAurocMultiRes {
 // Helpers //
 /////////////
 
-/// Calculates the AUROC and the tie-corrected Mann Whitney Z-score
+/// Calculates the AUROC and the Mann Whitney Z-score
 ///
 /// Both fall out of the same U statistic. The two-group path derives it from
 /// the rank sums of its packed per-gene pass, the gene-wise scans read
 /// it straight off [GeneGroupStats].
 ///
-/// The variance carries the standard tie correction
+/// With `tie_correct`, the variance carries the standard tie correction
 /// `var = (n1 n2 / 12) * ((n + 1) - S / (n (n - 1)))` with `S = sum(t^3 - t)`.
 /// This matters a great deal here: the data is log-normalised counts, so the
 /// implicit-zero block alone drops the variance by an order of magnitude on a
@@ -140,13 +140,20 @@ pub struct DgeAurocMultiRes {
 /// * `tie_term` - `sum(t^3 - t)` over the gene's tie groups.
 /// * `n1` - Number of cells in group 1.
 /// * `n2` - Number of cells in group 2.
+/// * `tie_correct` - Whether to apply the tie correction.
 ///
 /// ### Returns
 ///
-/// A tuple of `(AUROC of group 1, tie-corrected Z-score)`. A degenerate gene,
+/// A tuple of `(AUROC of group 1, Z-score)`. A degenerate gene,
 /// i.e. one constant across both groups, yields `(0.5, 0.0)` rather than a NaN;
 /// an empty group yields `(NaN, 0.0)`.
-fn mann_whitney_stats(u1: f64, tie_term: f64, n1: usize, n2: usize) -> (f32, f64) {
+fn mann_whitney_stats(
+    u1: f64,
+    tie_term: f64,
+    n1: usize,
+    n2: usize,
+    tie_correct: bool,
+) -> (f32, f64) {
     if n1 == 0 || n2 == 0 {
         return (f32::NAN, 0.0);
     }
@@ -161,6 +168,7 @@ fn mann_whitney_stats(u1: f64, tie_term: f64, n1: usize, n2: usize) -> (f32, f64
         return (auroc, 0.0);
     }
 
+    let tie_term = if tie_correct { tie_term } else { 0.0 };
     let variance = (n1 * n2 / 12.0) * ((n + 1.0) - tie_term / (n * (n - 1.0)));
 
     // Hits whenever a gene is constant across both groups, which the shared
@@ -369,6 +377,8 @@ fn two_group_rank_stats<S: SingleCellReading>(
 ///   expressed in at least one of the two groups.
 /// * `alternative` - The test alternative. One of `"twosided"`, `"greater"`,
 ///   or `"less"`
+/// * `tie_correct` - Whether to apply the tie correction to the variance.
+///   `false` matches scanpy's `tie_correct=False`.
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
 ///
@@ -381,6 +391,7 @@ pub fn calculate_dge_grps_mann_whitney<S: SingleCellReading>(
     grp_2_indices: &[usize],
     min_proportion: f32,
     alternative: &str,
+    tie_correct: bool,
     verbose: usize,
 ) -> Result<DgeMannWhitneyRes, ScErrors> {
     let verbosity = parse_verbosity_level(verbose);
@@ -447,7 +458,7 @@ pub fn calculate_dge_grps_mann_whitney<S: SingleCellReading>(
 
             let (rank_sum, tie_term) = rank_stats[new_idx];
             let u1 = rank_sum - (n1 * (n1 + 1)) as f64 / 2.0;
-            let (auroc, z) = mann_whitney_stats(u1, tie_term, n1, n2);
+            let (auroc, z) = mann_whitney_stats(u1, tie_term, n1, n2, tie_correct);
 
             (log_fc, auroc, prop1, prop2, z)
         })
@@ -628,7 +639,7 @@ pub(crate) fn simes_combine(p_vals: &mut [f64]) -> f64 {
 ///
 /// * `auroc` - AUROC per comparison, each over the kept genes.
 /// * `lfc` - LFC per comparison.
-/// * `z_scores` - Tie-corrected Z-scores per comparison.
+/// * `z_scores` - Z-scores per comparison.
 /// * `prop_ref` - Proportion of reference cells expressing each kept gene.
 /// * `prop_other` - Proportion per comparison group.
 /// * `alternative` - The test alternative.
@@ -999,6 +1010,8 @@ type RestRow = (f32, f32, f32, f32, f64);
 ///   expressed in the group or in the rest.
 /// * `alternative` - The test alternative. One of `"twosided"`, `"greater"`,
 ///   or `"less"`.
+/// * `tie_correct` - Whether to apply the tie correction to the variance.
+///   `false` matches scanpy's `tie_correct=False`.
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
 ///
@@ -1011,6 +1024,7 @@ pub fn calculate_dge_one_vs_rest_mann_whitney<S: SingleCellReading>(
     groups: &[Vec<usize>],
     min_proportion: f32,
     alternative: &str,
+    tie_correct: bool,
     verbose: usize,
 ) -> Result<Vec<DgeMannWhitneyRes>, ScErrors> {
     let verbosity = parse_verbosity_level(verbose);
@@ -1047,7 +1061,8 @@ pub fn calculate_dge_one_vs_rest_mann_whitney<S: SingleCellReading>(
                 let n_rest = n_total - sizes[g];
                 let mean_grp = stats.sum[g] / sizes[g] as f64;
                 let mean_rest = (sum_total - stats.sum[g]) / n_rest as f64;
-                let (auroc, z) = mann_whitney_stats(stats.u_rest(g), tie, sizes[g], n_rest);
+                let (auroc, z) =
+                    mann_whitney_stats(stats.u_rest(g), tie, sizes[g], n_rest, tie_correct);
                 Some(((mean_grp - mean_rest) as f32, auroc, props.0, props.1, z))
             })
             .collect()
@@ -1138,6 +1153,8 @@ pub fn calculate_dge_one_vs_rest_mann_whitney<S: SingleCellReading>(
 ///   expressed in at least one of the groups.
 /// * `alternative` - The test alternative. One of `"twosided"`, `"greater"`,
 ///   or `"less"`, with `"greater"` being the natural choice for markers.
+/// * `tie_correct` - Whether to apply the tie correction to the variance.
+///   `false` matches scanpy's `tie_correct=False`.
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
 ///
@@ -1155,6 +1172,7 @@ pub fn calculate_dge_one_vs_many_auroc<S: SingleCellReading>(
     references: &[usize],
     min_proportion: f32,
     alternative: &str,
+    tie_correct: bool,
     verbose: usize,
 ) -> Result<Vec<DgeAurocMultiRes>, ScErrors> {
     let verbosity = parse_verbosity_level(verbose);
@@ -1193,6 +1211,7 @@ pub fn calculate_dge_one_vs_many_auroc<S: SingleCellReading>(
                     stats.tie_pair(r, k),
                     sizes[r],
                     sizes[k],
+                    tie_correct,
                 );
                 rows.push((auroc, (means[r] - means[k]) as f32, z));
             }
@@ -2137,12 +2156,12 @@ mod tests {
     #[test]
     fn test_auroc_perfect_separation() {
         // n1 = n2 = 3, group 1 holds the top ranks 4, 5, 6
-        let (auroc, z) = mann_whitney_stats(9.0, 0.0, 3, 3);
+        let (auroc, z) = mann_whitney_stats(9.0, 0.0, 3, 3, true);
         assert_relative_eq!(auroc, 1.0);
         assert!(z > 0.0);
 
         // Group 1 holds the bottom ranks 1, 2, 3
-        let (auroc, z) = mann_whitney_stats(0.0, 0.0, 3, 3);
+        let (auroc, z) = mann_whitney_stats(0.0, 0.0, 3, 3, true);
         assert_relative_eq!(auroc, 0.0);
         assert!(z < 0.0);
     }
@@ -2151,7 +2170,7 @@ mod tests {
     #[test]
     fn test_auroc_no_separation() {
         // n1 = n2 = 2, group 1 holds ranks 1 and 4, so U = 5 - 3
-        let (auroc, _) = mann_whitney_stats(2.0, 0.0, 2, 2);
+        let (auroc, _) = mann_whitney_stats(2.0, 0.0, 2, 2, true);
         assert_relative_eq!(auroc, 0.5);
     }
 
@@ -2161,7 +2180,7 @@ mod tests {
     fn test_auroc_z_orientation() {
         // On untied data the two are related by a function of n1 and n2 alone
         let (n1, n2) = (3_usize, 3_usize);
-        let (auroc, z) = mann_whitney_stats(9.0, 0.0, n1, n2);
+        let (auroc, z) = mann_whitney_stats(9.0, 0.0, n1, n2, true);
 
         let n = (n1 + n2) as f64;
         let expected = (auroc as f64 - 0.5) * (12.0 * n1 as f64 * n2 as f64 / (n + 1.0)).sqrt();
@@ -2175,7 +2194,7 @@ mod tests {
     fn test_tie_correction_known_value() {
         // Three tied plus two tied over n = 6: S = (27 - 3) + (8 - 2) = 30.
         // var = (9/12) * (7 - 30/30) = 4.5, against an untied 5.25.
-        let (auroc, z) = mann_whitney_stats(6.0, 30.0, 3, 3);
+        let (auroc, z) = mann_whitney_stats(6.0, 30.0, 3, 3, true);
 
         assert_relative_eq!(auroc, 6.0 / 9.0);
         assert_relative_eq!(z, 1.5 / 4.5_f64.sqrt(), epsilon = 1e-12);
@@ -2185,8 +2204,11 @@ mod tests {
     #[test]
     fn test_tie_correction_no_ties() {
         // Same U, no ties: the variance falls back to n1 n2 (n + 1) / 12
-        let (_, z) = mann_whitney_stats(6.0, 0.0, 3, 3);
+        let (_, z) = mann_whitney_stats(6.0, 0.0, 3, 3, true);
         assert_relative_eq!(z, 1.5 / 5.25_f64.sqrt(), epsilon = 1e-12);
+        // and `tie_correct = false` ignores the ties of the case above
+        let (_, off) = mann_whitney_stats(6.0, 30.0, 3, 3, false);
+        assert_eq!(off, z);
     }
 
     /// A gene tied across every cell has zero corrected variance, which must
@@ -2195,7 +2217,7 @@ mod tests {
     fn test_constant_gene_degenerate() {
         // Every cell tied: U is n1 n2 / 2 and S = n^3 - n, so the corrected
         // variance is exactly zero. Must not produce a NaN.
-        let (auroc, z) = mann_whitney_stats(4.5, 210.0, 3, 3);
+        let (auroc, z) = mann_whitney_stats(4.5, 210.0, 3, 3, true);
         assert_relative_eq!(auroc, 0.5);
         assert_eq!(z, 0.0);
     }
@@ -2204,7 +2226,7 @@ mod tests {
     /// 0.5.
     #[test]
     fn test_mann_whitney_stats_empty_group() {
-        let (auroc, z) = mann_whitney_stats(0.0, 0.0, 0, 5);
+        let (auroc, z) = mann_whitney_stats(0.0, 0.0, 0, 5, true);
         assert!(auroc.is_nan());
         assert_eq!(z, 0.0);
     }
@@ -2350,10 +2372,17 @@ mod tests {
         let genes = NamedTempFile::with_suffix(".bin").unwrap().into_temp_path();
         let (_, reader) = readers_for(&cells, &genes, &one_vs_many_counts());
 
-        let res =
-            calculate_dge_one_vs_many_auroc(&reader, &three_groups(), &[0], 0.5, "greater", 0)
-                .expect("one-vs-many runs")
-                .remove(0);
+        let res = calculate_dge_one_vs_many_auroc(
+            &reader,
+            &three_groups(),
+            &[0],
+            0.5,
+            "greater",
+            true,
+            0,
+        )
+        .expect("one-vs-many runs")
+        .remove(0);
 
         // Gene 4 is never expressed, so it is the only one dropped
         assert_eq!(res.genes_to_keep, vec![true, true, true, true, false, true]);
@@ -2433,10 +2462,17 @@ mod tests {
         let (cell_reader, gene_reader) = readers_for(&cells, &genes, &one_vs_many_counts());
         let groups = three_groups();
 
-        let multi =
-            calculate_dge_one_vs_many_auroc(&gene_reader, &groups[..2], &[0], 0.5, "greater", 0)
-                .expect("one-vs-many runs")
-                .remove(0);
+        let multi = calculate_dge_one_vs_many_auroc(
+            &gene_reader,
+            &groups[..2],
+            &[0],
+            0.5,
+            "greater",
+            true,
+            0,
+        )
+        .expect("one-vs-many runs")
+        .remove(0);
 
         let pairwise = calculate_dge_grps_mann_whitney(
             &cell_reader,
@@ -2444,6 +2480,7 @@ mod tests {
             &groups[1],
             0.5,
             "greater",
+            true,
             0,
         )
         .expect("pairwise runs");
@@ -2466,9 +2503,16 @@ mod tests {
         let (cell_reader, gene_reader) = readers_for(&cells, &genes, &one_vs_many_counts());
         let groups = three_groups();
 
-        let res =
-            calculate_dge_one_vs_many_auroc(&gene_reader, &groups, &[0, 1, 2], 0.0, "twosided", 0)
-                .expect("one-vs-many runs");
+        let res = calculate_dge_one_vs_many_auroc(
+            &gene_reader,
+            &groups,
+            &[0, 1, 2],
+            0.0,
+            "twosided",
+            true,
+            0,
+        )
+        .expect("one-vs-many runs");
         assert_eq!(res.len(), 3);
 
         for (r, arm) in res.iter().enumerate() {
@@ -2480,6 +2524,7 @@ mod tests {
                     &groups[k],
                     0.0,
                     "twosided",
+                    true,
                     0,
                 )
                 .expect("pairwise runs");
@@ -2507,10 +2552,17 @@ mod tests {
         let (_, reader) = readers_for(&cells, &genes, &one_vs_many_counts());
 
         // Nothing clears a proportion above 1.0
-        let res =
-            calculate_dge_one_vs_many_auroc(&reader, &three_groups(), &[0], 1.5, "greater", 0)
-                .expect("one-vs-many runs")
-                .remove(0);
+        let res = calculate_dge_one_vs_many_auroc(
+            &reader,
+            &three_groups(),
+            &[0],
+            1.5,
+            "greater",
+            true,
+            0,
+        )
+        .expect("one-vs-many runs")
+        .remove(0);
 
         assert!(res.genes_to_keep.iter().all(|&keep| !keep));
         assert_eq!(res.auroc.len(), 2);
@@ -2526,7 +2578,15 @@ mod tests {
         let (_, reader) = readers_for(&cells, &genes, &one_vs_many_counts());
 
         assert!(matches!(
-            calculate_dge_one_vs_many_auroc(&reader, &three_groups(), &[3], 0.5, "greater", 0),
+            calculate_dge_one_vs_many_auroc(
+                &reader,
+                &three_groups(),
+                &[3],
+                0.5,
+                "greater",
+                true,
+                0
+            ),
             Err(ScErrors::DgeReferenceOutOfRange {
                 reference: 3,
                 n_groups: 3
@@ -2546,8 +2606,9 @@ mod tests {
         // cell 3 and cell 11 sit in no group
         let groups = vec![vec![0, 1, 2], vec![4, 5, 6, 7], vec![8, 9, 10]];
 
-        let res = calculate_dge_one_vs_rest_mann_whitney(&gene_reader, &groups, 0.6, "greater", 0)
-            .expect("one-vs-rest runs");
+        let res =
+            calculate_dge_one_vs_rest_mann_whitney(&gene_reader, &groups, 0.6, "greater", true, 0)
+                .expect("one-vs-rest runs");
         assert_eq!(res.len(), 3);
 
         for (g, arm) in res.iter().enumerate() {
@@ -2557,9 +2618,16 @@ mod tests {
                 .filter(|&(h, _)| h != g)
                 .flat_map(|(_, cells)| cells.iter().copied())
                 .collect();
-            let pairwise =
-                calculate_dge_grps_mann_whitney(&cell_reader, &groups[g], &rest, 0.6, "greater", 0)
-                    .expect("pairwise runs");
+            let pairwise = calculate_dge_grps_mann_whitney(
+                &cell_reader,
+                &groups[g],
+                &rest,
+                0.6,
+                "greater",
+                true,
+                0,
+            )
+            .expect("pairwise runs");
 
             assert_eq!(arm.genes_to_keep, pairwise.genes_to_keep, "group {g}");
             assert_eq!(arm.auroc, pairwise.auroc, "group {g}");
@@ -2672,7 +2740,14 @@ mod tests {
         let reader = reader_for(&cells, &one_vs_many_counts());
 
         assert!(matches!(
-            calculate_dge_one_vs_rest_mann_whitney(&reader, &three_groups(), 0.5, "greater", 0),
+            calculate_dge_one_vs_rest_mann_whitney(
+                &reader,
+                &three_groups(),
+                0.5,
+                "greater",
+                true,
+                0
+            ),
             Err(ScErrors::ScData(ScDataErrors::ReaderModeMismatch { .. }))
         ));
     }

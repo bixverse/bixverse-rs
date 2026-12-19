@@ -8,7 +8,6 @@
 use faer::MatRef;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use statrs::distribution::{ChiSquared, ContinuousCDF};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -19,6 +18,7 @@ use super::shared::{
     LisiResult, SilhouetteResult, dense_labels, lisi, lisi_weighted, silhouette_width,
 };
 use crate::prelude::*;
+use bixverse_core::core::math::distributions::chisq_sf;
 
 /////////////
 // Helpers //
@@ -66,7 +66,9 @@ pub struct KbetResult {
 /// Calculate kBET-based mixing scores on kNN data
 ///
 /// Uses Pearson's chi-square with Yates' continuity correction for the
-/// two-batch case (DoF = 1).
+/// two-batch case (DoF = 1), capped at the deviation itself as in R's
+/// `chisq.test`. The kBET R package does not correct, so it rejects more often
+/// with two batches. With three or more the two agree.
 ///
 /// ### Params
 ///
@@ -104,7 +106,6 @@ pub fn kbet(
         println!("Running kBET on {} samples", n.separate_with_underscores())
     }
 
-    let chi_sq_dist = ChiSquared::new(dof).unwrap();
     let counter = Arc::new(AtomicUsize::new(0));
 
     let batch_index: FxHashMap<usize, usize> = batch_ids
@@ -134,7 +135,7 @@ pub fn kbet(
                     let expected = k * fraction;
                     let observed = neighbours_count[slot] as f64;
                     let diff = if use_yates {
-                        (observed - expected).abs() - 0.5
+                        ((observed - expected).abs() - 0.5).max(0.0)
                     } else {
                         observed - expected
                     };
@@ -152,7 +153,8 @@ pub fn kbet(
                     }
                 }
 
-                let p_value = 1.0 - chi_sq_dist.cdf(chi_square);
+                // only fails for dof <= 0
+                let p_value = chisq_sf(chi_square, dof).unwrap_or(f64::NAN);
                 (chi_square, p_value)
             },
         )
@@ -512,9 +514,8 @@ mod batch_tests {
         ));
     }
 
-    /// Perfectly mixed neighbourhoods sit at the floor of kBET's statistic,
-    /// batch-pure ones well above it. Yates' correction keeps the floor off
-    /// zero, so the comparison is between the two rather than against zero.
+    /// Perfectly mixed neighbourhoods have a statistic of zero, batch-pure ones
+    /// sit well above it.
     #[test]
     fn test_kbet_separates_mixed_from_unmixed() {
         let batches: Vec<usize> = (0..8).map(|i| i % 2).collect();
@@ -528,8 +529,20 @@ mod batch_tests {
         let a = kbet(&mixed, &batches, false).unwrap();
         let b = kbet(&split, &batches, false).unwrap();
 
-        assert_relative_eq!(a.mean_chi_square, 0.25, epsilon = 1e-9);
+        assert_relative_eq!(a.mean_chi_square, 0.0, epsilon = 1e-9);
         assert_relative_eq!(b.mean_chi_square, 2.25, epsilon = 1e-9);
         assert_eq!(a.p_values.len(), 8);
+    }
+
+    /// Missing a batch that expects far less than one neighbour is no evidence
+    /// against mixing. An uncapped Yates correction rejects here.
+    #[test]
+    fn test_kbet_does_not_reject_on_an_absent_rare_batch() {
+        let batches: Vec<usize> = (0..500).map(|i| usize::from(i == 0)).collect();
+        let knn = vec![(1..16).collect::<Vec<usize>>()];
+
+        let res = kbet(&knn, &batches, false).unwrap();
+
+        assert_relative_eq!(res.p_values[0], 1.0, epsilon = 1e-12);
     }
 }

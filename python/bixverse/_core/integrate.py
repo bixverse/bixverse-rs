@@ -848,6 +848,10 @@ def calculate_kbet(
 ) -> KbetScores | None:
     """kBET on the cached kNN.
 
+    With two batches the test carries Yates' continuity correction, which the
+    kBET R package does not, so scores there are lower than the package's.
+    With three or more batches the two agree.
+
     Args:
         sc: The experiment, with a kNN.
         batch_column: obs column with the batch.

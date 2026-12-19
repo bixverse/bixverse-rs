@@ -475,14 +475,21 @@ def _id_col(sc: object, modality: DeModality) -> str:
 
 
 @beartype(conf=_CONF)
-def _marker_method(sc: object, method: Method | None, modality: DeModality) -> Method:
+def _marker_method(
+    sc: object, method: Method | None, modality: DeModality, tie_correct: bool
+) -> Method:
     """The marker test, `None` resolving to `"lr"` on ATAC, `"wilcox"` on RNA.
 
     An ATAC-only experiment's default modality is ATAC.
+
+    Raises:
+        ValueError: If `tie_correct=False` meets the logistic regression test.
     """
-    if method is not None:
-        return method
-    return "lr" if resolve_modality(sc, modality) == "atac" else "wilcox"
+    if method is None:
+        method = "lr" if resolve_modality(sc, modality) == "atac" else "wilcox"
+    if method == "lr" and not tie_correct:
+        raise ValueError('tie_correct=False needs method="wilcox"; "lr" has no ties.')
+    return method
 
 
 @beartype(conf=_CONF)
@@ -512,6 +519,7 @@ def find_markers(
     method: Method | None = None,
     alternative: Alternative = "twosided",
     min_prop: float = 0.05,
+    tie_correct: bool = True,
     modality: DeModality = "rna",
     verbose: Verbose = True,
 ) -> pl.DataFrame:
@@ -530,6 +538,8 @@ def find_markers(
             being pseudoreplicates of their sample.
         alternative: The test alternative.
         min_prop: A gene is tested if this share of either group expresses it.
+        tie_correct: Correct the Wilcoxon variance for ties. `False` gives
+            scanpy's default, with smaller absolute `z_scores`. `"lr"` refuses it.
         modality: `"rna"`, or `"atac"` for the peaks or tiles of a
             `SingleCellsMultiModal`; the ids are then in `feature_id`.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
@@ -538,6 +548,9 @@ def find_markers(
     Returns:
         `gene_id`, `lfc`, `prop1`, `prop2`, `z_scores`, `p_values` and `fdr`,
         one row per tested gene in gene order.
+
+    Raises:
+        ValueError: If `tie_correct=False` meets the logistic regression test.
 
     Examples:
         >>> obs = sc.obs(filtered=True)
@@ -548,13 +561,13 @@ def find_markers(
     check_range("min_prop", min_prop, 0, 1, False, False)
     cells_path, genes_path, ids = _de_store(sc, modality)
     c1, c2 = sc._resolve_cells(cells_1), sc._resolve_cells(cells_2)
-    if _marker_method(sc, method, modality) == "lr":
+    if _marker_method(sc, method, modality, tie_correct) == "lr":
         res = _bixverse.dge_lr(
             cells_path, genes_path, c1, c2, min_prop, alternative, verbose
         )
     else:
         res = _bixverse.dge_mann_whitney(
-            cells_path, c1, c2, min_prop, alternative, verbose
+            cells_path, c1, c2, min_prop, alternative, tie_correct, verbose
         )
     return pl.DataFrame(
         {
@@ -574,6 +587,7 @@ def find_all_markers(
     method: Method | None = None,
     alternative: Alternative = "greater",
     min_prop: float = 0.05,
+    tie_correct: bool = True,
     modality: DeModality = "rna",
     verbose: Verbose = True,
 ) -> pl.DataFrame:
@@ -596,6 +610,8 @@ def find_all_markers(
             the group.
         min_prop: A gene is tested for a group if this share of the group or
             of the rest expresses it.
+        tie_correct: Correct the Wilcoxon variance for ties. `False` gives
+            scanpy's default, with smaller absolute `z_scores`. `"lr"` refuses it.
         modality: `"rna"`, or `"atac"` for the peaks or tiles of a
             `SingleCellsMultiModal`; the ids are then in `feature_id`.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
@@ -604,6 +620,10 @@ def find_all_markers(
     Returns:
         `grp`, `gene_id`, `lfc`, `prop1`, `prop2`, `z_scores`, `p_values` and
         `fdr`; groups in order of first appearance, genes in gene order.
+
+    Raises:
+        ValueError: If the column is missing, or `tie_correct=False` meets the
+            logistic regression test.
 
     Examples:
         >>> markers = bv.de.find_all_markers(sc, "cell_grp")
@@ -617,13 +637,13 @@ def find_all_markers(
     groups = obs[column_of_interest].unique(maintain_order=True)
     cells_path, genes_path, gene_ids = _de_store(sc, modality)
     cell_groups = _groups_to_cells(obs, column_of_interest, groups.to_list())
-    if _marker_method(sc, method, modality) == "lr":
+    if _marker_method(sc, method, modality, tie_correct) == "lr":
         arms = _bixverse.dge_one_vs_rest_lr(
             cells_path, genes_path, cell_groups, min_prop, alternative, verbose
         )
     else:
         arms = _bixverse.dge_one_vs_rest(
-            genes_path, cell_groups, min_prop, alternative, verbose
+            genes_path, cell_groups, min_prop, alternative, tie_correct, verbose
         )
     frames = [
         pl.DataFrame(
@@ -650,6 +670,7 @@ def find_specific_markers(
     method: Method | None = None,
     alternative: Alternative = "greater",
     min_prop: float = 0.05,
+    tie_correct: bool = True,
     modality: DeModality = "rna",
     verbose: Verbose = True,
 ) -> ScSpecificMarkers | None:
@@ -675,6 +696,8 @@ def find_specific_markers(
         alternative: The test alternative; `"greater"` asks for genes up in
             the reference.
         min_prop: A gene is tested if this share of any group expresses it.
+        tie_correct: Correct the Wilcoxon variance for ties. `False` gives
+            scanpy's default, with smaller absolute `z_scores`. `"lr"` refuses it.
         modality: `"rna"`, or `"atac"` for the peaks or tiles of a
             `SingleCellsMultiModal`; the ids are then in `feature_id`.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
@@ -686,7 +709,8 @@ def find_specific_markers(
 
     Raises:
         ValueError: If the column is missing, has fewer than two groups, or
-            `reference_group` is not one of them.
+            `reference_group` is not one of them, or if `tie_correct=False`
+            meets the logistic regression test.
 
     References:
         Soneson and Robinson, Nat Methods, 2018; Lun, et al., F1000Research,
@@ -729,7 +753,7 @@ def find_specific_markers(
     cells_path, genes_path, gene_ids = _de_store(sc, modality)
     cell_groups = _groups_to_cells(obs, "grp", grp_names)
     references = np.asarray(ref_idx, dtype=np.uint32)
-    method = _marker_method(sc, method, modality)
+    method = _marker_method(sc, method, modality, tie_correct)
     if method == "lr":
         arms = _bixverse.dge_one_vs_many_lr(
             cells_path,
@@ -742,7 +766,13 @@ def find_specific_markers(
         )
     else:
         arms = _bixverse.dge_one_vs_many(
-            genes_path, cell_groups, references, min_prop, alternative, verbose
+            genes_path,
+            cell_groups,
+            references,
+            min_prop,
+            alternative,
+            tie_correct,
+            verbose,
         )
     keep = arms[0]["genes_to_keep"]
     if not keep.any():
@@ -806,6 +836,7 @@ def find_specific_markers(
             "method": method,
             "alternative": alternative,
             "min_prop": min_prop,
+            "tie_correct": tie_correct,
             "column_of_interest": column_of_interest,
             "reference_group": reference_group,
         },

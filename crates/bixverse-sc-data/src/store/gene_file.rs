@@ -72,19 +72,20 @@ const GENE_FILE_BYTES_PER_NNZ_WITH_NORM: usize = 12;
 ///
 /// ### Returns
 ///
-/// Chunk-major histogram, `chunks.len() * n_genes` long.
+/// Chunk-major histogram, `chunks.len() * n_genes` long, and the cells that
+/// store their norm verbatim (only counted with `indices_only`).
 fn count_gene_nnz(
     reader: &ParallelSparseReader,
     chunks: &[(usize, usize)],
     n_genes: usize,
     indices_only: bool,
-) -> Result<Vec<usize>, ScDataErrors> {
+) -> Result<(Vec<usize>, usize), ScDataErrors> {
     let mut counts = vec![0usize; chunks.len() * n_genes];
 
-    chunks
+    let norm_stored = chunks
         .par_iter()
         .zip(counts.par_chunks_mut(n_genes.max(1)))
-        .try_for_each(|(&(start, end), counts)| {
+        .map(|(&(start, end), counts)| {
             // the scatter finds each phase's genes by binary search, so a cell
             // with unsorted or repeated indices would scatter wrongly; the
             // codec stores them losslessly, so check here
@@ -99,12 +100,16 @@ fn count_gene_nnz(
                     counts[gene as usize] += 1;
                 }
             };
+            let mut norm_stored = 0;
             for batch_start in (start..end).step_by(GENE_FILE_READ_BATCH) {
                 let batch_end = (batch_start + GENE_FILE_READ_BATCH).min(end);
                 if indices_only {
-                    reader.visit_cells_v4(batch_start, batch_end, false, |cell, genes, _| {
-                        count(cell, genes)
-                    })?;
+                    norm_stored += reader.visit_cells_v4(
+                        batch_start,
+                        batch_end,
+                        false,
+                        |cell, genes, _| count(cell, genes),
+                    )?;
                 } else {
                     for (k, cell) in reader
                         .read_cells_range(batch_start, batch_end)?
@@ -121,10 +126,11 @@ fn count_gene_nnz(
                      them strictly ascending within each cell"
                 )));
             }
-            Ok::<(), ScDataErrors>(())
-        })?;
+            Ok(norm_stored)
+        })
+        .try_reduce(|| 0, |a, b| Ok(a + b))?;
 
-    Ok(counts)
+    Ok((counts, norm_stored))
 }
 
 /////////////////
@@ -236,10 +242,12 @@ fn write_gene_file_impl(
 
     let start_total = Instant::now();
 
+    let cells_v4 = reader.file_version() >= SC_FILE_VERSION_V4;
+    let (counts, norm_stored) = count_gene_nnz(&reader, &chunks, n_genes, cells_v4)?;
+
     // the norm can be left behind when the output drops it and every cell
     // recomputes it, which the reader then does from the library table
-    let cells_v4 = reader.file_version() >= SC_FILE_VERSION_V4;
-    let skip_norm = !legacy && cells_v4 && reader.count_norm_stored_chunks()? == 0;
+    let skip_norm = !legacy && cells_v4 && norm_stored == 0;
     if !skip_norm && !reader.norm_available() {
         return Err(ScDataErrors::NormNotAvailable(
             "the cell file stores some norms verbatim but cannot derive the rest".into(),
@@ -259,7 +267,6 @@ fn write_gene_file_impl(
         .map(|l| ParallelSparseReader::new(cell_path)?.with_layer(l))
         .collect::<Result<Vec<_>, ScDataErrors>>()?;
 
-    let counts = count_gene_nnz(&reader, &chunks, n_genes, cells_v4)?;
     let mut gene_nnz = vec![0usize; n_genes];
     for chunk_counts in counts.chunks(n_genes.max(1)) {
         for (total, &c) in gene_nnz.iter_mut().zip(chunk_counts) {

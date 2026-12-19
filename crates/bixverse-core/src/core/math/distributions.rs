@@ -7,9 +7,9 @@
 //!
 //! `1 - cdf` is exact only down to about 1e-16 and returns a flat `0.0` below
 //! that, so `chisq_sf(200, 1)` would come back as zero instead of 2.09e-45.
-//! Each `_sf` here goes through the complement directly: the upper regularised
-//! incomplete gamma for the normal and chi-squared, and the regularised
-//! incomplete beta with its arguments swapped for t and F. None of them
+//! Each `_sf` here goes through the complement directly: `erfc` for the normal,
+//! the upper regularised incomplete gamma for the chi-squared, and the
+//! regularised incomplete beta with its arguments swapped for t and F. None of them
 //! subtracts from one. `statrs`'s own `FisherSnedecor::sf` does, which is why
 //! `f_sf` is here rather than a call into it.
 //!
@@ -240,20 +240,17 @@ fn gamma_cont_frac(a: f64, x: f64) -> f64 {
 /// from about `x = 8` onwards, where the tail drops below `f64` resolution
 /// near one; `norm_sf(37)` is 5.7e-300 and the subtraction gives a flat zero.
 ///
+/// `libm`'s `erfc`, not `statrs`'s, which is only good to about 1e-10.
+///
 /// ### Params
 ///
 /// * `x` - Quantile
 ///
 /// ### Returns
 ///
-/// `P(Z > x)`, accurate down to roughly 1e-308.
+/// `P(Z > x)`, accurate down to roughly 1e-308. The infinities give 0 and 1.
 pub fn norm_sf(x: f64) -> f64 {
-    let h = 0.5 * x * x;
-    if x > 0.0 {
-        0.5 * reg_gamma_upper(0.5, h)
-    } else {
-        0.5 * (1.0 + reg_gamma_lower(0.5, h))
-    }
+    0.5 * libm::erfc(x * std::f64::consts::FRAC_1_SQRT_2)
 }
 
 /// Standard normal CDF.
@@ -540,6 +537,9 @@ mod tests {
             max_relative = 1e-8
         );
         assert!(1.0 - norm_cdf(37.0) == 0.0, "the naive form should flatten");
+        assert_eq!(norm_sf(f64::INFINITY), 0.0);
+        assert_eq!(norm_sf(f64::NEG_INFINITY), 1.0);
+        assert!(norm_sf(f64::NAN).is_nan());
     }
 
     #[test]

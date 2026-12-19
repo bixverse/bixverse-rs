@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::prelude::*;
+use bixverse_core::core::math::distributions::norm_sf;
 
 ////////////
 // Consts //
@@ -22,6 +23,9 @@ const CXDS_READ_BLOCK: usize = 50_000;
 
 /// Sentinel in the dense gene lookup for genes outside the selected set
 const CXDS_NO_GENE: u16 = u16::MAX;
+
+/// Cap on a pair's `-log(P)`, for tails that underflow to zero
+const CXDS_MAX_NEG_LOG_P: f64 = 700.0;
 
 ///////////
 // Types //
@@ -73,35 +77,6 @@ fn pair_score_sum(pair_scores: &[f32], ntop: usize, expressed: &[u16]) -> f32 {
     total
 }
 
-/// Approximate the standard normal CDF.
-///
-/// Uses the Abramowitz & Stegun rational approximation (formula
-/// 26.2.17) with accuracy ~1.5e-7.
-///
-/// ### Params
-///
-/// * `x` - Quantile.
-///
-/// ### Returns
-///
-/// P(Z <= x) for Z ~ N(0, 1).
-fn norm_cdf(x: f64) -> f64 {
-    if x < -8.0 {
-        return 0.0;
-    }
-    if x > 8.0 {
-        return 1.0;
-    }
-    let t = 1.0 / (1.0 + 0.231_641_9 * x.abs());
-    let poly = t
-        * (0.319_381_530
-            + t * (-0.356_563_782
-                + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
-    let pdf = (-x * x / 2.0).exp() * std::f64::consts::FRAC_2_SQRT_PI * 0.5;
-    let tail = pdf * poly;
-    if x >= 0.0 { 1.0 - tail } else { tail }
-}
-
 /// Compute `-log(P(X >= k))` where `X ~ Binomial(n, p)`.
 ///
 /// Uses the normal approximation with continuity correction, which is accurate
@@ -125,11 +100,7 @@ fn neg_log_binom_upper(k: u32, n: u32, p: f64) -> f32 {
     }
     // Continuity correction: P(X >= k) ~= P(Z >= (k - 0.5 - np) / sd)
     let z = (k as f64 - 0.5 - np) / var.sqrt();
-    let tail_p = 1.0 - norm_cdf(z);
-    if tail_p < 1e-300 {
-        return 700.0; // cap
-    }
-    (-tail_p.ln()) as f32
+    (-norm_sf(z).ln()).min(CXDS_MAX_NEG_LOG_P) as f32
 }
 
 //////////
@@ -421,5 +392,36 @@ impl CxdsModel {
                     .map(|&cxds_pos| (hvg_pos, cxds_pos))
             })
             .collect()
+    }
+}
+
+///////////
+// Tests //
+///////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_relative_eq;
+
+    /// The pair score follows the normal tail past `z = 8` and only caps where
+    /// the tail underflows.
+    ///
+    /// R: `-pnorm((k - 0.5 - 500) / sqrt(250), lower.tail = FALSE, log.p = TRUE)`
+    #[test]
+    fn test_neg_log_binom_upper_matches_pnorm() {
+        let reference = [
+            (520, 2.218849706381401),
+            (560, 9.385807092059561),
+            (640, 42.02923077704329),
+            (900, 323.3504821658162),
+        ];
+        for (k, expected) in reference {
+            let got = neg_log_binom_upper(k, 1000, 0.5) as f64;
+            assert_relative_eq!(got, expected, max_relative = 1e-6);
+        }
+        assert_eq!(neg_log_binom_upper(10_000, 10_000, 0.5), 700.0);
+        // no variance under the null
+        assert_eq!(neg_log_binom_upper(3, 10, 0.0), 0.0);
     }
 }

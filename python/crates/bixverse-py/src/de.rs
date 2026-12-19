@@ -238,13 +238,15 @@ fn one_vs_many_dict<'py>(py: Python<'py>, arm: DgeAurocMultiRes) -> PyResult<Bou
 /// * `cells_2` - 0-based cells of group 2
 /// * `min_prop` - Minimum share of expressing cells in either group
 /// * `alternative` - `"twosided"`, `"greater"` or `"less"`
+/// * `tie_correct` - Correct the variance for ties
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
 ///
 /// See [mann_whitney_dict].
 #[pyfunction]
-#[pyo3(signature = (f_path_cell, cells_1, cells_2, min_prop, alternative, verbose = 1))]
+#[pyo3(signature = (f_path_cell, cells_1, cells_2, min_prop, alternative, tie_correct, verbose = 1))]
+#[allow(clippy::too_many_arguments)]
 pub fn dge_mann_whitney<'py>(
     py: Python<'py>,
     f_path_cell: &str,
@@ -252,13 +254,22 @@ pub fn dge_mann_whitney<'py>(
     cells_2: PyReadonlyArray1<'py, u32>,
     min_prop: f32,
     alternative: &str,
+    tie_correct: bool,
     verbose: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (c1, c2) = (index_vec(&cells_1)?, index_vec(&cells_2)?);
     let reader = ParallelSparseReader::new(f_path_cell).map_err(BvErr::from)?;
     let res = py
         .detach(|| {
-            calculate_dge_grps_mann_whitney(&reader, &c1, &c2, min_prop, alternative, verbose)
+            calculate_dge_grps_mann_whitney(
+                &reader,
+                &c1,
+                &c2,
+                min_prop,
+                alternative,
+                tie_correct,
+                verbose,
+            )
         })
         .map_err(BvErr::from)?;
     mann_whitney_dict(py, res)
@@ -274,26 +285,35 @@ pub fn dge_mann_whitney<'py>(
 /// * `cell_groups` - 0-based cells per group
 /// * `min_prop` - Minimum share of expressing cells in the group or the rest
 /// * `alternative` - `"twosided"`, `"greater"` or `"less"`
+/// * `tie_correct` - Correct the variance for ties
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
 ///
 /// One [mann_whitney_dict] per group, in group order.
 #[pyfunction]
-#[pyo3(signature = (f_path_gene, cell_groups, min_prop, alternative, verbose = 1))]
+#[pyo3(signature = (f_path_gene, cell_groups, min_prop, alternative, tie_correct, verbose = 1))]
 pub fn dge_one_vs_rest<'py>(
     py: Python<'py>,
     f_path_gene: &str,
     cell_groups: Vec<PyReadonlyArray1<'py, u32>>,
     min_prop: f32,
     alternative: &str,
+    tie_correct: bool,
     verbose: usize,
 ) -> PyResult<Bound<'py, PyList>> {
     let groups = group_lists(&cell_groups)?;
     let reader = ParallelSparseReader::new(f_path_gene).map_err(BvErr::from)?;
     let arms = py
         .detach(|| {
-            calculate_dge_one_vs_rest_mann_whitney(&reader, &groups, min_prop, alternative, verbose)
+            calculate_dge_one_vs_rest_mann_whitney(
+                &reader,
+                &groups,
+                min_prop,
+                alternative,
+                tie_correct,
+                verbose,
+            )
         })
         .map_err(BvErr::from)?;
     let out = PyList::empty(py);
@@ -314,13 +334,15 @@ pub fn dge_one_vs_rest<'py>(
 /// * `references` - 0-based positions in `cell_groups` of the reference arms
 /// * `min_prop` - Minimum share of expressing cells in any group
 /// * `alternative` - `"twosided"`, `"greater"` or `"less"`
+/// * `tie_correct` - Correct the variance for ties
 /// * `verbose` - Controls verbosity
 ///
 /// ### Returns
 ///
 /// One [one_vs_many_dict] per reference, in reference order.
 #[pyfunction]
-#[pyo3(signature = (f_path_gene, cell_groups, references, min_prop, alternative, verbose = 1))]
+#[pyo3(signature = (f_path_gene, cell_groups, references, min_prop, alternative, tie_correct, verbose = 1))]
+#[allow(clippy::too_many_arguments)]
 pub fn dge_one_vs_many<'py>(
     py: Python<'py>,
     f_path_gene: &str,
@@ -328,6 +350,7 @@ pub fn dge_one_vs_many<'py>(
     references: PyReadonlyArray1<'py, u32>,
     min_prop: f32,
     alternative: &str,
+    tie_correct: bool,
     verbose: usize,
 ) -> PyResult<Bound<'py, PyList>> {
     let groups = group_lists(&cell_groups)?;
@@ -341,6 +364,7 @@ pub fn dge_one_vs_many<'py>(
                 &references,
                 min_prop,
                 alternative,
+                tie_correct,
                 verbose,
             )
         })

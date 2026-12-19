@@ -416,6 +416,7 @@ fn main() {
             &grp_2,
             MIN_PROPORTION,
             ALTERNATIVE,
+            true,
             0,
         )
         .expect("dge");
@@ -439,6 +440,7 @@ fn main() {
             &groups,
             MIN_PROPORTION,
             ALTERNATIVE,
+            true,
             0,
         )
         .expect("one-vs-rest");
@@ -451,6 +453,7 @@ fn main() {
             &references,
             MIN_PROPORTION,
             ALTERNATIVE,
+            true,
             0,
         )
         .expect("one-vs-many");

@@ -29,6 +29,10 @@ pub const MAX_DOUBLET_K_NEIGHBOURS: usize = 250;
 /// Relevant for scdblfinder and doublet detection.
 pub const FAST_CLUSTER_MIN_CELLS: usize = 10_000;
 
+/// Cells announced at once by the scans that read cell by cell, see
+/// [`SingleCellReading::prefetch_cells`]. A few MB per block. Not tuned.
+pub(crate) const CELL_SCAN_BLOCK: usize = 2_048;
+
 ////////////
 // Params //
 ////////////
@@ -194,7 +198,11 @@ pub fn compute_hvg_library_sizes<S: SingleCellReading>(
     let hvg_set: FxHashSet<usize> = hvg_genes.iter().copied().collect();
 
     cells_to_keep
-        .par_iter()
+        .par_chunks(CELL_SCAN_BLOCK)
+        .flat_map_iter(|block| {
+            reader.prefetch_cells(block);
+            block
+        })
         .map(|&cell_idx| -> Result<usize, ScErrors> {
             let chunk = reader.read_cell_raw(cell_idx)?;
             Ok(chunk

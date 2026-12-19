@@ -890,6 +890,7 @@ pub fn calculate_dge_one_vs_many_lr<S: SingleCellReading>(
         references,
         min_proportion,
         alternative,
+        true,
         verbose,
     )?;
     let layout = build_group_layout(groups, dims.total_cells)?;

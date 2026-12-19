@@ -4,8 +4,6 @@ use faer::{Mat, linalg::solvers::DenseSolveCore};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
-use statrs::distribution::FisherSnedecor;
-use statrs::distribution::{Continuous, ContinuousCDF, Normal};
 use statrs::function::gamma::ln_gamma;
 
 use crate::core::base::kernel_smooth::bw_sj;
@@ -193,61 +191,28 @@ pub fn get_test_alternative(s: &str) -> Option<TestAlternative> {
 /// ### Params
 ///
 /// * `z_scores` - The Z scores to transform to p-values
+/// * `test_alternative` - `"twosided"`, `"greater"` or `"less"`. Anything else
+///   falls back to two-sided.
 ///
 /// ### Returns
 ///
-/// The p-value vector based on the Z scores (two sided)
+/// The p-value vector based on the Z scores
 pub fn z_scores_to_pval<T>(z_scores: &[T], test_alternative: &str) -> Vec<T>
 where
     T: BixverseFloat,
 {
     let test_alternative = get_test_alternative(test_alternative).unwrap_or_default();
 
-    let normal = Normal::new(0.0, 1.0).unwrap();
-
-    let one = T::one();
-    let two = T::from_usize(2).unwrap();
-    let six = T::from_usize(6).unwrap();
-
     z_scores
         .iter()
-        .map(|&z| match test_alternative {
-            TestAlternative::TwoSided => {
-                let abs_z = z.abs();
-                if abs_z > six {
-                    let abs_z_f64 = abs_z.to_f64().unwrap();
-                    let pdf = T::from_f64(normal.pdf(abs_z_f64)).unwrap();
-                    let p = pdf / abs_z * (one - one / (abs_z * abs_z));
-                    two * p
-                } else {
-                    let abs_z_f64 = abs_z.to_f64().unwrap();
-                    let cdf = T::from_f64(normal.cdf(abs_z_f64)).unwrap();
-                    two * (one - cdf)
-                }
-            }
-            TestAlternative::Greater => {
-                if z > six {
-                    let z_f64 = z.to_f64().unwrap();
-                    let pdf = T::from_f64(normal.pdf(z_f64)).unwrap();
-                    pdf / z * (one - one / (z * z))
-                } else {
-                    let z_f64 = z.to_f64().unwrap();
-                    let cdf = T::from_f64(normal.cdf(z_f64)).unwrap();
-                    one - cdf
-                }
-            }
-            TestAlternative::Less => {
-                let neg_six = -six;
-                if z < neg_six {
-                    let abs_z = z.abs();
-                    let abs_z_f64 = abs_z.to_f64().unwrap();
-                    let pdf = T::from_f64(normal.pdf(abs_z_f64)).unwrap();
-                    pdf / abs_z * (one - one / (abs_z * abs_z))
-                } else {
-                    let z_f64 = z.to_f64().unwrap();
-                    T::from_f64(normal.cdf(z_f64)).unwrap()
-                }
-            }
+        .map(|z| {
+            let z = z.to_f64().unwrap();
+            let p = match test_alternative {
+                TestAlternative::TwoSided => 2.0 * norm_sf(z.abs()),
+                TestAlternative::Greater => norm_sf(z),
+                TestAlternative::Less => norm_sf(-z),
+            };
+            T::from_f64(p).unwrap()
         })
         .collect()
 }
@@ -280,6 +245,8 @@ where
     if q + 1 > upper {
         return T::zero();
     }
+    // at least k - n white balls are drawn, anything below has no mass
+    let lower = (q + 1).max(k.saturating_sub(n));
 
     // ln_gamma likely only supports f64, so convert. The terms that do not
     // depend on `i` are computed once.
@@ -302,16 +269,16 @@ where
         T::from_f64(log_pmf_f64).unwrap()
     };
 
-    let max_log_prob = ((q + 1)..=upper)
+    let max_log_prob = (lower..=upper)
         .map(log_pmf)
         .fold(T::neg_infinity(), |a, b| a.max(b));
 
     let mut sum = T::zero();
-    for i in (q + 1)..=upper {
+    for i in lower..=upper {
         sum += (log_pmf(i) - max_log_prob).exp();
     }
 
-    sum * max_log_prob.exp()
+    (sum * max_log_prob.exp()).min(T::one())
 }
 
 /// Holm-Bonferroni step-down adjustment.
@@ -523,12 +490,8 @@ where
             return (f_stat, T::one());
         }
 
-        let f_dist = match FisherSnedecor::new(df1_f64, df2_f64) {
-            Ok(d) => d,
-            Err(_) => return (f_stat, T::one()),
-        };
-        let p_value = T::from_f64(1.0 - f_dist.cdf(f_f64)).unwrap();
-        (f_stat, p_value)
+        let p_value = f_sf(f_f64, df1_f64, df2_f64).unwrap_or(1.0);
+        (f_stat, T::from_f64(p_value).unwrap())
     }
 
     /// F-statistic and p-value derived from Wilks' Lambda.
@@ -652,11 +615,7 @@ where
     let df_between_t = T::from_usize(res.df_between).unwrap();
     let df_within_t = T::from_usize(res.df_within).unwrap();
 
-    let f_dist = FisherSnedecor::new(
-        df_between_t.to_f64().unwrap(),
-        df_within_t.to_f64().unwrap(),
-    )
-    .ok();
+    let (df1, df2) = (res.df_between as f64, res.df_within as f64);
 
     for var_idx in 0..res.n_vars {
         let ss_between = res.sscp_between[(var_idx, var_idx)];
@@ -669,11 +628,12 @@ where
         } else {
             let f = ms_between / ms_within;
             let f_f64 = f.to_f64().unwrap();
-            let pv = match (&f_dist, f_f64.is_finite() && f_f64 >= 0.0) {
-                (Some(d), true) => T::from_f64(1.0 - d.cdf(f_f64)).unwrap(),
-                _ => T::one(),
+            let pv = if f_f64.is_finite() {
+                f_sf(f_f64, df1, df2).unwrap_or(1.0)
+            } else {
+                1.0
             };
-            (f, pv)
+            (f, T::from_f64(pv).unwrap())
         };
 
         aov_res.push(AnovaSummary {
@@ -1994,6 +1954,35 @@ mod tests {
         assert!((pvals_two_sided[1] - 0.05).abs() < 1e-5);
     }
 
+    /// The tails keep their relative accuracy for every alternative.
+    ///
+    /// Reference: mpmath, `erfc(z / sqrt(2)) / 2` at 40 digits.
+    #[test]
+    fn test_z_scores_to_pval_tails() {
+        let reference: [(f64, f64); 8] = [
+            (1.0, 0.15865525393145705),
+            (5.5, 1.8989562465887719e-8),
+            (6.0, 9.86587645037698e-10),
+            (6.25, 2.0522634252189389e-10),
+            (7.0, 1.279812543885835e-12),
+            (10.0, 7.619853024160525e-24),
+            (20.0, 2.7536241186062337e-89),
+            (37.0, 5.725571222524577e-300),
+        ];
+        for (z, p) in reference {
+            let greater = z_scores_to_pval(&[z], "greater")[0];
+            let less = z_scores_to_pval(&[-z], "less")[0];
+            let two_sided = z_scores_to_pval(&[z, -z], "twosided");
+            approx::assert_relative_eq!(greater, p, max_relative = 1e-12);
+            assert_eq!(less, greater);
+            assert_eq!(two_sided, vec![2.0 * greater; 2]);
+        }
+        assert_eq!(
+            z_scores_to_pval(&[f64::INFINITY, f64::NEG_INFINITY], "twosided"),
+            vec![0.0, 0.0]
+        );
+    }
+
     /// Heavy ties must not let the sort order leak into the result.
     ///
     /// `calc_fdr` sorts unstably and in parallel, so tied p-values land in an
@@ -2036,8 +2025,7 @@ mod tests {
         }
     }
 
-    /// The upper-tail p-value must be non-increasing in Z, including across the
-    /// switch at `z = 6` from the CDF to the asymptotic tail.
+    /// The upper-tail p-value must be non-increasing in Z.
     ///
     /// Hotspot's module threshold search skips whole histogram bins on the
     /// strength of this, so a future tweak to the tail approximation that broke
@@ -2049,7 +2037,7 @@ mod tests {
             -8.0, -6.0, -1.0, 0.0, 1.0, 3.0, 5.0, 5.9, 5.9999, 6.0, 6.0001, 6.1, 7.0, 10.0, 20.0,
             37.0, 39.0,
         ];
-        // and a dense sweep either side of the branch
+        // and a dense sweep
         for i in 0..200 {
             zs.push(5.5 + i as f64 * 0.005);
         }
@@ -2138,7 +2126,7 @@ mod tests {
     #[test]
     fn test_manova_no_overflow_large_p() {
         // Regression test: previously panicked via det() overflow → NaN →
-        // FisherSnedecor::cdf XOutOfRange. Mimics Mitch ranked-data magnitudes
+        // an out-of-range F statistic. Mimics Mitch ranked-data magnitudes
         // (n ~ 3000, sscp diagonals ~ n^3/12 ~ 2e9).
         let p = 80;
         let n_total = 2949usize;
@@ -2184,10 +2172,42 @@ mod tests {
         assert!((p_w - p_p).abs() < 1e-9);
     }
 
+    /// A draw larger than the black balls forces white ones, so thresholds below
+    /// that are certain rather than NaN.
+    ///
+    /// R: `phyper(q, m, n, k, lower.tail = FALSE)`
+    #[test]
+    fn test_hypergeom_pval_draw_exceeds_black_balls() {
+        assert_relative_eq!(hypergeom_pval::<f64>(1, 15, 5, 10), 1.0, epsilon = 1e-12);
+        assert_relative_eq!(hypergeom_pval::<f64>(0, 5, 0, 3), 1.0, epsilon = 1e-12);
+    }
+
+    /// The F-test p-values survive below the resolution of `1 - cdf`.
+    ///
+    /// R: `pf(200, 1, 50, lower.tail = FALSE)`
+    #[test]
+    fn test_f_test_pvals_far_tail() {
+        let res = ManovaResult::<f64> {
+            sscp_between: Mat::from_fn(1, 1, |_, _| 200.0),
+            sscp_within: Mat::from_fn(1, 1, |_, _| 50.0),
+            sscp_total: Mat::from_fn(1, 1, |_, _| 250.0),
+            df_between: 1,
+            df_within: 50,
+            df_total: 51,
+            n_vars: 1,
+            group_means: vec![vec![0.0], vec![0.0]],
+            overall_mean: vec![0.0],
+        };
+        let expected = 4.192027733793485e-19;
+        assert_relative_eq!(summary_aov(&res)[0].p_val, expected, max_relative = 1e-10);
+        assert_relative_eq!(res.wilks_f_test().1, expected, max_relative = 1e-10);
+        assert_relative_eq!(res.pillai_f_test().1, expected, max_relative = 1e-10);
+    }
+
     /// Regression: a constant column has no within-group variance and used to panic.
     #[test]
     fn test_summary_aov_constant_column() {
-        // ss_within == 0 used to feed NaN into FisherSnedecor and panic.
+        // ss_within == 0 used to feed NaN into the F distribution and panic.
         let p = 2;
         let sscp_within = Mat::from_fn(p, p, |i, j| {
             if i == 0 && j == 0 {

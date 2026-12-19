@@ -493,6 +493,64 @@ def test_find_markers_matches_scipy(sc):
     )
 
 
+def test_tie_correct_false_drops_the_tie_term(sc):
+    # scanpy's default: the plain variance of U, ties or not
+    from scipy import stats
+
+    obs = sc.obs(filtered=True)
+    levels = sorted(obs["cell_grp"].unique().to_list())
+    cells = {
+        g: obs.filter(pl.col("cell_grp") == g)["cell_idx"].to_numpy() for g in levels
+    }
+
+    def z_want(g1: np.ndarray, g2: np.ndarray, genes: list[str]) -> np.ndarray:
+        x1, x2 = (
+            bv.get_counts(sc, cells=g, genes=genes, layer="norm").scipy_csr().toarray()
+            for g in (g1, g2)
+        )
+        n1, n2 = len(g1), len(g2)
+        u = stats.mannwhitneyu(x1, x2, method="asymptotic").statistic
+        return (u - n1 * n2 / 2) / np.sqrt(n1 * n2 * (n1 + n2 + 1) / 12)
+
+    a, b = levels[:2]
+    pair = de.find_markers(sc, cells[a], cells[b], tie_correct=False, verbose=False)
+    want = z_want(cells[a], cells[b], pair["gene_id"].to_list())
+    z = pair["z_scores"].to_numpy()
+    np.testing.assert_allclose(z, want, rtol=1e-6, atol=1e-9)
+    np.testing.assert_allclose(
+        pair["p_values"].to_numpy(), 2 * stats.norm.sf(np.abs(want)), rtol=1e-5
+    )
+    corrected = de.find_markers(sc, cells[a], cells[b], verbose=False)
+    assert (np.abs(z) < np.abs(corrected["z_scores"].to_numpy())).any()
+
+    rest = de.find_all_markers(sc, "cell_grp", tie_correct=False, verbose=False)
+    arm = rest.filter(pl.col("grp") == a)
+    others = np.concatenate([cells[g] for g in levels[1:]])
+    np.testing.assert_allclose(
+        arm["z_scores"].to_numpy(),
+        z_want(cells[a], others, arm["gene_id"].to_list()),
+        rtol=1e-6,
+        atol=1e-9,
+    )
+
+    res = de.find_specific_markers(sc, "cell_grp", tie_correct=False, verbose=False)
+    assert res is not None
+    rival = de.get_marker_comparisons(res).filter(
+        (pl.col("ref_grp") == a) & (pl.col("rival_grp") == b)
+    )
+    np.testing.assert_allclose(
+        rival["z_scores"].to_numpy(),
+        z_want(cells[a], cells[b], rival["gene_id"].to_list()),
+        rtol=1e-6,
+        atol=1e-9,
+    )
+
+
+def test_tie_correct_false_refuses_lr(sc):
+    with pytest.raises(ValueError, match="tie_correct"):
+        de.find_all_markers(sc, "cell_grp", method="lr", tie_correct=False)
+
+
 ###############
 # Proportions #
 ###############

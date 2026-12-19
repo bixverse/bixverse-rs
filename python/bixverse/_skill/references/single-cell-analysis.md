@@ -53,6 +53,8 @@ bv.de.get_marker_summary(spec).sort("min_auroc", descending=True)
 - `alternative` defaults to `"greater"` for `find_all_markers` and
   `find_specific_markers`, `"twosided"` for `find_markers`.
 - `min_prop=0.05`: share of either group that must express a gene to test it.
+- `tie_correct=False` drops the Wilcoxon tie correction, as scanpy does by
+  default. `"lr"` refuses it.
 - `method="lr"` runs Seurat's logistic regression test with the library size
   as covariate; `z_scores` are then signed roots of the likelihood ratio.
   `modality="atac"` tests the peaks of a `SingleCellsMultiModal` and defaults

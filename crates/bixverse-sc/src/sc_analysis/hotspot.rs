@@ -9,11 +9,11 @@ use indexmap::IndexSet;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Deserializer, de::Error as _};
-use statrs::distribution::{ContinuousCDF, Normal};
 use std::cmp::Ordering;
 use std::time::Instant;
 
 use crate::prelude::*;
+use bixverse_core::core::math::distributions::norm_ppf;
 use bixverse_core::core::math::linear_algebra::{linear_regression, linear_regression_widen};
 use bixverse_core::core::math::stats::{inv_logit, logit, p_adjust_fdr, z_scores_to_pval};
 
@@ -1844,15 +1844,15 @@ const Z_HIST_BINS: usize = 1 << 16;
 
 /// Upper edge of the histogram.
 ///
-/// Above roughly `|z| = 38.6` the normal pdf underflows in `f64`, so the
-/// upper-tail p-value is exactly zero and every entry there clears
+/// Above roughly `z = 38.6` the normal upper tail underflows in `f64`, so the
+/// p-value is exactly zero and every entry there clears
 /// Benjamini-Hochberg unconditionally. One open bucket is therefore exact
 /// rather than approximate.
 const Z_HIST_MAX: f64 = 40.0;
 
 /// Slack subtracted from the histogram floor.
 ///
-/// `inverse_cdf` rounds, and excluding a true candidate would be a silent wrong
+/// `norm_ppf` rounds, and excluding a true candidate would be a silent wrong
 /// answer, whereas including a false one costs one extra exact re-test.
 const Z_ALPHA_RELAX: f64 = 1e-9;
 
@@ -2016,9 +2016,11 @@ fn bh_z_threshold(z_mat: MatRef<f64>, fdr_threshold: f64) -> f64 {
             .reduce(|| f64::INFINITY, |a, b| a.min(b));
     }
 
-    let normal = Normal::new(0.0, 1.0).unwrap();
-    let lo = (normal.inverse_cdf(1.0 - fdr_threshold) - Z_ALPHA_RELAX)
-        .clamp(-Z_HIST_MAX, Z_HIST_MAX - 1.0);
+    // an FDR level below zero admits nothing
+    let Ok(z_alpha) = norm_ppf(fdr_threshold) else {
+        return f64::INFINITY;
+    };
+    let lo = (-z_alpha - Z_ALPHA_RELAX).clamp(-Z_HIST_MAX, Z_HIST_MAX - 1.0);
 
     let hist = ZHistogram::build(z_mat, lo);
 
@@ -3072,6 +3074,10 @@ mod tests {
             bh_z_threshold(tied.as_ref(), 0.05),
             z_threshold_reference(tied.as_ref(), 0.05)
         );
+
+        // levels below the resolution of `1 - alpha` still find their entries
+        let strict = two_block_z(8, 15.0, 1.0);
+        assert_eq!(bh_z_threshold(strict.as_ref(), 1e-20), 15.0);
 
         // alpha above one passes everything, so the global minimum wins
         let mixed = two_block_z(6, 4.0, -2.0);

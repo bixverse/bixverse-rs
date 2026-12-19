@@ -553,6 +553,7 @@ def dge_mann_whitney(
     cells_2: np.ndarray,
     min_prop: float,
     alternative: str,
+    tie_correct: bool,
     verbose: int = 1,
 ) -> dict[str, Any]: ...
 def dge_one_vs_rest(
@@ -560,6 +561,7 @@ def dge_one_vs_rest(
     cell_groups: list[np.ndarray],
     min_prop: float,
     alternative: str,
+    tie_correct: bool,
     verbose: int = 1,
 ) -> list[dict[str, Any]]: ...
 def dge_one_vs_many(
@@ -568,6 +570,7 @@ def dge_one_vs_many(
     references: np.ndarray,
     min_prop: float,
     alternative: str,
+    tie_correct: bool,
     verbose: int = 1,
 ) -> list[dict[str, Any]]: ...
 def dge_lr(

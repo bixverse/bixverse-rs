@@ -22,6 +22,9 @@ for kNN searches by ulps, and for every embedding with the spectral init (`bv.em
   miloR's neighbourhood groups and the expression tests on them.
 - `bv.de.test_proportions`: edgeR's quasi-binomial test on cell population
   proportions per sample.
+- `bv.de.find_markers`, `find_all_markers` and `find_specific_markers` take
+  `tie_correct` for the Wilcoxon test. The default `True` leaves results
+  unchanged, `False` gives scanpy's default.
 - `bv.pathways.ucell` with `UcellParams`: UCell signature scores.
 - `bv.pathways.aucell` and `ucell` take signed sets, `{"pos": [...], "neg":
   [...]}`, and return UCell v2's delta score; `AucellParams.w_neg` weighs the
@@ -47,8 +50,15 @@ for kNN searches by ulps, and for every embedding with the spectral init (`bv.em
 - The internal `_bixverse.mc_*` functions take the raw and normalised layers
   (`raw, norm, indices, indptr, shape`); `mc_hvg`, `mc_pca` and
   `mc_scenic_grn` take cell or gene indices instead of a subset matrix.
+- The p-values and FDRs of the Wilcoxon markers (`find_markers`,
+  `find_all_markers`, `find_specific_markers`) and Hotspot are accurate in the
+  far tail, so they differ slightly. Z-scores are unchanged.
+- The cxds scores of `bv.doublets.scdblfinder` use the correct normal tail, so
+  they and the doublet calls can differ at the same seed.
+- `bv.integrate.calculate_kbet` with two batches no longer rejects because of
+  a very rare batch. Scores and p-values differ.
 - The Wilcoxon markers (`find_markers`, `find_all_markers`) use less memory
-  on large stores. Results are unchanged.
+  on large stores. This does not change results.
 - The GPU wheel's sparse PCA runs past the per-array device limit instead of
   refusing. Results are unchanged.
 - `bv.io.upgrade_sc_store` writes a gene file it rebuilds from a v5 cell file
@@ -64,6 +74,9 @@ for kNN searches by ulps, and for every embedding with the spectral init (`bv.em
   `_bixverse.gene_set_perc` takes `f_path_gene` after `f_path_cell`.
 - Loading a CSR h5ad reads the counts one time fewer, and h5 chunks inflate
   through libdeflate. Stores are unchanged.
+- Loading data, Scrublet and scDblFinder are faster on stores that do not stay
+  in the page cache (Docker, little memory). Not on Windows. Stores and results
+  are unchanged.
 - `bv.nmf.nmf_k_sweep` (CPU, GPU, MLX) seeds each rank from the rank, not its
   position in `k_range`. Sweep results differ at the same seed.
 

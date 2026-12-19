@@ -429,7 +429,11 @@ fn compute_cell_complexity<S: SingleCellReading>(
 ) -> Result<(Vec<u32>, Vec<u32>), ScErrors> {
     let selected_gene_set: FxHashSet<usize> = selected_genes.iter().copied().collect();
     let results: Vec<(u32, u32)> = cells_to_keep
-        .par_iter()
+        .par_chunks(CELL_SCAN_BLOCK)
+        .flat_map_iter(|block| {
+            reader.prefetch_cells(block);
+            block
+        })
         .map(|&cell_idx| -> Result<(u32, u32), ScErrors> {
             let chunk = reader.read_cell_raw(cell_idx)?;
             let mut n_feat = 0u32;
@@ -669,6 +673,10 @@ pub fn pca_combined<S: SingleCellReading>(
 
     // fill observed rows
     for (row, &cell_idx) in cells_to_keep.iter().enumerate() {
+        if row % CELL_SCAN_BLOCK == 0 {
+            let end = (row + CELL_SCAN_BLOCK).min(n_obs);
+            reader.prefetch_cells(&cells_to_keep[row..end]);
+        }
         let chunk = reader.read_cell_raw(cell_idx)?;
         let lib = hvg_library_sizes[row] as f64;
         for (i, &gene_idx) in chunk.indices.iter().enumerate() {

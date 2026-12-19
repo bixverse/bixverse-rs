@@ -263,6 +263,18 @@ pub trait SingleCellReading: Send + Sync {
         self.read_cell(index)
     }
 
+    /// Announce cells that are about to be read one by one.
+    ///
+    /// For loops over [`Self::read_cell`] or [`Self::read_cell_raw`] that walk
+    /// the store in order: a file-backed store loads the whole block with
+    /// large reads instead of a page fault per cell. A hint only, and a no-op
+    /// by default.
+    ///
+    /// ### Params
+    ///
+    /// * `_indices` - Cell indices of the next block
+    fn prefetch_cells(&self, _indices: &[usize]) {}
+
     /// Read a single gene by index
     ///
     /// ### Params
@@ -1025,12 +1037,15 @@ impl ParallelSparseReader {
         let Some(sums) = self.section_bytes(SectionKind::ChunkChecksums) else {
             return Ok(false);
         };
-        let bad = (0..self.n_chunks).into_par_iter().find_first(|&c| {
-            let (stored, _) = match self.chunk_bytes(c) {
-                Ok(b) => b,
-                Err(_) => return true,
-            };
-            xxhash_rust::xxh3::xxh3_64(stored) != le_u64(sums, 8 * c)
+        let starts: Vec<usize> = (0..self.n_chunks).step_by(SCAN_BLOCK).collect();
+        let bad = starts.par_iter().find_map_first(|&start| {
+            let mut block = start..(start + SCAN_BLOCK).min(self.n_chunks);
+            self.prefetch_chunks(block.clone());
+            block.find(|&c| {
+                self.chunk_bytes(c).map_or(true, |(stored, _)| {
+                    xxhash_rust::xxh3::xxh3_64(stored) != le_u64(sums, 8 * c)
+                })
+            })
         });
         match bad {
             Some(c) => Err(ScDataErrors::V4ChunkCorrupt(format!(
@@ -1326,12 +1341,22 @@ impl ParallelSparseReader {
             });
         }
         let offset = |c: usize| self.chunk_offset(c).expect("chunk below n_chunks");
-        (0..self.n_chunks)
-            .into_par_iter()
-            .map(|c| {
-                // chunk layout: u64 compressed length, then the v4 header
-                let at = (self.chunks_start + offset(c)) as usize + 8;
-                Ok(V4Header::parse(&self.mmap[at..])?.norm_stored() as usize)
+        let starts: Vec<usize> = (0..self.n_chunks).step_by(SCAN_BLOCK).collect();
+        starts
+            .par_iter()
+            .map(|&start| {
+                let block = start..(start + SCAN_BLOCK).min(self.n_chunks);
+                // a cell chunk is smaller than a page, so this reads the file
+                if self.is_cell_based() {
+                    self.prefetch_chunks(block.clone());
+                }
+                block
+                    .map(|c| {
+                        // chunk layout: u64 compressed length, then the v4 header
+                        let at = (self.chunks_start + offset(c)) as usize + 8;
+                        Ok(V4Header::parse(&self.mmap[at..])?.norm_stored() as usize)
+                    })
+                    .sum::<Result<usize, ScDataErrors>>()
             })
             .sum()
     }
@@ -1352,14 +1377,15 @@ impl ParallelSparseReader {
     ///
     /// ### Returns
     ///
-    /// `Ok(())`, a mode or version mismatch, or the first decode error.
+    /// How many of the cells store their norm verbatim, a mode or version
+    /// mismatch, or the first decode error.
     pub(crate) fn visit_cells_v4(
         &self,
         start: usize,
         end: usize,
         want_raw: bool,
         mut f: impl FnMut(usize, &[u32], &[u32]),
-    ) -> Result<(), ScDataErrors> {
+    ) -> Result<usize, ScDataErrors> {
         if !self.is_cell_based() {
             return Err(ScDataErrors::ReaderModeMismatch {
                 actual: "gene-based",
@@ -1376,13 +1402,15 @@ impl ParallelSparseReader {
         self.prefetch(&(start..end).collect::<Vec<_>>());
         let ctx = self.v4_ctx();
         let mut s = V4Decoded::default();
+        let mut norm_stored = 0;
         for cell in start..end {
             let (chunk, _) = self.locate_chunk(cell)?;
-            decode_v4(chunk, &ctx, want_raw, false, &mut s)?;
+            let h = decode_v4(chunk, &ctx, want_raw, false, &mut s)?;
+            norm_stored += h.norm_stored() as usize;
             let raw = if want_raw { &s.raw[..s.idx.len()] } else { &[] };
             f(cell, &s.idx, raw);
         }
-        Ok(())
+        Ok(norm_stored)
     }
 
     /// Locate the compressed bytes of a single chunk in the mapping.
@@ -1500,11 +1528,20 @@ impl ParallelSparseReader {
 #[cfg(unix)]
 const PREFETCH_BLOCK: usize = 8 * 1024 * 1024;
 
-/// Smallest total span worth prefetching. Below it the faults of the decode
-/// itself are cheaper than setting the reads up. One byte under test, so the
-/// unit tests' small stores exercise the prefetch path.
+/// Total span from which a request is always prefetched. One byte under test,
+/// so the unit tests' small stores exercise the prefetch path.
 #[cfg(unix)]
 const PREFETCH_MIN_BYTES: usize = if cfg!(test) { 1 } else { 16 * 1024 * 1024 };
+
+/// Requested bytes per merged range from which a smaller request is prefetched
+/// too. Faults on the `Advice::Random` map read one page each, so a dense
+/// request gains from one large read at any size, while single scattered
+/// chunks would only pay for the probe.
+#[cfg(unix)]
+const PREFETCH_MIN_DENSE: usize = 64 * 1024;
+
+/// Chunks announced at once by the scans over every chunk of a file.
+const SCAN_BLOCK: usize = 2_048;
 
 /// Two chunk spans closer than this are read as one range, so a sparse index
 /// set does not turn into many tiny reads.
@@ -1521,25 +1558,35 @@ const PREFETCH_SAMPLES: usize = 32;
 const PREFETCH_SKIP_RESIDENT: f64 = 0.9;
 
 impl ParallelSparseReader {
-    /// Pull the chunks about to be read into the page cache.
+    /// Pull the cells or genes about to be read into the page cache.
     ///
-    /// Best effort: an I/O error or an out-of-range index is ignored here and
-    /// surfaces in the read that follows. Chunk spans are merged, cut into
-    /// [`PREFETCH_BLOCK`] reads and issued in parallel, skipping blocks that
-    /// are already resident. The pages then serve the memory map the decode
-    /// reads from.
+    /// Best effort, see [`Self::prefetch_chunks`]. An out-of-range index is
+    /// ignored here and surfaces in the read that follows.
     ///
     /// ### Params
     ///
     /// * `indices` - Original indices of the cells or genes about to be read
-    #[cfg(unix)]
     fn prefetch(&self, indices: &[usize]) {
+        self.prefetch_chunks(indices.iter().filter_map(|&i| self.chunk_index_of(i).ok()));
+    }
+
+    /// Pull the chunks about to be read into the page cache.
+    ///
+    /// Best effort: an I/O error is ignored here and surfaces in the read that
+    /// follows. Chunk spans are merged, cut into [`PREFETCH_BLOCK`] reads and
+    /// issued in parallel, skipping blocks that are already resident. The
+    /// pages then serve the memory map the decode reads from. Small scattered
+    /// requests are left to page faults, see [`PREFETCH_MIN_DENSE`].
+    ///
+    /// ### Params
+    ///
+    /// * `chunks` - Ordinals of the chunks about to be read
+    #[cfg(unix)]
+    fn prefetch_chunks(&self, chunks: impl Iterator<Item = usize>) {
         use std::os::unix::fs::FileExt;
 
-        let mut spans: Vec<(usize, usize)> = indices
-            .iter()
-            .filter_map(|&i| {
-                let chunk = self.chunk_index_of(i).ok()?;
+        let mut spans: Vec<(usize, usize)> = chunks
+            .filter_map(|chunk| {
                 let start = (self.chunks_start + self.chunk_offset(chunk)?) as usize;
                 let end = self
                     .chunk_offset(chunk + 1)
@@ -1547,9 +1594,7 @@ impl ParallelSparseReader {
                 Some((start, end))
             })
             .collect();
-        if spans.iter().map(|&(s, e)| e - s).sum::<usize>() < PREFETCH_MIN_BYTES {
-            return;
-        }
+        let wanted = spans.iter().map(|&(s, e)| e - s).sum::<usize>();
 
         spans.sort_unstable();
         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -1558,6 +1603,10 @@ impl ParallelSparseReader {
                 Some(last) if start <= last.1 + PREFETCH_MERGE_GAP => last.1 = last.1.max(end),
                 _ => ranges.push((start, end)),
             }
+        }
+
+        if wanted < PREFETCH_MIN_BYTES && wanted < ranges.len() * PREFETCH_MIN_DENSE {
+            return;
         }
 
         // SAFETY: `sysconf` with a valid name has no preconditions.
@@ -1592,8 +1641,9 @@ impl ParallelSparseReader {
             .filter(|&(s, e)| s < self.mmap.len() && e > s)
             .collect();
 
+        let buf_len = blocks.iter().map(|&(s, e)| e - s).max().unwrap_or(0);
         blocks.par_iter().for_each_init(
-            || vec![0u8; PREFETCH_BLOCK],
+            || vec![0u8; buf_len],
             |buf, &(start, end)| {
                 let end = end.min(self.mmap.len());
                 if self.resident_fraction(start, end - start, page) >= PREFETCH_SKIP_RESIDENT {
@@ -1646,9 +1696,9 @@ impl ParallelSparseReader {
     ///
     /// ### Params
     ///
-    /// * `_indices` - Unused
+    /// * `_chunks` - Unused
     #[cfg(not(unix))]
-    fn prefetch(&self, _indices: &[usize]) {}
+    fn prefetch_chunks(&self, _chunks: impl Iterator<Item = usize>) {}
 }
 
 ///////////////////////
@@ -2498,8 +2548,8 @@ impl SingleCellReading for ParallelSparseReader {
     /// Read a single cell by index
     ///
     /// Direct, so a caller already inside a rayon loop over cells does not
-    /// pay a nested one-element parallel read. Skips the prefetch, which
-    /// only fires above `PREFETCH_MIN_BYTES`.
+    /// pay a nested one-element parallel read. Does not prefetch: announce
+    /// in-order scans with [`Self::prefetch_cells`].
     ///
     /// ### Params
     ///
@@ -2522,6 +2572,15 @@ impl SingleCellReading for ParallelSparseReader {
         }
 
         CsrCellChunk::read_from_buffer(&self.decompress_chunk(index)?)
+    }
+
+    /// Load the stored bytes of the cells into the page cache.
+    ///
+    /// ### Params
+    ///
+    /// * `indices` - Cell indices of the next block
+    fn prefetch_cells(&self, indices: &[usize]) {
+        self.prefetch(indices);
     }
 
     /// Read a single cell with raw counts and indices only.

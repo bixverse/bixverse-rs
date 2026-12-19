@@ -353,7 +353,8 @@ fn main() {
         g2.sort_unstable();
         eprintln!("two groups: {n1} vs {n2} of {n_cells} cells");
         let res = profiled("two", || {
-            calculate_dge_grps_mann_whitney(&cells, &g1, &g2, 0.05, "twosided", 1).expect("two")
+            calculate_dge_grps_mann_whitney(&cells, &g1, &g2, 0.05, "twosided", true, 1)
+                .expect("two")
         });
         if let Some(d) = &dump_dir {
             dump(&d.join("two.bin"), std::slice::from_ref(&res));
@@ -429,7 +430,7 @@ fn main() {
             gene_nnz[999.min(gene_nnz.len() - 1)]
         );
         let res = profiled("rest", || {
-            calculate_dge_one_vs_rest_mann_whitney(&genes, &groups, 0.05, "twosided", 1)
+            calculate_dge_one_vs_rest_mann_whitney(&genes, &groups, 0.05, "twosided", true, 1)
                 .expect("rest")
         });
         if let Some(d) = &dump_dir {

@@ -7,6 +7,8 @@ and the sc_analysis::milo module layout, edgeR's quasi-binomial test, UCell,
 and ann-search-rs 0.15.0, manifolds-rs 0.12.0, bonsai-rs 0.5.1 and cnv-sc-rs
 0.3.0. Results can differ at the same seed for k-means and IVF with up to 200
 centroids, Leiden and the sparse PCA, and by ulps for other kNN searches.
+P-values from Z-scores and F-tests differ, mostly in the far tail, and so do
+the scDblFinder cxds scores and kBET with two batches.
 
 ### Changed
 
@@ -33,6 +35,10 @@ centroids, Leiden and the sparse PCA, and by ulps for other kNN searches.
 
 ### Breaking
 
+- `calculate_dge_grps_mann_whitney`, `calculate_dge_one_vs_rest_mann_whitney`
+  and `calculate_dge_one_vs_many_auroc` take `tie_correct: bool` before
+  `verbose`. `true` gives the previous Z-scores, `false` matches scanpy's
+  `tie_correct=False`.
 - `EdgeRQlParams` gains `lfc` and `upshot`, so struct literals without
   `..Default::default()` need them. The defaults give the previous test.
 - `SparseErrors` and `CoreErrors` gain `MajorRunExceedsBlock`. `ScErrors`
@@ -86,11 +92,32 @@ centroids, Leiden and the sparse PCA, and by ulps for other kNN searches.
   `CompressedSparseData2::minor_band` split a compressed matrix into blocks
   of bounded non-zeros. `store::plan_nnz_ranges` does the same for rows of a
   store.
+- `SingleCellReading::prefetch_cells` announces the next block of an in-order
+  cell-by-cell scan. A no-op by default.
 
 ### Fixes
 
+- `write_gene_file`, small dense cell and gene reads and the Scrublet and
+  scDblFinder cell scans are faster on stores that do not stay in the page
+  cache (containers, little memory). Not on Windows. Results and files are
+  unchanged.
+- `z_scores_to_pval` is accurate in the far tail. P-values of the Wilcoxon
+  DGE, Hotspot and differential correlation differ, Z-scores do not.
+- The MANOVA and ANOVA p-values (`ManovaResult`, `summary_aov`, mitch) no
+  longer collapse to zero in the far tail. The F statistics are unchanged.
+- `norm_sf` and `norm_cdf` return 0 or 1 at infinity instead of NaN. Other
+  values differ by rounding.
+- The cxds pair scores of scDblFinder use the correct normal tail. cxds scores
+  and the doublet calls built on them can differ at the same seed.
+- kBET with two batches caps Yates' correction at the deviation, as R's
+  `chisq.test` does, so a very rare batch no longer causes false rejections.
+  Statistics and p-values differ. With more batches only tiny p-values do.
+- `hypergeom_pval` returns 1 instead of NaN for thresholds below the smallest
+  possible overlap. The enrichment functions never asked for those.
+- Hotspot modules find their threshold at very small FDR levels. Results at
+  usual levels are unchanged.
 - The two-group Wilcoxon DGE and the one-vs-rest marker scan use less memory
-  on large stores. Results are unchanged.
+  on large stores. This does not change results.
 - `upgrade_store_to_v5` writes a gene file it rebuilds from a v5 cell file
   with the requested codec instead of always lz4. Reads are unchanged.
 - The sparse PCA column statistics no longer depend on how rayon splits the
