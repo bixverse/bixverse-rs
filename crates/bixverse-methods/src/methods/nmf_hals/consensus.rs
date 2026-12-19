@@ -954,8 +954,8 @@ where
 /// error curve has not yet flattened, then call [`nmf_consensus`] there.
 ///
 /// k is swept sequentially: [`super::stabilised_nmf`] already parallelises
-/// across its restarts and sizes its inner pool against the core count, so
-/// nesting another layer here would only oversubscribe.
+/// across its restarts in the caller's pool, so nesting another layer here
+/// would only oversubscribe.
 ///
 /// Two conditions that are properties of a particular k rather than of the
 /// input are recorded rather than raised, so one awkward rank does not take the

@@ -3,7 +3,7 @@
 
 use bixverse_core::utils::gemm::gram;
 use faer::linalg::matmul::triangular::BlockStructure;
-use faer::{Accum, Mat, MatRef};
+use faer::{Accum, Mat, MatRef, Par};
 use num_traits::Float;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -13,7 +13,6 @@ use serde::Deserialize;
 
 use crate::prelude::*;
 use bixverse_core::core::math::pca_svd::SvdResults;
-use bixverse_core::utils::faer_parallelism;
 
 pub mod consensus;
 pub mod dense;
@@ -429,6 +428,8 @@ pub trait NmfInput<F: BixverseFloat> {
 /// Gram matrix W^T W.
 ///
 /// Computes the lower triangle via `gram`, then mirrors it into the upper half.
+/// Runs sequentially: the output is only `k x k`, and fanning that out over
+/// the thread pool costs far more than the product.
 ///
 /// ### Params
 ///
@@ -443,7 +444,7 @@ pub fn gram_wt_w<F: BixverseFloat>(w: MatRef<F>, out: &mut Mat<F>) {
         w.transpose(),
         w,
         F::one(),
-        faer_parallelism(),
+        Par::Seq,
     );
     for j in 0..k {
         for i in 0..j {
@@ -455,6 +456,7 @@ pub fn gram_wt_w<F: BixverseFloat>(w: MatRef<F>, out: &mut Mat<F>) {
 /// Gram matrix H H^T.
 ///
 /// Computes the lower triangle via `gram`, then mirrors it into the upper half.
+/// Runs sequentially, like [gram_wt_w].
 ///
 /// ### Params
 ///
@@ -469,7 +471,7 @@ pub fn gram_h_ht<F: BixverseFloat>(h: MatRef<F>, out: &mut Mat<F>) {
         h,
         h.transpose(),
         F::one(),
-        faer_parallelism(),
+        Par::Seq,
     );
     for j in 0..k {
         for i in 0..j {
@@ -901,10 +903,11 @@ pub struct StabilisedNmfResult<F: BixverseFloat> {
 ///
 /// Runs `nmf_hals` `n_runs` times with random initialisations seeded by
 /// `base_seed + i` and column-binds the resulting `W` matrices for downstream
-/// consensus clustering. Outer parallelism is capped at
-/// `min(n_runs, max(cores / 2, 1))` to leave headroom for the inner
-/// parallelism inside HALS. The `init` field of `opts` is ignored; random
-/// init is always used.
+/// consensus clustering. The restarts run in the caller's rayon pool, with no
+/// pool of their own: the restart level and the inner HALS products share the
+/// same threads and work stealing divides them, so a caller that limits its
+/// pool limits this function too. `W` and `H` do not depend on the pool size.
+/// The `init` field of `opts` is ignored; random init is always used.
 ///
 /// ### Params
 ///
@@ -940,36 +943,27 @@ where
     check_solver_args(v.shape(), k, opts.max_iter, opts.check_every)?;
 
     let verbosity = parse_verbosity_level(verbose);
-    let cores = rayon::current_num_threads();
-    let n_outer = n_runs.min((cores / 2).max(1));
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_outer)
-        .build()
-        .expect("failed to build thread pool for stabilised NMF");
+    let runs: Vec<NmfResult<F>> = (0..n_runs)
+        .into_par_iter()
+        .map(|i| {
+            let opts_i = HalsOpts {
+                init: NmfInit::Random {
+                    seed: base_seed.wrapping_add(i as u64),
+                },
+                ..opts.clone()
+            };
+            let inner_verbose = verbose.saturating_sub(1);
 
-    let runs: Vec<NmfResult<F>> = pool.install(|| {
-        (0..n_runs)
-            .into_par_iter()
-            .map(|i| {
-                let opts_i = HalsOpts {
-                    init: NmfInit::Random {
-                        seed: base_seed.wrapping_add(i as u64),
-                    },
-                    ..opts.clone()
-                };
-                let inner_verbose = verbose.saturating_sub(1);
+            let res = nmf_hals(v, k, &opts_i, inner_verbose);
 
-                let res = nmf_hals(v, k, &opts_i, inner_verbose);
+            if verbosity.normal_verbosity() {
+                println!(" Finished stabilised NMF run: {}", i + 1);
+            }
 
-                if verbosity.normal_verbosity() {
-                    println!(" Finished stabilised NMF run: {}", i + 1);
-                }
-
-                res
-            })
-            .collect::<Result<Vec<_>, _>>()
-    })?;
+            res
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let (m, _) = v.shape();
 
@@ -1240,7 +1234,7 @@ mod tests {
         }
     }
 
-    /// The same base seed reproduces identical losses and W blocks, despite the outer thread pool.
+    /// The same base seed reproduces identical losses and W blocks, whatever order the restarts run in.
     #[test]
     fn stabilised_nmf_deterministic_with_same_seed() {
         let (m, n, k) = (10, 8, 2);
@@ -1317,6 +1311,51 @@ mod tests {
             }
         }
         assert!(max_diff > 1e-6, "init field was not overridden to Random");
+    }
+
+    /// Random-init fits are bitwise identical for any pool size, dense and
+    /// sparse, for a single fit and for the restart loop.
+    #[test]
+    fn random_init_results_are_bitwise_independent_of_thread_count() {
+        let v = Mat::<f64>::from_fn(300, 200, |i, j| {
+            ((i * 31 + j * 17 + (i * j) % 7) % 13) as f64 / 3.0 + 0.1
+        });
+        let dense = DenseInput::new(v.as_ref()).unwrap();
+        let csr = CompressedSparseData2::<f64, f64>::from_dense_matrix(
+            v.as_ref(),
+            CompressedSparseFormat::Csr,
+        );
+        let sparse: SparseInput<f64, f64> = SparseInput::from_primary(&csr).unwrap();
+        let opts = HalsOpts::<f64>::new(30, 1e-9, 1e-12, 5, NmfInit::Random { seed: 5 });
+
+        fn fingerprint<In: NmfInput<f64> + Sync>(
+            input: &In,
+            opts: &HalsOpts<f64>,
+            threads: usize,
+        ) -> (Vec<u64>, Vec<u64>) {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let one = nmf_hals(input, 4, opts, 0).unwrap();
+                let many = stabilised_nmf(input, 4, 6, 9, opts, 0).unwrap();
+                let bits = |m: &Mat<f64>| {
+                    (0..m.ncols())
+                        .flat_map(|j| (0..m.nrows()).map(move |i| (i, j)))
+                        .map(|(i, j)| m[(i, j)].to_bits())
+                        .collect::<Vec<u64>>()
+                };
+                (bits(&one.w), bits(&many.w_all))
+            })
+        }
+
+        let ref_dense = fingerprint(&dense, &opts, 1);
+        let ref_sparse = fingerprint(&sparse, &opts, 1);
+        for t in [2, 4, 16] {
+            assert!(fingerprint(&dense, &opts, t) == ref_dense, "dense t={t}");
+            assert!(fingerprint(&sparse, &opts, t) == ref_sparse, "sparse t={t}");
+        }
     }
 
     /// Fixed, deterministic, full-rank 40 x 30 input for the golden snapshot.

@@ -66,6 +66,10 @@ for kNN searches by ulps, and for every embedding with the spectral init (`bv.em
   through libdeflate. Stores are unchanged.
 - `bv.nmf.nmf_k_sweep` (CPU, GPU, MLX) seeds each rank from the rank, not its
   position in `k_range`. Sweep results differ at the same seed.
+- `bv.nmf.stabilised_nmf` and the CPU consensus and sweep run their restarts
+  on every thread of the pool, not half of them: up to 3.2x faster with few
+  restarts, with up to `min(n_runs, threads)` fits in memory at once. Results
+  are unchanged.
 
 ## 0.5.1
 

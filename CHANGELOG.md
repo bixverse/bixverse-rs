@@ -30,6 +30,13 @@ centroids, Leiden and the sparse PCA, and by ulps for other kNN searches.
   uncompressed Parquet. Stores and tables are unchanged.
 - The sparse PCA sums each row product in four accumulators, so scores and
   loadings differ by ulps at the same seed.
+- NMF: the `k x k` Gram products in `nmf_hals` run sequentially, and
+  `stabilised_nmf` runs its restarts in the caller's rayon pool instead of a
+  private pool of `min(n_runs, threads / 2)`. Results are unchanged (bitwise
+  identical for the pool sizes tested). A sparse fit is up to 2.0x faster and
+  `stabilised_nmf` up to 3.2x with few restarts. The restarts use all of the
+  caller's pool, not half, and up to `min(n_runs, threads)` fits are in
+  memory at once.
 
 ### Breaking
 
