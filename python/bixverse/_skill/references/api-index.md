@@ -48,6 +48,7 @@ Getting counts into an experiment directory, and back out.
 - `SyntheticDialogueData`: Synthetic counts with a planted multicellular programme.
 - `TenxH5Meta`: Layout and dimensions of a 10x h5 file, as `get_tenx_h5_metadata()`.
 - `archive_sc_exp`: Archive the counts for cold storage.
+- `convert`: Convert a saved experiment directory to an h5ad file or Zarr store.
 - `detect_raw_count_slot`: Detect which slot of an h5ad file or Zarr store holds raw integer counts.
 - `download_ahern_covid`: The 104k cell PBMC subset of Ahern et al. (Cell, 2022) used by scSLIDE.
 - `download_cd34_data`: The CD34 data set of the SEACells paper.
@@ -87,9 +88,10 @@ Getting counts into an experiment directory, and back out.
 - `read_h5ad_metadata`: Read the obs and var tables and the layout of an h5ad file or Zarr store.
 - `read_tenx_h5_metadata`: Read the barcode and feature tables and the layout of a 10x h5 file.
 - `save`: Write the map's index sets and the cache next to the stores.
-- `save_h5ad`: Write an experiment to a spec compliant h5ad file.
-- `save_zarr`: Write an experiment to an AnnData Zarr (v3) store.
+- `save_h5ad`: Write an experiment to a scanpy-ready h5ad file.
+- `save_zarr`: Write an experiment to a scanpy-ready AnnData Zarr (v3) store.
 - `stream_h5ad`: `load_h5ad` with `h5ad_streaming=True`.
+- `to_anndata`: Build a scanpy-ready `anndata.AnnData` from an experiment.
 - `upgrade_sc_store`: Convert a v3 or v4 store to the v5 format in place.
 - `write_cellranger_output`: Write counts as a CellRanger style trio.
 - `write_h5ad_sc`: Write in-memory counts to a sparse h5ad file.

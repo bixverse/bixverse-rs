@@ -68,6 +68,8 @@ flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] 
 faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg", "rand"] }
 faer-traits = "0.24.0"
 faer-entity = "0.20.1"
+# `block_on` for the scx-core writer traits
+futures = { version = "0.3", default-features = false, features = ["executor"] }
 half = "2.7.1"
 hdf5 = { package = "hdf5-metno", version = "0.15.4", features = ["zlib"] }
 hdf5-sys = { package = "hdf5-metno-sys", version = "0.12.8" }

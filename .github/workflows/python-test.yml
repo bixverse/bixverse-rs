@@ -52,4 +52,7 @@ jobs:
       # The bindings have no Rust tests, and `cargo test` compiles both wheels'
       # trees under unified features that maturin then cannot reuse.
       rust-test: false
-      install-args: '--extra sparse --extra torch --extra mlx --extra jax --extra embed --extra plots --torch-backend cpu'
+      # `anndata` (>= 0.12, Zarr v3) is what tests/test_anndata_export.py and the
+      # export round trips in test_io.py read the h5ad / Zarr output back with;
+      # without it they skip and the export is untested against anndata.
+      install-args: '--extra sparse --extra anndata --extra torch --extra mlx --extra jax --extra embed --extra plots --torch-backend cpu'

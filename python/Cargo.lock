@@ -754,6 +754,7 @@ version = "0.14.1"
 dependencies = [
  "bixverse-sc-data",
  "document-features",
+ "futures",
  "scx-core",
  "sprs",
  "thiserror 2.0.21",

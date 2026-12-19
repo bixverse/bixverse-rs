@@ -1,17 +1,19 @@
 """Writing h5ad, 10x h5 and CellRanger mtx files.
 
-`save_h5ad` exports an experiment for ScanPy. The other three write fixtures
-from in-memory counts; tests and examples use them to produce input for the
-loaders.
+`save_h5ad` and `save_zarr` export an experiment for scanpy. The three
+`write_*` functions write fixtures from in-memory counts; tests and examples
+use them to produce input for the loaders.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import tempfile
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -187,7 +189,7 @@ def _export_cache(
     dict[str, np.ndarray],
     dict[str, np.ndarray],
     dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
-    str,
+    dict[str, object],
 ]:
     """The cached embeddings and graph.
 
@@ -206,7 +208,7 @@ def _export_cache(
         gene_idx: The written genes, `None` for every gene.
 
     Returns:
-        `obsm`, `varm`, `obsp` and the `uns` JSON.
+        `obsm`, `varm`, `obsp` and `uns`.
     """
     c = sc.cache
     n_cells, n_genes = len(order), sc.n_genes
@@ -248,7 +250,7 @@ def _export_cache(
         obsp["connectivities"] = (g.data, g.indices, g.indptr.astype(np.uint32))
         uns["neighbors"] = {"connectivities_key": "connectivities"}
 
-    return obsm, varm, obsp, json.dumps(uns)
+    return obsm, varm, obsp, uns
 
 
 ###########
@@ -257,22 +259,53 @@ def _export_cache(
 
 
 @beartype
-def _save_ad(
+def _resolve_layers(
+    assay: Literal["raw", "norm"], layers: Mapping[str, Literal["raw", "norm"]] | None
+) -> dict[str, Literal["raw", "norm"]]:
+    """The layers to write: the scanpy convention when `layers` is `None`."""
+    if layers is None:
+        return {"counts": "raw"} if assay == "norm" else {}
+    # beartype checks one item of a Mapping, so check every value here
+    bad = {k: v for k, v in layers.items() if v not in ("raw", "norm")}
+    if bad:
+        raise ValueError(f"layers must map to 'raw' or 'norm', got {bad}")
+    return dict(layers)
+
+
+@beartype
+def _encode(frame: pl.DataFrame) -> list[H5adColumn]:
+    """The columns of an obs / var table, without its identifier column."""
+    return h5ad_columns(frame.drop(frame.columns[0]), factorise=True)
+
+
+@beartype
+def _prepare_export(
     sc: SingleCells,
-    path: Path,
     *,
-    zarr: bool,
     assay: Literal["raw", "norm"],
     genes: Selection | None,
-    chunk_size: int,
-    overwrite: bool,
-    verbose: Verbose,
-) -> Path:
-    """The shared body of `save_h5ad` and `save_zarr`."""
-    if chunk_size < 1:
-        raise ValueError("chunk_size must be positive")
-    _check_output(path, overwrite=overwrite)
+) -> tuple[
+    np.ndarray,
+    pl.DataFrame,
+    pl.DataFrame,
+    np.ndarray | None,
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+    dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+    dict[str, object],
+]:
+    """Everything the h5ad / Zarr writers and `to_anndata` share, but the counts.
 
+    Returns:
+        The written cells (ascending store index), obs and var with their
+        identifier first, the written genes (`None` for all), `obsm`,
+        `varm`, `obsp` and `uns` (with scanpy's `log1p` marker when `X` is
+        the normalised assay).
+
+    Raises:
+        ValueError: If obs / var do not match the store, or `genes` repeats
+            an entry.
+    """
     keep = sc.cells_to_keep
     order = np.argsort(keep, kind="stable")
     cells = np.ascontiguousarray(keep[order], dtype=np.uint32)
@@ -293,7 +326,66 @@ def _save_ad(
             raise ValueError("genes holds repeated entries")
         var = var[gene_idx.astype(np.int64)]
 
-    obsm, varm, obsp, uns_json = _export_cache(sc, order, gene_idx)
+    obsm, varm, obsp, uns = _export_cache(sc, order, gene_idx)
+    if assay == "norm" and _bixverse.store_norm_kind(sc.cells_path) == "log_cpm":
+        # scanpy's marker that X is natural-log log1p. Empty, not `{"base": None}`:
+        # the writer has no null encoding and would store the base as NaN
+        uns["log1p"] = {}
+    return cells, obs, var, gene_idx, obsm, varm, obsp, uns
+
+
+@beartype
+def _publish(tmp: Path, path: Path, scratch: Path) -> None:
+    """Move a finished export onto `path`, keeping the old one until it is in.
+
+    The old output goes to `scratch` and is put back if the move fails. If
+    putting it back fails too, it stays in `scratch` and the error names it.
+    """
+    old = scratch / "old"
+    try:
+        os.replace(path, old)
+    except FileNotFoundError:
+        old = None
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        if old is not None:
+            try:
+                os.replace(old, path)
+            except OSError as e:
+                raise OSError(
+                    f"Could not restore the previous output; it is kept at {old}."
+                ) from e
+        raise
+
+
+@beartype
+def _save_ad(
+    sc: SingleCells,
+    path: Path,
+    *,
+    zarr: bool,
+    assay: Literal["raw", "norm"],
+    layers: Mapping[str, Literal["raw", "norm"]] | None,
+    genes: Selection | None,
+    chunk_size: int,
+    overwrite: bool,
+    verbose: Verbose,
+) -> Path:
+    """The shared body of `save_h5ad` and `save_zarr`."""
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    if path.exists() and not overwrite:
+        raise FileExistsError(f"{path} already exists and overwrite = False.")
+    if path.is_dir() and not path.is_symlink() and not (path / "zarr.json").is_file():
+        raise ValueError(
+            f"{path} is a directory but not a Zarr store; not replacing it."
+        )
+    layer_list = [(k, v == "norm") for k, v in _resolve_layers(assay, layers).items()]
+
+    cells, obs, var, gene_idx, obsm, varm, obsp, uns = _prepare_export(
+        sc, assay=assay, genes=genes
+    )
     if verbose:
         logger.info(
             "Writing %i cells x %i genes to %s.",
@@ -301,27 +393,36 @@ def _save_ad(
             var.height,
             "Zarr" if zarr else "h5ad",
         )
+    # a private scratch directory next to the destination, so the final rename
+    # stays on one filesystem and a failed export never touches the previous output
+    path.parent.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix=".tmp-", dir=path.parent))
+    tmp = scratch / path.name
     try:
         _bixverse.save_h5ad(
             sc.cells_path,
-            path,
+            tmp,
             cells,
             assay == "norm",
             _ids(obs),
-            h5ad_columns(obs.drop("cell_id"), factorise=True),
+            _encode(obs),
             _ids(var),
-            h5ad_columns(var.drop("gene_id"), factorise=True),
+            _encode(var),
             obsm,
             varm,
             obsp,
-            uns_json,
+            json.dumps(uns),
             chunk_size,
             zarr=zarr,
             gene_indices=gene_idx,
+            layers=layer_list,
         )
-    except BaseException:
-        _remove(path)
-        raise
+        _publish(tmp, path, scratch)
+    finally:
+        # scratch/old holds the previous output when it could not be restored
+        if path.exists() or not (scratch / "old").exists():
+            # best effort: a leftover scratch must not mask the export's own error
+            shutil.rmtree(scratch, ignore_errors=True)
     return path
 
 
@@ -330,23 +431,37 @@ def save_h5ad(
     sc: SingleCells,
     h5_path: Path | str,
     *,
-    assay: Literal["raw", "norm"] = "raw",
+    assay: Literal["raw", "norm"] = "norm",
+    layers: Mapping[str, Literal["raw", "norm"]] | None = None,
     genes: Selection | None = None,
     chunk_size: int = 10_000,
     overwrite: bool = True,
     verbose: Verbose = True,
 ) -> Path:
-    """Write an experiment to a spec compliant h5ad file.
+    """Write an experiment to a scanpy-ready h5ad file.
 
-    Writes the kept cells in ascending store order, the obs / var tables
-    without the bookkeeping columns, and whatever cached embeddings and
-    graph still match the cells. Counts are streamed from the store in
-    batches and stored as `float32`. A failed write leaves no file behind.
+    Follows the scanpy convention: `X` holds the log-normalised counts
+    (`ln(1 + count / library size * target size)`, with the `uns["log1p"]`
+    marker scanpy looks for) and `layers["counts"]` the raw counts. Writes the
+    kept cells in ascending store order, the obs / var tables without the
+    bookkeeping columns, and whatever cached embeddings and graph still match
+    the cells. Counts are streamed from the store in batches and stored as
+    `float32`. The file is written next to its destination and renamed at the
+    end, so a failed or interrupted export leaves the previous file intact.
+
+    `X` is the store's normalised layer: on an ATAC store after `run_tfidf`
+    that is TF-IDF, and the `log1p` marker is left out. A store loaded with
+    `load_h5ad_norm` holds counts reconstructed from the normalised values,
+    and `"raw"` returns those.
 
     Args:
         sc: The experiment.
         h5_path: File to write.
-        assay: Which counts go into `X`.
+        assay: Which counts go into `X`: `"norm"` (log1p, the scanpy
+            convention) or `"raw"`.
+        layers: Extra layers as `{name: "raw" | "norm"}`. `None` is the
+            scanpy convention, `{"counts": "raw"}` for `assay="norm"` and no
+            layers for `assay="raw"`; `{}` writes none.
         genes: 0-based store indices or ids of the genes to write, in the
             column order wanted. `None` writes every gene.
         chunk_size: Cells per streaming batch.
@@ -359,16 +474,24 @@ def save_h5ad(
 
     Raises:
         FileExistsError: If the file exists and `overwrite` is false.
-        ValueError: If `chunk_size` is not positive or `genes` repeats one.
+        ValueError: If `chunk_size` is not positive, `genes` repeats one,
+            `layers` names something other than `"raw"` or `"norm"`, or
+            `h5_path` is a directory that is not a Zarr store.
 
     Examples:
-        >>> bv.io.save_h5ad(sc, "path/to/out.h5ad", assay="norm")
+        >>> bv.io.save_h5ad(sc, "path/to/out.h5ad")  # X: log1p, layers["counts"]: raw
+        >>> bv.io.save_h5ad(sc, "path/to/raw.h5ad", assay="raw")
+        >>> bv.io.save_h5ad(sc, "path/to/hvg.h5ad", genes=hvg_ids, layers={})
+        >>> bv.io.save_h5ad(
+        ...     sc, "path/to/both.h5ad", layers={"counts": "raw", "lognorm": "norm"}
+        ... )
     """
     return _save_ad(
         sc,
         Path(h5_path).expanduser(),
         zarr=False,
         assay=assay,
+        layers=layers,
         genes=genes,
         chunk_size=chunk_size,
         overwrite=overwrite,
@@ -381,21 +504,29 @@ def save_zarr(
     sc: SingleCells,
     zarr_path: Path | str,
     *,
-    assay: Literal["raw", "norm"] = "raw",
+    assay: Literal["raw", "norm"] = "norm",
+    layers: Mapping[str, Literal["raw", "norm"]] | None = None,
     genes: Selection | None = None,
     chunk_size: int = 10_000,
     overwrite: bool = True,
     verbose: Verbose = True,
 ) -> Path:
-    """Write an experiment to an AnnData Zarr (v3) store.
+    """Write an experiment to a scanpy-ready AnnData Zarr (v3) store.
 
-    Writes what `save_h5ad` writes, as a Zarr directory that
-    `anndata.read_zarr` opens. A failed write leaves no store behind.
+    Writes what `save_h5ad` writes, with the same defaults (`X` log1p,
+    `layers["counts"]` raw), as a Zarr directory that `anndata.read_zarr`
+    opens. Needs anndata 0.12 or newer to read; use `save_h5ad` for older
+    stacks. The store is written next to its destination and renamed at the
+    end, so a failed export leaves the previous store intact.
 
     Args:
         sc: The experiment.
         zarr_path: Directory to write.
-        assay: Which counts go into `X`.
+        assay: Which counts go into `X`: `"norm"` (log1p, the scanpy
+            convention) or `"raw"`.
+        layers: Extra layers as `{name: "raw" | "norm"}`. `None` is the
+            scanpy convention, `{"counts": "raw"}` for `assay="norm"` and no
+            layers for `assay="raw"`; `{}` writes none.
         genes: 0-based store indices or ids of the genes to write, in the
             column order wanted. `None` writes every gene.
         chunk_size: Cells per streaming batch.
@@ -408,16 +539,20 @@ def save_zarr(
 
     Raises:
         FileExistsError: If the store exists and `overwrite` is false.
-        ValueError: If `chunk_size` is not positive or `genes` repeats one.
+        ValueError: If `chunk_size` is not positive, `genes` repeats one,
+            `layers` names something other than `"raw"` or `"norm"`, or
+            `zarr_path` is a directory that is not a Zarr store.
 
     Examples:
         >>> bv.io.save_zarr(sc, "path/to/out.zarr")
+        >>> adata = anndata.read_zarr("path/to/out.zarr")
     """
     return _save_ad(
         sc,
         Path(zarr_path).expanduser(),
         zarr=True,
         assay=assay,
+        layers=layers,
         genes=genes,
         chunk_size=chunk_size,
         overwrite=overwrite,

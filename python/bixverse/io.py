@@ -27,8 +27,12 @@ and `memory_py.json`. It does not write a fitted residual model, and warns.
 `load_existing` brings it all back, and restores the stores from `counts.bxa`
 if only the archive is left (`archive_sc_exp`). `save_h5ad` exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-`save_zarr` the same to an AnnData Zarr store;
-`write_h5ad_sc`, `write_tenx_h5_sc` and `write_cellranger_output` write
+`save_zarr` the same to an AnnData Zarr store. Both follow the scanpy
+convention: `X` is log1p-normalised and `layers["counts"]` holds the raw
+counts (`assay=` and `layers=` change that). With the `anndata` extra,
+`to_anndata` hands you the `anndata.AnnData` directly, and `convert` turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. `write_h5ad_sc`, `write_tenx_h5_sc` and `write_cellranger_output` write
 in-memory counts as files other tools read.
 
 **Test data.** `generate_single_cell_test_data` plants cell types in synthetic
@@ -44,6 +48,10 @@ sc = bv.io.load_csr("experiments/demo", sim.counts, sim.obs, sim.var)
 bv.pp.find_hvg(sc, hvg_no=200)
 bv.io.save(sc)
 sc = bv.io.load_existing("experiments/demo")
+
+bv.io.save_h5ad(sc, "demo.h5ad")                         # ready for scanpy
+adata = bv.io.to_anndata(sc)                             # or in memory
+bv.io.convert("experiments/demo", "demo.zarr")           # or path to path
 ```
 
 **Gotchas.** The loaders want integral raw counts. `load_h5ad` finds them with
@@ -56,6 +64,7 @@ finds the three files for you. The h5ad readers take an anndata Zarr store
 with a warning; a v3 store no longer opens. `upgrade_sc_store` converts both.
 """
 
+from bixverse._core.anndata_io import convert, to_anndata
 from bixverse._core.atac import load_atac_fragments, load_atac_tenx
 from bixverse._core.download import (
     download_ahern_covid,
@@ -128,6 +137,7 @@ __all__ = [
     "SyntheticDialogueData",
     "TenxH5Meta",
     "archive_sc_exp",
+    "convert",
     "detect_raw_count_slot",
     "download_ahern_covid",
     "download_cd34_data",
@@ -170,6 +180,7 @@ __all__ = [
     "save_h5ad",
     "save_zarr",
     "stream_h5ad",
+    "to_anndata",
     "upgrade_sc_store",
     "write_cellranger_output",
     "write_h5ad_sc",

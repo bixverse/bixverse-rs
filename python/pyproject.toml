@@ -33,6 +33,9 @@ Changelog = "https://github.com/bixverse/bixverse-rs/blob/main/python/CHANGELOG.
 [project.optional-dependencies]
 # The `scipy_csr` exports (batches, `CsrMatrix`, `SingleCells`), nothing else.
 sparse = ["scipy>=1.9"]
+# `bixverse.io.to_anndata`: the AnnData object (anndata 0.12 reads the Zarr
+# v3 stores `save_zarr` writes). `save_h5ad`, `save_zarr` and `convert` need none of it.
+anndata = ["anndata>=0.12", "scipy>=1.9"]
 # `bixverse.nn` on torch: scVI and the `IterableDataset` adapter.
 torch = ["torch>=2.4"]
 # `bixverse.nn` on MLX. Apple Silicon only, so the marker keeps
@@ -138,6 +141,7 @@ allowed-unresolved-imports = [
     "optax.**",
     "scvi.**",
     "anndata.**",
+    "scanpy.**",
     "pandas.**",
     "sklearn.**",
     "pyscenic.**",

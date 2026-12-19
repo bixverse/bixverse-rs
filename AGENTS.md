@@ -18,7 +18,7 @@ another session may be changing things.
 | `bixverse-sc` | the rest of `single_cell`, flattened (`sc_processing`, `sc_analysis`, ...) | methods (with `dge`), sc-data |
 | `bixverse-gpu` | `linalg`, `methods_gpu` | methods |
 | `bixverse-sc-gpu` | the old `gpu::sc_gpu`, flattened | sc, gpu |
-| `bixverse-sc-export` | store to h5ad / AnnData Zarr through `scx-core` (`save_store`, `write_csr`) | sc-data |
+| `bixverse-sc-export` | store to h5ad / AnnData Zarr through `scx-core` (`save_store`, `save_store_with`, `write_csr`) | sc-data |
 | `bixverse-mlx` | `linalg`, `methods`, `sc` | sc (always) |
 | `bixverse-atac` | single cell ATAC: `io` (fragments, GTF, 10x peaks), `peaks` (regions, MACS3 port), `processing` (QC, AMULET, counting, features, TF-IDF / LSI), `integration` (rLSI) | sc |
 | `bixverse-rs` | facade: re-exports everything under the pre-0.8 module paths | all, optional |

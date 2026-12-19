@@ -395,14 +395,16 @@ def test_save_round_trips_through_the_loader(data, fmt, tmp_path):
     sc = bv.io.load_csr(tmp_path / "sc", data.counts, data.obs, data.var, qc=QC)
     save = bv.io.save_zarr if fmt == "zarr" else bv.io.save_h5ad
     out = save(sc, tmp_path / f"out.{fmt}")
+    assert bv.io.detect_raw_count_slot(out) == "layers.counts"
     back = bv.io.load_h5ad(tmp_path / "back", out, qc=QC)
     np.testing.assert_array_equal(_dense(back), _dense(sc))
     assert back.obs()["cell_id"].to_list() == sc.obs()["cell_id"].to_list()
     assert back.var()["gene_id"].to_list() == sc.var()["gene_id"].to_list()
     if fmt == "zarr":
         ad = pytest.importorskip("anndata")
+        # X is log1p by default, so the raw counts are in layers["counts"]
         np.testing.assert_array_equal(
-            np.asarray(ad.read_zarr(out).X.todense()), _dense(sc)
+            sp.csr_array(ad.read_zarr(out).layers["counts"]).toarray(), _dense(sc)
         )
 
 
@@ -443,9 +445,14 @@ def test_save_writes_a_gene_selection(data, fmt, tmp_path):
         got = read(save(sc, tmp_path / f"g{i}.{fmt}", genes=genes))
         assert got.var_names.tolist() == ids
         np.testing.assert_array_equal(
-            got.X.toarray(), ref.X.toarray()[:, idx.astype(np.int64)]
+            sp.csr_array(got.X).toarray(),
+            sp.csr_array(ref.X).toarray()[:, idx.astype(np.int64)],
         )
         np.testing.assert_array_equal(got.varm["PCs"], ref.varm["PCs"][idx])
+        np.testing.assert_array_equal(
+            sp.csr_array(got.layers["counts"]).toarray(),
+            sp.csr_array(ref.layers["counts"]).toarray()[:, idx.astype(np.int64)],
+        )
         assert got.obs_names.tolist() == ref.obs_names.tolist()
     with pytest.raises(ValueError, match="repeated"):
         save(sc, tmp_path / "bad", genes=[1, 1])

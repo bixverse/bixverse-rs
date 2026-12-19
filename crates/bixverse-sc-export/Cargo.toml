@@ -20,6 +20,7 @@ hdf5-static = ["bixverse-sc-data/hdf5-static"]
 [dependencies]
 bixverse-sc-data.workspace = true
 document-features.workspace = true
+futures.workspace = true
 scx-core.workspace = true
 sprs.workspace = true
 thiserror.workspace = true

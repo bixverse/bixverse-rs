@@ -1,17 +1,28 @@
 //! Writing a store, or an in-memory CSR matrix, to h5ad or AnnData Zarr.
 //!
-//! The counts stream out of a cell-based store batch by batch, so `X` never
-//! sits in memory whole. Everything besides `X` ([`AdParts`]) is checked
-//! against the matrix shape before the output is created, so bad input fails
-//! before the counts are streamed, not after.
+//! The counts stream out of a cell-based store batch by batch, so neither `X`
+//! nor a layer sits in memory whole. Everything besides `X` ([`AdParts`]) and
+//! the layer names are checked before the output is created, so bad input
+//! fails before the counts are streamed, not after.
+//!
+//! The scx-core writers are driven through their `DatasetWriter` trait rather
+//! than its builders, because the builders only take a layer as a whole
+//! in-memory matrix. Each layer costs one more pass over the store: the
+//! writers hold one open sparse matrix at a time.
 
 use bixverse_sc_data::store::{
     chunk::{DataLayerReturn, gene_subset_map},
     reader::{ParallelSparseReader, SingleCellReading},
 };
+use futures::executor::block_on;
+use scx_core::dtype::{DataType, TypedVec};
+use scx_core::error::ScxError;
+use scx_core::h5ad::H5AdWriter;
+use scx_core::ir::{MatrixChunk, SparseMatrixCSR, SparseMatrixMeta};
+use scx_core::sparse::sort_csr_indices;
+use scx_core::stream::DatasetWriter;
 #[cfg(feature = "zarr")]
-use scx_core::api::write::ZarrAdBuilder;
-use scx_core::api::write::{H5AdBuilder, H5AdOptions};
+use scx_core::zarr_ad::ZarrAdWriter;
 use std::path::Path;
 
 pub use scx_core::ir::{
@@ -113,63 +124,287 @@ impl AdParts {
     }
 }
 
-/// One of the scx builders.
-enum Builder {
-    H5(Box<H5AdBuilder>),
-    #[cfg(feature = "zarr")]
-    Zarr(Box<ZarrAdBuilder>),
+/// Which counts of the store a matrix of the output holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountLayer {
+    /// The raw counts.
+    Raw,
+    /// The store's normalised layer.
+    Norm,
 }
 
-/// Call the same method on whichever builder it is.
-macro_rules! each {
-    ($b:expr, $m:ident($($a:expr),*)) => {
-        match $b {
-            Builder::H5(b) => b.$m($($a),*).map(|_| ()),
-            #[cfg(feature = "zarr")]
-            Builder::Zarr(b) => b.$m($($a),*).map(|_| ()),
-        }
+/// What [`save_store_with`] writes besides [`AdParts`].
+#[derive(Clone, Debug)]
+pub struct SaveParams<'a> {
+    /// 0-based cells to write, in output order.
+    pub cells: &'a [usize],
+    /// 0-based genes to write, in output order, or `None` for every gene in
+    /// store order.
+    pub genes: Option<&'a [usize]>,
+    /// The counts that go to `X`.
+    pub x: CountLayer,
+    /// Further matrices for `layers/<name>`, in order. A name is non-empty,
+    /// has no `/` and appears once; a layer equal to `X` is still written.
+    pub layers: Vec<(String, CountLayer)>,
+    /// Cells per streamed batch.
+    pub chunk_size: usize,
+}
+
+/////////////
+// Helpers //
+/////////////
+
+/// Create the output with `X` as an `n_obs x n_vars` f32 CSR matrix.
+///
+/// ### Params
+///
+/// * `path` - Output to create
+/// * `format` - h5ad or Zarr
+/// * `n_obs` - Cells
+/// * `n_vars` - Genes
+///
+/// ### Returns
+///
+/// The writer, ready for obs, var and the matrices.
+fn create_writer(
+    path: &Path,
+    format: AdFormat,
+    n_obs: usize,
+    n_vars: usize,
+) -> Result<Box<dyn DatasetWriter>, ExportErrors> {
+    Ok(match format {
+        AdFormat::H5ad { compression } => Box::new(H5AdWriter::create_compressed(
+            path,
+            n_obs,
+            n_vars,
+            DataType::F32,
+            compression,
+        )?),
+        #[cfg(feature = "zarr")]
+        AdFormat::Zarr => Box::new(ZarrAdWriter::create(path, n_obs, n_vars, DataType::F32)?),
+    })
+}
+
+/// A batch of CSR rows, of `X` or of a layer, as a writer chunk.
+///
+/// ### Params
+///
+/// * `row_offset` - First row of the batch in the output
+/// * `n_vars` - Columns of the matrix
+/// * `indptr` - Row pointers local to the batch
+/// * `indices` - Column per non-zero
+/// * `data` - Value per non-zero
+///
+/// ### Returns
+///
+/// The chunk, `nrows` taken from `indptr`.
+fn csr_chunk(
+    row_offset: usize,
+    n_vars: usize,
+    indptr: Vec<u64>,
+    indices: Vec<u32>,
+    data: Vec<f32>,
+) -> MatrixChunk {
+    let nrows = indptr.len().saturating_sub(1);
+    MatrixChunk {
+        row_offset,
+        nrows,
+        data: SparseMatrixCSR {
+            shape: (nrows, n_vars),
+            indptr,
+            indices,
+            data: TypedVec::F32(data),
+        },
+    }
+}
+
+/// Read the cells of `params` batch by batch and hand each batch to `sink`.
+///
+/// ### Params
+///
+/// * `reader` - Reader over the cell-based file
+/// * `params` - Cells, genes and batch size
+/// * `n_vars` - Columns of the output
+/// * `layer` - The counts to read
+/// * `sink` - Takes the batches in row order
+///
+/// ### Returns
+///
+/// `Ok(())`, or the first read or sink error.
+fn for_each_chunk(
+    reader: &ParallelSparseReader,
+    params: &SaveParams,
+    n_vars: usize,
+    layer: CountLayer,
+    mut sink: impl FnMut(MatrixChunk) -> Result<(), ScxError>,
+) -> Result<(), ExportErrors> {
+    let wanted = match layer {
+        CountLayer::Raw => DataLayerReturn::Raw,
+        CountLayer::Norm => DataLayerReturn::Norm,
     };
+    for (i, batch) in params.cells.chunks(params.chunk_size).enumerate() {
+        let csr = reader.read_cells_csr(batch, params.genes, &wanted)?;
+        let data = match layer {
+            CountLayer::Raw => csr.data_raw,
+            CountLayer::Norm => csr.data_norm,
+        }
+        .expect("the requested layer is always materialised");
+        sink(csr_chunk(
+            i * params.chunk_size,
+            n_vars,
+            csr.indptr,
+            csr.indices,
+            data,
+        ))?;
+    }
+    Ok(())
 }
 
-impl Builder {
-    /// Create the output.
-    fn new(
-        path: &Path,
-        format: AdFormat,
-        n_obs: usize,
-        n_vars: usize,
-        chunk_size: usize,
-    ) -> Result<Self, ExportErrors> {
-        Ok(match format {
-            AdFormat::H5ad { compression } => {
-                let mut opts = H5AdOptions::default();
-                opts.compression = compression;
-                opts.chunk_size = Some(chunk_size);
-                Self::H5(Box::new(H5AdBuilder::new(path, n_obs, n_vars, &opts)?))
-            }
-            #[cfg(feature = "zarr")]
-            AdFormat::Zarr => Self::Zarr(Box::new(ZarrAdBuilder::new(
-                path,
-                n_obs,
-                n_vars,
-                Some(chunk_size),
-            )?)),
-        })
-    }
+/// Stream `layers/<name>` from the store.
+///
+/// ### Params
+///
+/// * `w` - The output writer
+/// * `reader` - Reader over the cell-based file
+/// * `params` - Cells, genes and batch size
+/// * `n_vars` - Columns of the output
+/// * `name` - Layer name
+/// * `layer` - The counts it holds
+///
+/// ### Returns
+///
+/// `Ok(())`, or the first read or writer error.
+fn stream_layer(
+    w: &mut dyn DatasetWriter,
+    reader: &ParallelSparseReader,
+    params: &SaveParams,
+    n_vars: usize,
+    name: &str,
+    layer: CountLayer,
+) -> Result<(), ExportErrors> {
+    // scx-core's writers read only `shape` of the meta and accumulate the
+    // row pointers from the chunks themselves, so `indptr` stays empty
+    let meta = SparseMatrixMeta {
+        name: name.to_string(),
+        shape: (params.cells.len(), n_vars),
+        indptr: Vec::new(),
+    };
+    block_on(w.begin_sparse("layers", name, &meta))?;
+    for_each_chunk(reader, params, n_vars, layer, |c| {
+        block_on(w.write_sparse_chunk(&c))
+    })?;
+    block_on(w.end_sparse())?;
+    Ok(())
+}
 
-    /// Write everything besides `X` and close the output.
-    fn finish(mut self, parts: AdParts) -> Result<(), ExportErrors> {
-        each!(&mut self, obs(parts.obs))?;
-        each!(&mut self, var(parts.var))?;
-        each!(&mut self, add_obsm(parts.obsm))?;
-        each!(&mut self, add_varm(parts.varm))?;
-        for (name, m) in &parts.obsp {
-            each!(&mut self, add_obsp_csr(name, m.view()))?;
-        }
-        each!(&mut self, add_uns(parts.uns))?;
-        each!(self, finalize())?;
-        Ok(())
+/// Write a cell x cell graph as `obsp/<name>`, in row batches.
+///
+/// ### Params
+///
+/// * `w` - The output writer
+/// * `name` - Graph name
+/// * `m` - Square CSR matrix over the written cells
+/// * `chunk_size` - Rows per batch
+///
+/// ### Returns
+///
+/// `Ok(())`, or an error for a matrix that is not CSR or a failed write.
+fn write_obsp(
+    w: &mut dyn DatasetWriter,
+    name: &str,
+    m: &CsMatI<f32, u32>,
+    chunk_size: usize,
+) -> Result<(), ExportErrors> {
+    if !m.is_csr() {
+        return Err(ScxError::WrongOrientation.into());
     }
+    let n = m.rows();
+    let meta = SparseMatrixMeta {
+        name: name.to_string(),
+        shape: m.shape(),
+        indptr: Vec::new(),
+    };
+    block_on(w.begin_sparse("obsp", name, &meta))?;
+    let indptr = m.indptr();
+    let ptr = indptr.raw_storage();
+    for start in (0..n).step_by(chunk_size) {
+        let end = (start + chunk_size).min(n);
+        let nnz = ptr[start] as usize..ptr[end] as usize;
+        let mut csr = SparseMatrixCSR {
+            shape: (end - start, n),
+            indptr: ptr[start..=end]
+                .iter()
+                .map(|&p| u64::from(p - ptr[start]))
+                .collect(),
+            indices: m.indices()[nnz.clone()].to_vec(),
+            data: TypedVec::F32(m.data()[nnz].to_vec()),
+        };
+        sort_csr_indices(&mut csr);
+        let chunk = MatrixChunk {
+            row_offset: start,
+            nrows: end - start,
+            data: csr,
+        };
+        block_on(w.write_sparse_chunk(&chunk))?;
+    }
+    block_on(w.end_sparse())?;
+    Ok(())
+}
+
+/// Write everything besides the matrices streamed so far, and close the
+/// output.
+///
+/// ### Params
+///
+/// * `w` - The output writer, `X` and the layers already written
+/// * `parts` - obs, var and the rest
+/// * `chunk_size` - Rows per obsp batch
+///
+/// ### Returns
+///
+/// `Ok(())`, or the first writer error.
+fn finish(
+    mut w: Box<dyn DatasetWriter>,
+    parts: AdParts,
+    chunk_size: usize,
+) -> Result<(), ExportErrors> {
+    block_on(w.write_obs(&parts.obs))?;
+    block_on(w.write_var(&parts.var))?;
+    block_on(w.write_obsm(&parts.obsm))?;
+    block_on(w.write_varm(&parts.varm))?;
+    for (name, m) in &parts.obsp {
+        write_obsp(&mut *w, name, m, chunk_size)?;
+    }
+    block_on(w.write_uns(&parts.uns))?;
+    block_on(w.finalize())?;
+    Ok(())
+}
+
+/// Error unless the layer names are usable as `layers/<name>`.
+///
+/// ### Params
+///
+/// * `layers` - The requested layers
+///
+/// ### Returns
+///
+/// `Ok(())`, or [`ExportErrors::InvalidArgument`] naming the first bad name.
+fn check_layer_names(layers: &[(String, CountLayer)]) -> Result<(), ExportErrors> {
+    for (i, (name, _)) in layers.iter().enumerate() {
+        let problem = if name.is_empty() {
+            "layer name is empty".to_string()
+        } else if name.contains('/') {
+            format!("layer name '{name}' contains '/'")
+        } else if name == "." || name == ".." {
+            format!("layer name '{name}' is not allowed")
+        } else if layers[..i].iter().any(|(n, _)| n == name) {
+            format!("layer name '{name}' is repeated")
+        } else {
+            continue;
+        };
+        return Err(ExportErrors::InvalidArgument(problem));
+    }
+    Ok(())
 }
 
 ///////////////
@@ -177,6 +412,69 @@ impl Builder {
 ///////////////
 
 /// Write cells of a store to h5ad or AnnData Zarr, streaming the counts
+///
+/// `X` and every layer stream from the store batch by batch; each layer is one
+/// more pass over the store. With no layers the output is `X` alone.
+///
+/// ### Params
+///
+/// * `reader` - Reader over the cell-based file
+/// * `path` - Output to create
+/// * `format` - h5ad or Zarr
+/// * `params` - Cells, genes, the counts of `X` and of each layer, batch size
+/// * `parts` - obs (one row per entry of `params.cells`), var (one row per
+///   written gene) and the rest
+///
+/// ### Returns
+///
+/// `Ok(())`, or the first error. Nothing is created when the inputs or the
+/// layer names do not fit together.
+pub fn save_store_with(
+    reader: &ParallelSparseReader,
+    path: &Path,
+    format: AdFormat,
+    params: &SaveParams,
+    parts: AdParts,
+) -> Result<(), ExportErrors> {
+    let dims = reader.dims();
+    if !dims.cell_based {
+        return Err(ExportErrors::InvalidArgument(
+            "export reads the cell-based file, got the gene-based one".into(),
+        ));
+    }
+    if let Some(&c) = params.cells.iter().find(|&&c| c >= dims.total_cells) {
+        return Err(ExportErrors::InvalidArgument(format!(
+            "cell {c} is outside the store's {} cells",
+            dims.total_cells
+        )));
+    }
+    if let Some(g) = params.genes {
+        gene_subset_map(g, dims.total_genes)?;
+    }
+    let (n_obs, n_vars) = (
+        params.cells.len(),
+        params.genes.map_or(dims.total_genes, <[usize]>::len),
+    );
+    parts.check(n_obs, n_vars)?;
+    check_layer_names(&params.layers)?;
+    let params = SaveParams {
+        chunk_size: params.chunk_size.max(1),
+        ..params.clone()
+    };
+
+    let mut w = create_writer(path, format, n_obs, n_vars)?;
+    for_each_chunk(reader, &params, n_vars, params.x, |c| {
+        block_on(w.write_x_chunk(&c))
+    })?;
+    for (name, layer) in &params.layers {
+        stream_layer(&mut *w, reader, &params, n_vars, name, *layer)?;
+    }
+    finish(w, parts, params.chunk_size)
+}
+
+/// Write cells of a store to h5ad or AnnData Zarr, with `X` and no layers
+///
+/// [`save_store_with`] with `X` raw or normalised and no layers.
 ///
 /// ### Params
 ///
@@ -206,41 +504,18 @@ pub fn save_store(
     parts: AdParts,
     chunk_size: usize,
 ) -> Result<(), ExportErrors> {
-    let dims = reader.dims();
-    if !dims.cell_based {
-        return Err(ExportErrors::InvalidArgument(
-            "export reads the cell-based file, got the gene-based one".into(),
-        ));
-    }
-    if let Some(&c) = cells.iter().find(|&&c| c >= dims.total_cells) {
-        return Err(ExportErrors::InvalidArgument(format!(
-            "cell {c} is outside the store's {} cells",
-            dims.total_cells
-        )));
-    }
-    if let Some(g) = genes {
-        gene_subset_map(g, dims.total_genes)?;
-    }
-    let (n_obs, n_vars) = (cells.len(), genes.map_or(dims.total_genes, <[usize]>::len));
-    parts.check(n_obs, n_vars)?;
-    let chunk_size = chunk_size.max(1);
-    let layer = if norm {
-        DataLayerReturn::Norm
-    } else {
-        DataLayerReturn::Raw
+    let params = SaveParams {
+        cells,
+        genes,
+        x: if norm {
+            CountLayer::Norm
+        } else {
+            CountLayer::Raw
+        },
+        layers: Vec::new(),
+        chunk_size,
     };
-
-    let mut builder = Builder::new(path, format, n_obs, n_vars, chunk_size)?;
-    for (i, batch) in cells.chunks(chunk_size).enumerate() {
-        let csr = reader.read_cells_csr(batch, genes, &layer)?;
-        let data = if norm { csr.data_norm } else { csr.data_raw }
-            .expect("the requested layer is always materialised");
-        each!(
-            &mut builder,
-            push_x_csr_chunk(i * chunk_size, csr.indptr, csr.indices, data)
-        )?;
-    }
-    builder.finish(parts)
+    save_store_with(reader, path, format, &params, parts)
 }
 
 /// Write an in-memory cells x genes CSR matrix to h5ad or AnnData Zarr
@@ -287,7 +562,7 @@ pub fn write_csr(
             "indices hold a column outside var".into(),
         ));
     }
-    let mut builder = Builder::new(path, format, n_obs, n_vars, n_obs.max(1))?;
-    each!(&mut builder, push_x_csr_chunk(0, indptr, indices, data))?;
-    builder.finish(parts)
+    let mut w = create_writer(path, format, n_obs, n_vars)?;
+    block_on(w.write_x_chunk(&csr_chunk(0, n_vars, indptr, indices, data)))?;
+    finish(w, parts, n_obs.max(1))
 }

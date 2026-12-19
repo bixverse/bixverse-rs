@@ -12,8 +12,8 @@ use std::path::PathBuf;
 
 use bixverse_sc_data::store::reader::ParallelSparseReader;
 use bixverse_sc_export::ad_export::{
-    AdFormat, AdParts, Column, ColumnData, CsMatI, DenseMatrix, Embeddings, LevelType, ObsTable,
-    UnsTable, VarTable, Varm, save_store, write_csr,
+    AdFormat, AdParts, Column, ColumnData, CountLayer, CsMatI, DenseMatrix, Embeddings, LevelType,
+    ObsTable, SaveParams, UnsTable, VarTable, Varm, save_store_with, write_csr,
 };
 use bixverse_sc_export::errors::ExportErrors;
 use numpy::{PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -247,6 +247,8 @@ fn ad_format(zarr: bool) -> AdFormat {
 /// * `zarr` - Write an AnnData Zarr store instead of an h5ad file
 /// * `gene_indices` - 0-based genes to write, in output order, or `None`
 ///   for every gene
+/// * `layers` - `(name, normalised)` per extra `layers/<name>` matrix, `True`
+///   for the normalised counts and `False` for the raw ones, or `None`
 ///
 /// ### Returns
 ///
@@ -254,7 +256,7 @@ fn ad_format(zarr: bool) -> AdFormat {
 #[pyfunction]
 #[pyo3(signature = (
     f_path_cells, h5_path, cell_indices, norm, obs_index, obs, var_index, var, obsm, varm,
-    obsp, uns_json, chunk_size = 10_000, zarr = false, gene_indices = None
+    obsp, uns_json, chunk_size = 10_000, zarr = false, gene_indices = None, layers = None
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn save_h5ad(
@@ -281,24 +283,34 @@ pub fn save_h5ad(
     chunk_size: usize,
     zarr: bool,
     gene_indices: Option<PyReadonlyArray1<'_, u32>>,
+    layers: Option<Vec<(String, bool)>>,
 ) -> PyResult<()> {
     let cells = index_vec(&cell_indices)?;
     let genes = gene_indices.as_ref().map(index_vec).transpose()?;
     let path = path_str(&f_path_cells)?;
     let parts = build_parts(obs_index, obs, var_index, var, obsm, varm, obsp, uns_json)?;
     let format = ad_format(zarr);
+    let count_layer = |norm| {
+        if norm {
+            CountLayer::Norm
+        } else {
+            CountLayer::Raw
+        }
+    };
+    let params = SaveParams {
+        cells: &cells,
+        genes: genes.as_deref(),
+        x: count_layer(norm),
+        layers: layers
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, norm)| (name, count_layer(norm)))
+            .collect(),
+        chunk_size,
+    };
     py.detach(|| {
         let reader = ParallelSparseReader::new(path).map_err(ExportErrors::from)?;
-        save_store(
-            &reader,
-            &h5_path,
-            format,
-            &cells,
-            genes.as_deref(),
-            norm,
-            parts,
-            chunk_size,
-        )
+        save_store_with(&reader, &h5_path, format, &params, parts)
     })
     .map_err(export_err)
 }

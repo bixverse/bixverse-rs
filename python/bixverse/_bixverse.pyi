@@ -240,6 +240,7 @@ def save_h5ad(
     chunk_size: int = ...,
     zarr: bool = ...,
     gene_indices: np.ndarray | None = ...,
+    layers: list[tuple[str, bool]] | None = ...,
 ) -> None: ...
 def write_h5ad(
     h5_path: Path,
