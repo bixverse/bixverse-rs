@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/profile/assets/bixverse-icon-light.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -51,7 +51,7 @@
     
       <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/assets/mkdocs/bixverse.css">
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -1992,6 +1992,28 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;save_zarr
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bixverse.io.to_anndata" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;to_anndata
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bixverse.io.convert" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;convert
       
     </span>
   </a>
@@ -4221,6 +4243,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#bixverse.io.to_anndata" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;to_anndata
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bixverse.io.convert" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;convert
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#bixverse.io.write_h5ad_sc" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4622,8 +4666,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -4636,6 +4684,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;
@@ -4708,8 +4760,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -4722,6 +4778,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;
@@ -6645,8 +6705,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -6659,6 +6723,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;
@@ -8216,8 +8284,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -8230,6 +8302,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;
@@ -9051,8 +9127,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -9065,6 +9145,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;
@@ -9394,8 +9478,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -9408,6 +9496,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;
@@ -9450,21 +9542,31 @@ with a warning; a v3 store no longer opens. <code>upgrade_sc_store</code> conver
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">sc</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            SingleCells (bixverse._core.single_cells.SingleCells)" href="../core/#bixverse.SingleCells">SingleCells</a></span><span class="p">,</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">h5_path</span><span class="p">:</span> <span class="n"><span title="pathlib.Path">Path</span></span> <span class="o">|</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">assay</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"raw"</span><span class="p">,</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">genes</span><span class="p">:</span> <span class="n"><span title="bixverse._core.single_cells.Selection">Selection</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">chunk_size</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">10000</span><span class="p">,</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">overwrite</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="bixverse._validate.Verbose">Verbose</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="pathlib.Path">Path</span></span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">assay</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"norm"</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">layers</span><span class="p">:</span> <span class="n"><span title="collections.abc.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]]</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">genes</span><span class="p">:</span> <span class="n"><span title="bixverse._core.single_cells.Selection">Selection</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">chunk_size</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">10000</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">overwrite</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="bixverse._validate.Verbose">Verbose</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="pathlib.Path">Path</span></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
 
-        <p>Write an experiment to a spec compliant h5ad file.</p>
-<p>Writes the kept cells in ascending store order, the obs / var tables
-without the bookkeeping columns, and whatever cached embeddings and
-graph still match the cells. Counts are streamed from the store in
-batches and stored as <code>float32</code>. A failed write leaves no file behind.</p>
+        <p>Write an experiment to a scanpy-ready h5ad file.</p>
+<p>Follows the scanpy convention: <code>X</code> holds the log-normalised counts
+(<code>ln(1 + count / library size * target size)</code>, with the <code>uns["log1p"]</code>
+marker scanpy looks for) and <code>layers["counts"]</code> the raw counts. Writes the
+kept cells in ascending store order, the obs / var tables without the
+bookkeeping columns, and whatever cached embeddings and graph still match
+the cells. Counts are streamed from the store in batches and stored as
+<code>float32</code>. The file is written next to its destination and renamed at the
+end, so a failed or interrupted export leaves the previous file intact.</p>
+<p><code>X</code> is the store's normalised layer: on an ATAC store after <code>run_tfidf</code>
+that is TF-IDF, and the <code>log1p</code> marker is left out. A store loaded with
+<code>load_h5ad_norm</code> holds counts reconstructed from the normalised values,
+and <code>"raw"</code> returns those.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -9519,11 +9621,30 @@ batches and stored as <code>float32</code>. A failed write leaves no file behind
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Which counts go into <code>X</code>.</p>
+                <p>Which counts go into <code>X</code>: <code>"norm"</code> (log1p, the scanpy
+convention) or <code>"raw"</code>.</p>
               </div>
             </td>
             <td>
-                  <code>&#39;raw&#39;</code>
+                  <code>&#39;norm&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>layers</code>
+            </td>
+            <td>
+                  <code><span title="collections.abc.Mapping">Mapping</span>[<span title="str">str</span>, <span title="typing.Literal">Literal</span>[&#39;raw&#39;, &#39;norm&#39;]] | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extra layers as <code>{name: "raw" | "norm"}</code>. <code>None</code> is the
+scanpy convention, <code>{"counts": "raw"}</code> for <code>assay="norm"</code> and no
+layers for <code>assay="raw"</code>; <code>{}</code> writes none.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
             </td>
           </tr>
           <tr class="doc-section-item">
@@ -9644,7 +9765,9 @@ method has it.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>If <code>chunk_size</code> is not positive or <code>genes</code> repeats one.</p>
+                <p>If <code>chunk_size</code> is not positive, <code>genes</code> repeats one,
+<code>layers</code> names something other than <code>"raw"</code> or <code>"norm"</code>, or
+<code>h5_path</code> is a directory that is not a Zarr store.</p>
               </div>
             </td>
           </tr>
@@ -9653,7 +9776,12 @@ method has it.</p>
 
 
 <p><span class="doc-section-title">Examples:</span></p>
-    <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"path/to/out.h5ad"</span><span class="p">,</span> <span class="n">assay</span><span class="o">=</span><span class="s2">"norm"</span><span class="p">)</span>
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"path/to/out.h5ad"</span><span class="p">)</span>  <span class="c1"># X: log1p, layers["counts"]: raw</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"path/to/raw.h5ad"</span><span class="p">,</span> <span class="n">assay</span><span class="o">=</span><span class="s2">"raw"</span><span class="p">)</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"path/to/hvg.h5ad"</span><span class="p">,</span> <span class="n">genes</span><span class="o">=</span><span class="n">hvg_ids</span><span class="p">,</span> <span class="n">layers</span><span class="o">=</span><span class="p">{})</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="gp">... </span>    <span class="n">sc</span><span class="p">,</span> <span class="s2">"path/to/both.h5ad"</span><span class="p">,</span> <span class="n">layers</span><span class="o">=</span><span class="p">{</span><span class="s2">"counts"</span><span class="p">:</span> <span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"lognorm"</span><span class="p">:</span> <span class="s2">"norm"</span><span class="p">}</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="gp">... </span><span class="p">)</span>
 </code></pre></div>
 
 
@@ -9673,19 +9801,24 @@ method has it.</p>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">sc</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            SingleCells (bixverse._core.single_cells.SingleCells)" href="../core/#bixverse.SingleCells">SingleCells</a></span><span class="p">,</span>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">zarr_path</span><span class="p">:</span> <span class="n"><span title="pathlib.Path">Path</span></span> <span class="o">|</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">assay</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"raw"</span><span class="p">,</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">genes</span><span class="p">:</span> <span class="n"><span title="bixverse._core.single_cells.Selection">Selection</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">chunk_size</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">10000</span><span class="p">,</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">overwrite</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="bixverse._validate.Verbose">Verbose</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="pathlib.Path">Path</span></span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">assay</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"norm"</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">layers</span><span class="p">:</span> <span class="n"><span title="collections.abc.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]]</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">genes</span><span class="p">:</span> <span class="n"><span title="bixverse._core.single_cells.Selection">Selection</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">chunk_size</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">10000</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">overwrite</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="bixverse._validate.Verbose">Verbose</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="pathlib.Path">Path</span></span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
 
-        <p>Write an experiment to an AnnData Zarr (v3) store.</p>
-<p>Writes what <code>save_h5ad</code> writes, as a Zarr directory that
-<code>anndata.read_zarr</code> opens. A failed write leaves no store behind.</p>
+        <p>Write an experiment to a scanpy-ready AnnData Zarr (v3) store.</p>
+<p>Writes what <code>save_h5ad</code> writes, with the same defaults (<code>X</code> log1p,
+<code>layers["counts"]</code> raw), as a Zarr directory that <code>anndata.read_zarr</code>
+opens. Needs anndata 0.12 or newer to read; use <code>save_h5ad</code> for older
+stacks. The store is written next to its destination and renamed at the
+end, so a failed export leaves the previous store intact.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -9740,11 +9873,30 @@ method has it.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Which counts go into <code>X</code>.</p>
+                <p>Which counts go into <code>X</code>: <code>"norm"</code> (log1p, the scanpy
+convention) or <code>"raw"</code>.</p>
               </div>
             </td>
             <td>
-                  <code>&#39;raw&#39;</code>
+                  <code>&#39;norm&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>layers</code>
+            </td>
+            <td>
+                  <code><span title="collections.abc.Mapping">Mapping</span>[<span title="str">str</span>, <span title="typing.Literal">Literal</span>[&#39;raw&#39;, &#39;norm&#39;]] | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extra layers as <code>{name: "raw" | "norm"}</code>. <code>None</code> is the
+scanpy convention, <code>{"counts": "raw"}</code> for <code>assay="norm"</code> and no
+layers for <code>assay="raw"</code>; <code>{}</code> writes none.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
             </td>
           </tr>
           <tr class="doc-section-item">
@@ -9865,7 +10017,9 @@ method has it.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>If <code>chunk_size</code> is not positive or <code>genes</code> repeats one.</p>
+                <p>If <code>chunk_size</code> is not positive, <code>genes</code> repeats one,
+<code>layers</code> names something other than <code>"raw"</code> or <code>"norm"</code>, or
+<code>zarr_path</code> is a directory that is not a Zarr store.</p>
               </div>
             </td>
           </tr>
@@ -9875,6 +10029,448 @@ method has it.</p>
 
 <p><span class="doc-section-title">Examples:</span></p>
     <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_zarr</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"path/to/out.zarr"</span><span class="p">)</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">adata</span> <span class="o">=</span> <span class="n">anndata</span><span class="o">.</span><span class="n">read_zarr</span><span class="p">(</span><span class="s2">"path/to/out.zarr"</span><span class="p">)</span>
+</code></pre></div>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="bixverse.io.to_anndata" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">to_anndata</span>
+
+
+<a href="#bixverse.io.to_anndata" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">to_anndata</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">sc</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            SingleCells (bixverse._core.single_cells.SingleCells)" href="../core/#bixverse.SingleCells">SingleCells</a></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">assay</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"norm"</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">layers</span><span class="p">:</span> <span class="n"><span title="collections.abc.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]]</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">genes</span><span class="p">:</span> <span class="n"><span title="bixverse._core.single_cells.Selection">Selection</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="anndata.AnnData">AnnData</span></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Build a scanpy-ready <code>anndata.AnnData</code> from an experiment.</p>
+<p>Holds what <code>save_zarr</code> writes and equals what <code>anndata.read_zarr</code> returns
+for it: the kept cells in ascending store order, <code>X</code> (log1p by default,
+as scanpy expects, with <code>uns["log1p"]</code> set), <code>layers["counts"]</code> raw, the
+obs / var tables and the cached embeddings and graph that still match
+the cells. Needs the <code>anndata</code> extra: <code>pip install "bixverse[anndata]"</code>.</p>
+<p>The object is built in memory straight from the store, without a
+temporary file. To keep memory low for a large experiment, pass <code>genes=</code>
+or use <code>convert</code> to write the file and open it with anndata.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>sc</code>
+            </td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            SingleCells (bixverse._core.single_cells.SingleCells)" href="../core/#bixverse.SingleCells">SingleCells</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The experiment.</p>
+              </div>
+            </td>
+            <td>
+                <em>required</em>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>assay</code>
+            </td>
+            <td>
+                  <code><span title="typing.Literal">Literal</span>[&#39;raw&#39;, &#39;norm&#39;]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Which counts go into <code>X</code>: <code>"norm"</code> (log1p, the scanpy
+convention) or <code>"raw"</code>.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;norm&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>layers</code>
+            </td>
+            <td>
+                  <code><span title="collections.abc.Mapping">Mapping</span>[<span title="str">str</span>, <span title="typing.Literal">Literal</span>[&#39;raw&#39;, &#39;norm&#39;]] | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extra layers as <code>{name: "raw" | "norm"}</code>. <code>None</code> is the
+scanpy convention, <code>{"counts": "raw"}</code> for <code>assay="norm"</code> and no
+layers for <code>assay="raw"</code>; <code>{}</code> writes none.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>genes</code>
+            </td>
+            <td>
+                  <code><span title="bixverse._core.single_cells.Selection">Selection</span> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>0-based store indices or ids of the genes to keep, in the
+column order wanted. <code>None</code> keeps every gene.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    <p><span class="doc-section-title">Returns:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="anndata.AnnData">AnnData</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The AnnData object.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+<p><span class="doc-section-title">Raises:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="ImportError">ImportError</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>If anndata is not installed.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="ValueError">ValueError</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>If <code>genes</code> repeats an entry.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+<p><span class="doc-section-title">Examples:</span></p>
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">sc_hvg</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">genes</span><span class="o">=</span><span class="n">hvg_ids</span><span class="p">,</span> <span class="n">layers</span><span class="o">=</span><span class="p">{})</span>
+</code></pre></div>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="bixverse.io.convert" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">convert</span>
+
+
+<a href="#bixverse.io.convert" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">convert</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">directory</span><span class="p">:</span> <span class="n"><span title="pathlib.Path">Path</span></span> <span class="o">|</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">out</span><span class="p">:</span> <span class="n"><span title="pathlib.Path">Path</span></span> <span class="o">|</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="nb">format</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"h5ad"</span><span class="p">,</span> <span class="s2">"zarr"</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">assay</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"norm"</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">layers</span><span class="p">:</span> <span class="n"><span title="collections.abc.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"raw"</span><span class="p">,</span> <span class="s2">"norm"</span><span class="p">]]</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">genes</span><span class="p">:</span> <span class="n"><span title="bixverse._core.single_cells.Selection">Selection</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">chunk_size</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">10000</span><span class="p">,</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">overwrite</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="bixverse._validate.Verbose">Verbose</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="pathlib.Path">Path</span></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Convert a saved experiment directory to an h5ad file or Zarr store.</p>
+<p>Opens the directory with <code>load_existing</code> (so the saved cell filter and
+cache come along) and writes it with <code>save_h5ad</code> or <code>save_zarr</code>, without
+building anything in memory.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>directory</code>
+            </td>
+            <td>
+                  <code><span title="pathlib.Path">Path</span> | <span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The experiment directory.</p>
+              </div>
+            </td>
+            <td>
+                <em>required</em>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>out</code>
+            </td>
+            <td>
+                  <code><span title="pathlib.Path">Path</span> | <span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>File or directory to write. A <code>.h5ad</code> or <code>.zarr</code> suffix picks
+the format when <code>format</code> is <code>None</code>.</p>
+              </div>
+            </td>
+            <td>
+                <em>required</em>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>format</code>
+            </td>
+            <td>
+                  <code><span title="typing.Literal">Literal</span>[&#39;h5ad&#39;, &#39;zarr&#39;] | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>"h5ad"</code> or <code>"zarr"</code>; <code>None</code> reads it from the suffix of
+<code>out</code>.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>assay</code>
+            </td>
+            <td>
+                  <code><span title="typing.Literal">Literal</span>[&#39;raw&#39;, &#39;norm&#39;]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Which counts go into <code>X</code>: <code>"norm"</code> (log1p, the scanpy
+convention) or <code>"raw"</code>.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;norm&#39;</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>layers</code>
+            </td>
+            <td>
+                  <code><span title="collections.abc.Mapping">Mapping</span>[<span title="str">str</span>, <span title="typing.Literal">Literal</span>[&#39;raw&#39;, &#39;norm&#39;]] | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extra layers as <code>{name: "raw" | "norm"}</code>. <code>None</code> is the
+scanpy convention; <code>{}</code> writes none.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>genes</code>
+            </td>
+            <td>
+                  <code><span title="bixverse._core.single_cells.Selection">Selection</span> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>0-based store indices or ids of the genes to keep, in the
+column order wanted. <code>None</code> keeps every gene.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>chunk_size</code>
+            </td>
+            <td>
+                  <code><span title="int">int</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Cells per streaming batch.</p>
+              </div>
+            </td>
+            <td>
+                  <code>10000</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>overwrite</code>
+            </td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Replace an existing output.</p>
+              </div>
+            </td>
+            <td>
+                  <code>True</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>verbose</code>
+            </td>
+            <td>
+                  <code><span title="bixverse._validate.Verbose">Verbose</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>0</code> (<code>False</code>) silent, <code>1</code> (<code>True</code>) progress, <code>2</code> extra detail.</p>
+              </div>
+            </td>
+            <td>
+                  <code>True</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    <p><span class="doc-section-title">Returns:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="pathlib.Path">Path</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The written path.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+<p><span class="doc-section-title">Raises:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="FileExistsError">FileExistsError</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>If <code>out</code> exists and <code>overwrite</code> is false.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="ValueError">ValueError</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>If <code>format</code> is <code>None</code> and <code>out</code> has another suffix.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+<p><span class="doc-section-title">Examples:</span></p>
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">,</span> <span class="n">assay</span><span class="o">=</span><span class="s2">"raw"</span><span class="p">,</span> <span class="n">layers</span><span class="o">=</span><span class="p">{})</span>
 </code></pre></div>
 
 
@@ -10434,8 +11030,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -10448,6 +11048,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;
@@ -10662,8 +11266,9 @@ method has it.</p>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">codec</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">"lz4"</span><span class="p">,</span> <span class="s2">"zstd"</span><span class="p">,</span> <span class="s2">"none"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"lz4"</span><span class="p">,</span>
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">keep_backup</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="bixverse._validate.Verbose">Verbose</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            SingleCells (bixverse._core.single_cells.SingleCells)" href="../core/#bixverse.SingleCells">SingleCells</a></span> <span class="o">|</span> <span class="kc">None</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">target_size</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="bixverse._validate.Verbose">Verbose</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            SingleCells (bixverse._core.single_cells.SingleCells)" href="../core/#bixverse.SingleCells">SingleCells</a></span> <span class="o">|</span> <span class="kc">None</span>
 </code></pre></div>
 
     <div class="doc doc-contents ">
@@ -10736,6 +11341,25 @@ opens, so pass its directory instead of an experiment.</p>
           </tr>
           <tr class="doc-section-item">
             <td>
+                <code>target_size</code>
+            </td>
+            <td>
+                  <code><span title="float">float</span> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Log-CPM target the store was normalised to, for a store
+whose header lacks it (written before the field existed). Its
+norms then drop instead of widening to f32. <code>None</code> keeps the
+header's.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
                 <code>verbose</code>
             </td>
             <td>
@@ -10781,6 +11405,30 @@ method has it.</p>
             <td>
               <div class="doc-md-description">
                 <p>directory was passed.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+<p><span class="doc-section-title">Raises:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            BixverseError (bixverse._bixverse.BixverseError)" href="../toplevel/#bixverse.BixverseError">BixverseError</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>If <code>target_size</code> is not finite and positive, or a
+header holds another target.</p>
               </div>
             </td>
           </tr>
@@ -10839,8 +11487,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -10853,6 +11505,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;
@@ -11920,8 +12576,12 @@ and <code>memory_py.json</code>. It does not write a fitted residual model, and 
 <code>load_existing</code> brings it all back, and restores the stores from <code>counts.bxa</code>
 if only the archive is left (<code>archive_sc_exp</code>). <code>save_h5ad</code> exports kept cells,
 obs, var and the embeddings and graph that still match to an h5ad file,
-<code>save_zarr</code> the same to an AnnData Zarr store;
-<code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
+<code>save_zarr</code> the same to an AnnData Zarr store. Both follow the scanpy
+convention: <code>X</code> is log1p-normalised and <code>layers["counts"]</code> holds the raw
+counts (<code>assay=</code> and <code>layers=</code> change that). With the <code>anndata</code> extra,
+<code>to_anndata</code> hands you the <code>anndata.AnnData</code> directly, and <code>convert</code> turns a
+saved experiment directory into an h5ad file or Zarr store without keeping it
+open. <code>write_h5ad_sc</code>, <code>write_tenx_h5_sc</code> and <code>write_cellranger_output</code> write
 in-memory counts as files other tools read.</p>
 <p><strong>Test data.</strong> <code>generate_single_cell_test_data</code> plants cell types in synthetic
 counts. The <code>generate_*</code> twins serve the ADT, CellSweep and DIALOGUE examples.
@@ -11934,6 +12594,10 @@ The <code>download_*</code> functions fetch the vignette data sets into
 <a id="bixverse.io--__codelineno-0-5" name="bixverse.io--__codelineno-0-5" href="#bixverse.io--__codelineno-0-5"></a><span class="n">bv</span><span class="o">.</span><span class="n">pp</span><span class="o">.</span><span class="n">find_hvg</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">hvg_no</span><span class="o">=</span><span class="mi">200</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-6" name="bixverse.io--__codelineno-0-6" href="#bixverse.io--__codelineno-0-6"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
 <a id="bixverse.io--__codelineno-0-7" name="bixverse.io--__codelineno-0-7" href="#bixverse.io--__codelineno-0-7"></a><span class="n">sc</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">load_existing</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">)</span>
+<a id="bixverse.io--__codelineno-0-8" name="bixverse.io--__codelineno-0-8" href="#bixverse.io--__codelineno-0-8"></a>
+<a id="bixverse.io--__codelineno-0-9" name="bixverse.io--__codelineno-0-9" href="#bixverse.io--__codelineno-0-9"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">save_h5ad</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="s2">"demo.h5ad"</span><span class="p">)</span>                         <span class="c1"># ready for scanpy</span>
+<a id="bixverse.io--__codelineno-0-10" name="bixverse.io--__codelineno-0-10" href="#bixverse.io--__codelineno-0-10"></a><span class="n">adata</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">to_anndata</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>                             <span class="c1"># or in memory</span>
+<a id="bixverse.io--__codelineno-0-11" name="bixverse.io--__codelineno-0-11" href="#bixverse.io--__codelineno-0-11"></a><span class="n">bv</span><span class="o">.</span><span class="n">io</span><span class="o">.</span><span class="n">convert</span><span class="p">(</span><span class="s2">"experiments/demo"</span><span class="p">,</span> <span class="s2">"demo.zarr"</span><span class="p">)</span>           <span class="c1"># or path to path</span>
 </code></pre></div>
 <p><strong>Gotchas.</strong> The loaders want integral raw counts. <code>load_h5ad</code> finds them with
 <code>detect_raw_count_slot</code>, which prefers <code>layers.counts</code>, then <code>raw.X</code>, then <code>X</code>;

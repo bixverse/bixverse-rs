@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/profile/assets/bixverse-icon-light.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -51,7 +51,7 @@
     
       <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/assets/mkdocs/bixverse.css">
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -4637,8 +4637,9 @@ Multi-h5ad loading complete: 4.93ms
 <div class="jp-InputArea jp-Cell-inputArea"><div class="jp-InputPrompt jp-InputArea-prompt">
 </div><div class="jp-RenderedHTMLCommon jp-RenderedMarkdown jp-MarkdownOutput" data-mime-type="text/markdown">
 <h3 id="export">Export<a class="anchor-link" href="#export">¶</a></h3><p><code>save_h5ad()</code> goes in the other direction: it writes a loaded object to
-<code>.h5ad</code> for reading with ScanPy. Only kept cells are written; <code>assay</code> picks raw
-or normalised counts for <code>X</code>, and any cached PCA, embeddings or sNN graph go to
+<code>.h5ad</code> for reading with ScanPy. Only kept cells are written. By default <code>X</code>
+holds the normalised counts and <code>layers["counts"]</code> the raw ones; <code>assay="raw"</code>
+puts the raw counts in <code>X</code>. Any cached PCA, embeddings or sNN graph go to
 <code>obsm</code>/<code>varm</code>/<code>obsp</code>. The counts are streamed in cell batches, so the full
 matrix never sits in memory.</p>
 </div>

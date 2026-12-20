@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/profile/assets/bixverse-icon-light.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -51,7 +51,7 @@
     
       <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/assets/mkdocs/bixverse.css">
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -3469,7 +3469,7 @@ estimators' own in places (t-SNE perplexity is 10, not 30). Tweak one with
 <p>UMAP and densMAP take <code>optimiser="sgd_parallel"</code>, umap-learn's SGD run
 lock-free over all threads (Hogwild!). It is fast and not reproducible: the
 same seed gives a different embedding each run. <code>n_epochs</code> defaults to <code>None</code>,
-which is 500, or 200 for the SGD optimisers above 10,000 cells.</p>
+which is 500, or 200 above 10,000 cells.</p>
 <p><strong>Gotchas.</strong> With <code>use_knn=True</code> (the default for UMAP, densMAP and
 ForceAtlas2) the cached kNN is reused and the neighbour search settings in
 <code>params</code> don't apply. A graph wider than <code>n_neighbors</code> is cut to it, with a
@@ -3539,7 +3539,7 @@ estimators' own in places (t-SNE perplexity is 10, not 30). Tweak one with
 <p>UMAP and densMAP take <code>optimiser="sgd_parallel"</code>, umap-learn's SGD run
 lock-free over all threads (Hogwild!). It is fast and not reproducible: the
 same seed gives a different embedding each run. <code>n_epochs</code> defaults to <code>None</code>,
-which is 500, or 200 for the SGD optimisers above 10,000 cells.</p>
+which is 500, or 200 above 10,000 cells.</p>
 <p><strong>Gotchas.</strong> With <code>use_knn=True</code> (the default for UMAP, densMAP and
 ForceAtlas2) the cached kNN is reused and the neighbour search settings in
 <code>params</code> don't apply. A graph wider than <code>n_neighbors</code> is cut to it, with a
@@ -3600,7 +3600,10 @@ warning and a search over the embedding. A cached kNN wider than
 is used as it is.</p>
 <p><code>optimiser="sgd_parallel"</code> runs umap-learn's SGD lock-free over all
 threads (Hogwild!). Fast, but a fixed seed no longer gives the same
-embedding twice.</p>
+embedding twice. <code>optimiser="ibumap"</code> (or <code>"ibumap_moments"</code>, the paper's
+form) swaps negative sampling for ibUMAP's dense repulsive field on an FFT
+grid; 2D only. <code>"ibumap_mlx"</code> runs it on Apple Silicon, with a
+<code>manifolds-rs</code> wheel built with its <code>mlx</code> feature.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -3763,6 +3766,8 @@ absent, or <code>slot_name</code> is reserved.</p>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">embed</span><span class="o">.</span><span class="n">umap</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">slot_name</span><span class="o">=</span><span class="s2">"umap_30"</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="n">umap_params</span><span class="p">)</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">hogwild</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">embed</span><span class="o">.</span><span class="n">umap_defaults</span><span class="p">()</span><span class="o">.</span><span class="n">set_params</span><span class="p">(</span><span class="n">optimiser</span><span class="o">=</span><span class="s2">"sgd_parallel"</span><span class="p">)</span>
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">embed</span><span class="o">.</span><span class="n">umap</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">slot_name</span><span class="o">=</span><span class="s2">"umap_sgd"</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="n">hogwild</span><span class="p">)</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">ib</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">embed</span><span class="o">.</span><span class="n">umap_defaults</span><span class="p">()</span><span class="o">.</span><span class="n">set_params</span><span class="p">(</span><span class="n">optimiser</span><span class="o">=</span><span class="s2">"ibumap"</span><span class="p">)</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">embed</span><span class="o">.</span><span class="n">umap</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">slot_name</span><span class="o">=</span><span class="s2">"umap_ib"</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="n">ib</span><span class="p">)</span>
 </code></pre></div>
 
 
@@ -3784,8 +3789,7 @@ absent, or <code>slot_name</code> is reserved.</p>
     <div class="doc doc-contents ">
 
         <p>UMAP set to the package defaults.</p>
-<p><code>n_epochs=None</code> follows the optimiser: 500, or 200 for <code>"sgd"</code> and
-<code>"sgd_parallel"</code> above 10,000 cells, as umap-learn does.</p>
+<p><code>n_epochs=None</code> is 500, or 200 above 10,000 cells, as in umap-learn.</p>
 
 
     </div>
@@ -4037,7 +4041,7 @@ estimators' own in places (t-SNE perplexity is 10, not 30). Tweak one with
 <p>UMAP and densMAP take <code>optimiser="sgd_parallel"</code>, umap-learn's SGD run
 lock-free over all threads (Hogwild!). It is fast and not reproducible: the
 same seed gives a different embedding each run. <code>n_epochs</code> defaults to <code>None</code>,
-which is 500, or 200 for the SGD optimisers above 10,000 cells.</p>
+which is 500, or 200 above 10,000 cells.</p>
 <p><strong>Gotchas.</strong> With <code>use_knn=True</code> (the default for UMAP, densMAP and
 ForceAtlas2) the cached kNN is reused and the neighbour search settings in
 <code>params</code> don't apply. A graph wider than <code>n_neighbors</code> is cut to it, with a
@@ -4522,7 +4526,7 @@ estimators' own in places (t-SNE perplexity is 10, not 30). Tweak one with
 <p>UMAP and densMAP take <code>optimiser="sgd_parallel"</code>, umap-learn's SGD run
 lock-free over all threads (Hogwild!). It is fast and not reproducible: the
 same seed gives a different embedding each run. <code>n_epochs</code> defaults to <code>None</code>,
-which is 500, or 200 for the SGD optimisers above 10,000 cells.</p>
+which is 500, or 200 above 10,000 cells.</p>
 <p><strong>Gotchas.</strong> With <code>use_knn=True</code> (the default for UMAP, densMAP and
 ForceAtlas2) the cached kNN is reused and the neighbour search settings in
 <code>params</code> don't apply. A graph wider than <code>n_neighbors</code> is cut to it, with a

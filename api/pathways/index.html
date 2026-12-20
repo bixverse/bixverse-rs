@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/profile/assets/bixverse-icon-light.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -51,7 +51,7 @@
     
       <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/bixverse/.github@v1/assets/mkdocs/bixverse.css">
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -2297,10 +2297,32 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#bixverse.pathways.ucell" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;ucell
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#bixverse.pathways.module_scores" class="md-nav__link">
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;module_scores
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bixverse.pathways.smooth_scores" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;smooth_scores
       
     </span>
   </a>
@@ -3592,10 +3614,32 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#bixverse.pathways.ucell" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;ucell
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#bixverse.pathways.module_scores" class="md-nav__link">
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;module_scores
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bixverse.pathways.smooth_scores" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;smooth_scores
       
     </span>
   </a>
@@ -4048,11 +4092,14 @@
     <div class="doc doc-contents first">
 
         <p>Gene set scores, HotSpot gene modules and SCENIC regulons.</p>
-<p>Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).</p>
-<p>Start with <code>aucell</code> for gene sets; <code>vision</code> takes signed signatures,
-<code>lm_activity</code> a weighted TF-target network. For modules call <code>hotspot_autocor</code>,
+<p>Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).</p>
+<p>Start with <code>aucell</code> or <code>ucell</code> for gene sets. Both also take signed sets,
+<code>{"pos": [...], "neg": [...]}</code>, and return the delta score
+<code>max(0, score(pos) - w_neg * score(neg))</code>; <code>vision</code> takes the same signed
+shape, <code>lm_activity</code> a weighted TF-target network. <code>smooth_scores</code> averages
+any of these scores over the cached kNN. For modules call <code>hotspot_autocor</code>,
 then <code>hotspot_gene_cor</code> on the genes that score, then
 <code>generate_hotspot_membership</code>. For regulons run <code>scenic_grn</code>,
 <code>identify_tf_to_genes</code>, <code>tf_to_genes_correlations</code>, optionally
@@ -4142,11 +4189,14 @@ return <code>None</code> with a warning when nothing survives their size filters
     <div class="doc doc-contents first">
 
         <p>Gene set scores, HotSpot gene modules and SCENIC regulons.</p>
-<p>Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).</p>
-<p>Start with <code>aucell</code> for gene sets; <code>vision</code> takes signed signatures,
-<code>lm_activity</code> a weighted TF-target network. For modules call <code>hotspot_autocor</code>,
+<p>Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).</p>
+<p>Start with <code>aucell</code> or <code>ucell</code> for gene sets. Both also take signed sets,
+<code>{"pos": [...], "neg": [...]}</code>, and return the delta score
+<code>max(0, score(pos) - w_neg * score(neg))</code>; <code>vision</code> takes the same signed
+shape, <code>lm_activity</code> a weighted TF-target network. <code>smooth_scores</code> averages
+any of these scores over the cached kNN. For modules call <code>hotspot_autocor</code>,
 then <code>hotspot_gene_cor</code> on the genes that score, then
 <code>generate_hotspot_membership</code>. For regulons run <code>scenic_grn</code>,
 <code>identify_tf_to_genes</code>, <code>tf_to_genes_correlations</code>, optionally
@@ -4399,7 +4449,7 @@ return <code>None</code> with a warning when nothing survives their size filters
 <a href="#bixverse.pathways.aucell" class="headerlink" title="Permanent link">&para;</a></h3>
 <div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">aucell</span><span class="p">(</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">sc</span><span class="p">:</span> <span class="n"><span title="bixverse._core.subset.ScOrMc">ScOrMc</span></span><span class="p">,</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">gs_list</span><span class="p">:</span> <span class="n"><span title="bixverse._core.pathways.GeneSets">GeneSets</span></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">gs_list</span><span class="p">:</span> <span class="n"><span title="bixverse._core.pathways.SignedGeneSets">SignedGeneSets</span></span><span class="p">,</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">aucell_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            AucellParams
 
@@ -4421,8 +4471,10 @@ return <code>None</code> with a warning when nothing survives their size filters
 
         <p>AUCell scores.</p>
 <p>Ranks the genes within each cell and scores how high a gene set sits;
-see <code>AucellParams</code> for the three statistics. Meta cells rank their raw
-counts.</p>
+see <code>AucellParams</code> for the three statistics. A signed gene set,
+<code>{"pos": [...], "neg": [...]}</code>, returns the delta score
+<code>max(0, auc(pos) - w_neg * auc(neg))</code> (UCell v2), which needs <code>standardise</code>
+off.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -4457,11 +4509,12 @@ counts.</p>
                 <code>gs_list</code>
             </td>
             <td>
-                  <code><span title="bixverse._core.pathways.GeneSets">GeneSets</span></code>
+                  <code><span title="bixverse._core.pathways.SignedGeneSets">SignedGeneSets</span></code>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Gene set name to gene ids. Unknown ids warn and drop.</p>
+                <p>Gene set name to gene ids, or to <code>{"pos": [...], "neg":
+[...]}</code> (either key may be left out). Unknown ids warn and drop.</p>
               </div>
             </td>
             <td>
@@ -4562,6 +4615,191 @@ method has it.</p>
 
 <p><span class="doc-section-title">Examples:</span></p>
     <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">res</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">pathways</span><span class="o">.</span><span class="n">aucell</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">gene_sets</span><span class="p">)</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">sc</span><span class="o">.</span><span class="n">add_obs</span><span class="p">(</span><span class="n">bv</span><span class="o">.</span><span class="n">pathways</span><span class="o">.</span><span class="n">get_data</span><span class="p">(</span><span class="n">res</span><span class="p">))</span>
+</code></pre></div>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="bixverse.pathways.ucell" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">ucell</span>
+
+
+<a href="#bixverse.pathways.ucell" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">ucell</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">sc</span><span class="p">:</span> <span class="n"><span title="bixverse._core.subset.ScOrMc">ScOrMc</span></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">gs_list</span><span class="p">:</span> <span class="n"><span title="bixverse._core.pathways.SignedGeneSets">SignedGeneSets</span></span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">ucell_params</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            UcellParams
+
+
+  
+      dataclass
+   (bixverse.params.UcellParams)" href="../params/#bixverse.params.UcellParams">UcellParams</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">streaming</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">verbose</span><span class="p">:</span> <span class="n"><span title="bixverse._validate.Verbose">Verbose</span></span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            ScMatrixRes
+
+
+  
+      dataclass
+   (bixverse._core.pathways.ScMatrixRes)" href="#bixverse.pathways.ScMatrixRes">ScMatrixRes</a></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>UCell scores.</p>
+<p>A Mann-Whitney U over the within-cell gene ranks, capped at <code>max_rank</code> and
+normalised to [0, 1]. Ranks the raw counts, which within a cell order the
+genes as the normalised ones do. A signed gene set, <code>{"pos": [...], "neg":
+[...]}</code>, returns <code>max(0, ucell(pos) - w_neg * ucell(neg))</code>.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>sc</code>
+            </td>
+            <td>
+                  <code><span title="bixverse._core.subset.ScOrMc">ScOrMc</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The experiment, a subset or meta cells.</p>
+              </div>
+            </td>
+            <td>
+                <em>required</em>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>gs_list</code>
+            </td>
+            <td>
+                  <code><span title="bixverse._core.pathways.SignedGeneSets">SignedGeneSets</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Gene set name to gene ids, or to <code>{"pos": [...], "neg":
+[...]}</code> (either key may be left out). Unknown ids warn and are
+imputed or dropped per <code>UcellParams.missing_genes</code>.</p>
+              </div>
+            </td>
+            <td>
+                <em>required</em>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>ucell_params</code>
+            </td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            UcellParams
+
+
+  
+      dataclass
+   (bixverse.params.UcellParams)" href="../params/#bixverse.params.UcellParams">UcellParams</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The parameters. <code>None</code> uses the defaults.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>streaming</code>
+            </td>
+            <td>
+                  <code><span title="bool">bool</span> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Read the cells in chunks. <code>None</code> decides by size; unused
+for meta cells.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>verbose</code>
+            </td>
+            <td>
+                  <code><span title="bixverse._validate.Verbose">Verbose</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>0</code> (<code>False</code>) silent, <code>1</code> (<code>True</code>) progress, <code>2</code> extra detail where the
+method has it.</p>
+              </div>
+            </td>
+            <td>
+                  <code>True</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    <p><span class="doc-section-title">Returns:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            ScMatrixRes
+
+
+  
+      dataclass
+   (bixverse._core.pathways.ScMatrixRes)" href="#bixverse.pathways.ScMatrixRes">ScMatrixRes</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The <code>ScMatrixRes</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+<details class="references" open>
+  <summary>References</summary>
+  <p>Andreatta and Carmona, Comput. Struct. Biotechnol. J., 2021;
+Andreatta and Carmona, Bioinformatics, 2026.</p>
+</details>
+
+<p><span class="doc-section-title">Examples:</span></p>
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">res</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">pathways</span><span class="o">.</span><span class="n">ucell</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="p">{</span><span class="s2">"t_cells"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"pos"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"CD3E"</span><span class="p">],</span> <span class="s2">"neg"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"CD19"</span><span class="p">]}})</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">sc</span><span class="o">.</span><span class="n">add_obs</span><span class="p">(</span><span class="n">bv</span><span class="o">.</span><span class="n">pathways</span><span class="o">.</span><span class="n">get_data</span><span class="p">(</span><span class="n">res</span><span class="p">))</span>
 </code></pre></div>
 
@@ -4775,6 +5013,240 @@ method has it.</p>
 <div class="doc doc-object doc-function">
 
 
+<h3 id="bixverse.pathways.smooth_scores" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">smooth_scores</span>
+
+
+<a href="#bixverse.pathways.smooth_scores" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">smooth_scores</span><span class="p">(</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">sc</span><span class="p">:</span> <span class="n"><span title="bixverse._core.subset.ScOrMc">ScOrMc</span></span><span class="p">,</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">res</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="            ScMatrixRes
+
+
+  
+      dataclass
+   (bixverse._core.pathways.ScMatrixRes)" href="#bixverse.pathways.ScMatrixRes">ScMatrixRes</a></span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">k</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">10</span><span class="p">,</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">decay</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">=</span> <span class="mf">0.1</span><span class="p">,</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">up_only</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">suffix</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="s2">"_knn"</span><span class="p">,</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="            ScMatrixRes
+
+
+  
+      dataclass
+   (bixverse._core.pathways.ScMatrixRes)" href="#bixverse.pathways.ScMatrixRes">ScMatrixRes</a></span>
+</code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Smooth per-cell scores over the cached kNN.</p>
+<p>UCell v2's kNN smoothing, for any <code>ScMatrixRes</code> (UCell, AUCell, VISION,
+module scores, ULM): each cell becomes the weighted mean of itself and its
+<code>k</code> nearest neighbours, the r-th neighbour weighted <code>(1 - decay)^r</code> and the
+cell itself 1. Run <code>bv.graph.find_neighbours</code> first.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>sc</code>
+            </td>
+            <td>
+                  <code><span title="bixverse._core.subset.ScOrMc">ScOrMc</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The experiment, subset or meta cells the scores came from.</p>
+              </div>
+            </td>
+            <td>
+                <em>required</em>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>res</code>
+            </td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            ScMatrixRes
+
+
+  
+      dataclass
+   (bixverse._core.pathways.ScMatrixRes)" href="#bixverse.pathways.ScMatrixRes">ScMatrixRes</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The scores.</p>
+              </div>
+            </td>
+            <td>
+                <em>required</em>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>k</code>
+            </td>
+            <td>
+                  <code><span title="int">int</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Neighbours to use, at most the <code>k</code> of the cached kNN.</p>
+              </div>
+            </td>
+            <td>
+                  <code>10</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>decay</code>
+            </td>
+            <td>
+                  <code><span title="float">float</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Weight decay per neighbour rank, in [0, 1]. <code>0</code> is the plain
+mean over the neighbourhood, <code>1</code> leaves the scores alone.</p>
+              </div>
+            </td>
+            <td>
+                  <code>0.1</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>up_only</code>
+            </td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Keep the larger of the original and the smoothed score.</p>
+              </div>
+            </td>
+            <td>
+                  <code>False</code>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>suffix</code>
+            </td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Appended to every column name, so both versions can sit in
+obs.</p>
+              </div>
+            </td>
+            <td>
+                  <code>&#39;_knn&#39;</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    <p><span class="doc-section-title">Returns:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            ScMatrixRes
+
+
+  
+      dataclass
+   (bixverse._core.pathways.ScMatrixRes)" href="#bixverse.pathways.ScMatrixRes">ScMatrixRes</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>The smoothed <code>ScMatrixRes</code>, same rows.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+<p><span class="doc-section-title">Raises:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="ValueError">ValueError</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>If there is no cached kNN, it is stale, or <code>res</code> does not
+cover the current cells of <code>sc</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="            BixverseError (bixverse._bixverse.BixverseError)" href="../toplevel/#bixverse.BixverseError">BixverseError</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>If <code>k</code> exceeds the cached kNN or <code>decay</code> is outside
+[0, 1].</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+<details class="references" open>
+  <summary>References</summary>
+  <p>Andreatta and Carmona, Bioinformatics, 2026.</p>
+</details>
+
+<p><span class="doc-section-title">Examples:</span></p>
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">bv</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">find_neighbours</span><span class="p">(</span><span class="n">sc</span><span class="p">)</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="gp">&gt;&gt;&gt; </span><span class="n">smooth</span> <span class="o">=</span> <span class="n">bv</span><span class="o">.</span><span class="n">pathways</span><span class="o">.</span><span class="n">smooth_scores</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">bv</span><span class="o">.</span><span class="n">pathways</span><span class="o">.</span><span class="n">ucell</span><span class="p">(</span><span class="n">sc</span><span class="p">,</span> <span class="n">gene_sets</span><span class="p">))</span>
+</code></pre></div>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
 <h3 id="bixverse.pathways.get_data" class="doc doc-heading">
 <code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">get_data</span>
 
@@ -4895,11 +5367,14 @@ meta cells).</p>
     <div class="doc doc-contents first">
 
         <p>Gene set scores, HotSpot gene modules and SCENIC regulons.</p>
-<p>Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).</p>
-<p>Start with <code>aucell</code> for gene sets; <code>vision</code> takes signed signatures,
-<code>lm_activity</code> a weighted TF-target network. For modules call <code>hotspot_autocor</code>,
+<p>Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).</p>
+<p>Start with <code>aucell</code> or <code>ucell</code> for gene sets. Both also take signed sets,
+<code>{"pos": [...], "neg": [...]}</code>, and return the delta score
+<code>max(0, score(pos) - w_neg * score(neg))</code>; <code>vision</code> takes the same signed
+shape, <code>lm_activity</code> a weighted TF-target network. <code>smooth_scores</code> averages
+any of these scores over the cached kNN. For modules call <code>hotspot_autocor</code>,
 then <code>hotspot_gene_cor</code> on the genes that score, then
 <code>generate_hotspot_membership</code>. For regulons run <code>scenic_grn</code>,
 <code>identify_tf_to_genes</code>, <code>tf_to_genes_correlations</code>, optionally
@@ -5691,11 +6166,14 @@ is its own cluster.</p>
     <div class="doc doc-contents first">
 
         <p>Gene set scores, HotSpot gene modules and SCENIC regulons.</p>
-<p>Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).</p>
-<p>Start with <code>aucell</code> for gene sets; <code>vision</code> takes signed signatures,
-<code>lm_activity</code> a weighted TF-target network. For modules call <code>hotspot_autocor</code>,
+<p>Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).</p>
+<p>Start with <code>aucell</code> or <code>ucell</code> for gene sets. Both also take signed sets,
+<code>{"pos": [...], "neg": [...]}</code>, and return the delta score
+<code>max(0, score(pos) - w_neg * score(neg))</code>; <code>vision</code> takes the same signed
+shape, <code>lm_activity</code> a weighted TF-target network. <code>smooth_scores</code> averages
+any of these scores over the cached kNN. For modules call <code>hotspot_autocor</code>,
 then <code>hotspot_gene_cor</code> on the genes that score, then
 <code>generate_hotspot_membership</code>. For regulons run <code>scenic_grn</code>,
 <code>identify_tf_to_genes</code>, <code>tf_to_genes_correlations</code>, optionally
@@ -6278,11 +6756,14 @@ warning. A missing <code>weight</code> column means weight 1.</p>
     <div class="doc doc-contents first">
 
         <p>Gene set scores, HotSpot gene modules and SCENIC regulons.</p>
-<p>Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).</p>
-<p>Start with <code>aucell</code> for gene sets; <code>vision</code> takes signed signatures,
-<code>lm_activity</code> a weighted TF-target network. For modules call <code>hotspot_autocor</code>,
+<p>Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).</p>
+<p>Start with <code>aucell</code> or <code>ucell</code> for gene sets. Both also take signed sets,
+<code>{"pos": [...], "neg": [...]}</code>, and return the delta score
+<code>max(0, score(pos) - w_neg * score(neg))</code>; <code>vision</code> takes the same signed
+shape, <code>lm_activity</code> a weighted TF-target network. <code>smooth_scores</code> averages
+any of these scores over the cached kNN. For modules call <code>hotspot_autocor</code>,
 then <code>hotspot_gene_cor</code> on the genes that score, then
 <code>generate_hotspot_membership</code>. For regulons run <code>scenic_grn</code>,
 <code>identify_tf_to_genes</code>, <code>tf_to_genes_correlations</code>, optionally
@@ -7338,11 +7819,14 @@ method has it.</p>
     <div class="doc doc-contents first">
 
         <p>Gene set scores, HotSpot gene modules and SCENIC regulons.</p>
-<p>Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).</p>
-<p>Start with <code>aucell</code> for gene sets; <code>vision</code> takes signed signatures,
-<code>lm_activity</code> a weighted TF-target network. For modules call <code>hotspot_autocor</code>,
+<p>Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).</p>
+<p>Start with <code>aucell</code> or <code>ucell</code> for gene sets. Both also take signed sets,
+<code>{"pos": [...], "neg": [...]}</code>, and return the delta score
+<code>max(0, score(pos) - w_neg * score(neg))</code>; <code>vision</code> takes the same signed
+shape, <code>lm_activity</code> a weighted TF-target network. <code>smooth_scores</code> averages
+any of these scores over the cached kNN. For modules call <code>hotspot_autocor</code>,
 then <code>hotspot_gene_cor</code> on the genes that score, then
 <code>generate_hotspot_membership</code>. For regulons run <code>scenic_grn</code>,
 <code>identify_tf_to_genes</code>, <code>tf_to_genes_correlations</code>, optionally
@@ -8657,11 +9141,14 @@ before <code>identify_tf_to_genes</code>.</p>
     <div class="doc doc-contents first">
 
         <p>Gene set scores, HotSpot gene modules and SCENIC regulons.</p>
-<p>Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).</p>
-<p>Start with <code>aucell</code> for gene sets; <code>vision</code> takes signed signatures,
-<code>lm_activity</code> a weighted TF-target network. For modules call <code>hotspot_autocor</code>,
+<p>Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).</p>
+<p>Start with <code>aucell</code> or <code>ucell</code> for gene sets. Both also take signed sets,
+<code>{"pos": [...], "neg": [...]}</code>, and return the delta score
+<code>max(0, score(pos) - w_neg * score(neg))</code>; <code>vision</code> takes the same signed
+shape, <code>lm_activity</code> a weighted TF-target network. <code>smooth_scores</code> averages
+any of these scores over the cached kNN. For modules call <code>hotspot_autocor</code>,
 then <code>hotspot_gene_cor</code> on the genes that score, then
 <code>generate_hotspot_membership</code>. For regulons run <code>scenic_grn</code>,
 <code>identify_tf_to_genes</code>, <code>tf_to_genes_correlations</code>, optionally
@@ -9340,11 +9827,14 @@ before <code>tf_to_genes_motif_enrichment</code>.</p>
     <div class="doc doc-contents first">
 
         <p>Gene set scores, HotSpot gene modules and SCENIC regulons.</p>
-<p>Three jobs. Score every cell against gene sets (module scores, AUCell, VISION,
-ULM / MLM), find gene modules that vary smoothly over the kNN graph (HotSpot),
-and infer TF regulons and score those (SCENIC).</p>
-<p>Start with <code>aucell</code> for gene sets; <code>vision</code> takes signed signatures,
-<code>lm_activity</code> a weighted TF-target network. For modules call <code>hotspot_autocor</code>,
+<p>Three jobs. Score every cell against gene sets (module scores, AUCell, UCell,
+VISION, ULM / MLM), find gene modules that vary smoothly over the kNN graph
+(HotSpot), and infer TF regulons and score those (SCENIC).</p>
+<p>Start with <code>aucell</code> or <code>ucell</code> for gene sets. Both also take signed sets,
+<code>{"pos": [...], "neg": [...]}</code>, and return the delta score
+<code>max(0, score(pos) - w_neg * score(neg))</code>; <code>vision</code> takes the same signed
+shape, <code>lm_activity</code> a weighted TF-target network. <code>smooth_scores</code> averages
+any of these scores over the cached kNN. For modules call <code>hotspot_autocor</code>,
 then <code>hotspot_gene_cor</code> on the genes that score, then
 <code>generate_hotspot_membership</code>. For regulons run <code>scenic_grn</code>,
 <code>identify_tf_to_genes</code>, <code>tf_to_genes_correlations</code>, optionally
