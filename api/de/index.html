@@ -4164,7 +4164,7 @@ a design with an intercept and at least one more column.</p>
             <td>
               <div class="doc-md-description">
                 <p>Per reference group and gene, the summaries across every
-rival: <code>prop_ref</code>, <code>median_auroc</code>, <code>min_auroc</code>, <code>mean_auroc</code>,
+rival: <code>prop_ref</code>, <code>mean_ref</code>, <code>median_auroc</code>, <code>min_auroc</code>, <code>mean_auroc</code>,
 <code>max_auroc</code>, <code>worst_rival</code>, <code>min_rank</code>, <code>simes_p</code>, <code>simes_fdr</code>,
 <code>max_p</code> and <code>max_p_fdr</code>.</p>
               </div>
@@ -4178,7 +4178,9 @@ rival: <code>prop_ref</code>, <code>median_auroc</code>, <code>min_auroc</code>,
             <td>
               <div class="doc-md-description">
                 <p>Per reference, rival and gene, <code>auroc</code>, <code>lfc</code>,
-<code>prop_ref</code>, <code>prop_rival</code>, <code>z_scores</code>, <code>p_values</code> and <code>fdr</code>.</p>
+<code>prop_ref</code>, <code>prop_rival</code>, <code>mean_ref</code>, <code>mean_rival</code>, <code>z_scores</code>,
+<code>p_values</code> and <code>fdr</code>. Means are of the normalised values, zeros
+included.</p>
               </div>
             </td>
           </tr>
@@ -4423,7 +4425,7 @@ method has it.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p><code>grp</code>, <code>gene_id</code>, <code>lfc</code>, <code>prop1</code>, <code>prop2</code>, <code>z_scores</code>, <code>p_values</code> and</p>
+                <p><code>grp</code>, <code>gene_id</code>, <code>lfc</code>, <code>prop1</code>, <code>prop2</code>, <code>mean1</code>, <code>mean2</code>,</p>
               </div>
             </td>
           </tr>
@@ -4433,7 +4435,17 @@ method has it.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p><code>fdr</code>; groups in order of first appearance, genes in gene order.</p>
+                <p><code>z_scores</code>, <code>p_values</code> and <code>fdr</code>, with group 1 the group and group 2</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="polars.DataFrame">DataFrame</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>the rest; groups in order of first appearance, genes in gene order.</p>
               </div>
             </td>
           </tr>
@@ -4685,7 +4697,7 @@ method has it.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p><code>gene_id</code>, <code>lfc</code>, <code>prop1</code>, <code>prop2</code>, <code>z_scores</code>, <code>p_values</code> and <code>fdr</code>,</p>
+                <p><code>gene_id</code>, <code>lfc</code>, <code>prop1</code>, <code>prop2</code>, <code>mean1</code>, <code>mean2</code>, <code>z_scores</code>,</p>
               </div>
             </td>
           </tr>
@@ -4695,7 +4707,27 @@ method has it.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>one row per tested gene in gene order.</p>
+                <p><code>p_values</code> and <code>fdr</code>, one row per tested gene in gene order. <code>mean1</code></p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="polars.DataFrame">DataFrame</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>and <code>mean2</code> are the mean normalised values, zeros included, and <code>lfc</code></p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                  <code><span title="polars.DataFrame">DataFrame</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>is their difference.</p>
               </div>
             </td>
           </tr>

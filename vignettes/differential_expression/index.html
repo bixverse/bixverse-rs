@@ -3568,7 +3568,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 </style>
 <div class="jupyter-wrapper">
 <div class="jp-Notebook" data-jp-theme-light="true" data-jp-theme-name="JupyterLab Light">
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=916b802d">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=32a5afe9">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3603,7 +3603,7 @@ interesting bit.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs" id="cell-id=eb9f2c6c">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs" id="cell-id=97e44797">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3644,7 +3644,7 @@ from bixverse.params import EdgerQlParams, MinQualityParams, NebulaParams</div>
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=5742587d">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=fe3b08c0">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3662,7 +3662,7 @@ through the usual Rust quality control and normalisation.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=901a23df">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=2015fb2d">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3722,60 +3722,32 @@ sc = bv.io.load_h5ad(
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>Step 1/3: Analysing data structure and calculating QC metrics...
-  Reading CSR matrix structure (shape: 29_065 x 35_635 )...
-First pass - gene expression statistics:
-  Processed 30% of chunks (1/3)
-  Processed 70% of chunks (2/3)
-  Processed 100% of chunks (3/3)
-  Gene expression stats: min = 0 | max = 28_991 | avg = 493 cells per gene
-First pass done: 39.37ms
-  Genes passing filter: 12_526 / 35_635
-Second pass - cell statistics:
-  Processed 30% of chunks (1/3)
-  Processed 70% of chunks (2/3)
-  Processed 100% of chunks (3/3)
-  Cell stats: genes per cell: min = 12 | max = 2_724
-  Cell stats: library size: min = 559 | max = 11747
-Second pass done: 77.81ms
-  Cells passing filter: 28_871 / 29_065
-Step 2/3: QC Results:
+<pre>Reading CSR h5ad: gene pass, then QC while writing the cells...
+  Gene pass: 12_526 / 35_635 genes in at least 20 cells, 46.66ms
+  Processing 29_065 cells in batches of 8_192...
+  Processed 8_192 / 29_065 cells
+  Processed 16_384 / 29_065 cells
+  Processed 24_576 / 29_065 cells
+  Processed 29_065 / 29_065 cells
+  Writing complete in 101.06ms
+Converting the cell-based data into the gene-based format.
   Genes passing QC: 12_526 / 35_635
   Cells passing QC: 28_871 / 29_065
-Step 3/3: Writing cells to CSR format...
-  Processing 28_871 cells in batches of 1_000...
-  Processed 1_000 / 28_871 cells
-  Processed 3_000 / 28_871 cells
-  Processed 5_000 / 28_871 cells
-  Processed 7_000 / 28_871 cells
-  Processed 9_000 / 28_871 cells
-  Processed 11_000 / 28_871 cells
-  Processed 13_000 / 28_871 cells
 </pre>
 </div>
 </div>
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>  Processed 15_000 / 28_871 cells
-  Processed 17_000 / 28_871 cells
-  Processed 19_000 / 28_871 cells
-  Processed 21_000 / 28_871 cells
-  Processed 23_000 / 28_871 cells
-  Processed 25_000 / 28_871 cells
-  Processed 27_000 / 28_871 cells
-  Processed 28_871 / 28_871 cells
-  Writing complete in 171.74ms
-Converting the cell-based data into the gene-based format.
+<pre>  Counted 17_524_579 non-zeros over 12_526 genes in 7.30ms; converting in 1 phase(s).
 </pre>
 </div>
 </div>
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>  Counted 17_524_579 non-zeros over 12_526 genes in 6.84ms; converting in 1 phase(s).
-  Phase 1/1: genes 0-12526, scatter 26.32ms, compress + write 64.09ms
-  Conversion into gene-friendly format done: 98.19ms
+<pre>  Phase 1/1: genes 0-12526, scatter 27.26ms, compress + write 18.43ms
+  Conversion into gene-friendly format done: 53.70ms
 </pre>
 </div>
 </div>
@@ -3783,7 +3755,7 @@ Converting the cell-based data into the gene-based format.
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=74ee5535">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=566ecf1f">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3798,7 +3770,7 @@ they go too.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=5e703c10">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=522a7f16">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3847,7 +3819,7 @@ sc</div>
 <div class="jp-OutputPrompt jp-OutputArea-prompt">Out[3]:</div>
 <div class="jp-RenderedText jp-OutputArea-output jp-OutputArea-executeResult" data-mime-type="text/plain" tabindex="0">
 <pre>SingleCells(
-  dir='/var/folders/l0/d50zd8812jg94mhtl8t2swfc0000gn/T/tmpwdzj5o4g/kang',
+  dir='/var/folders/l0/d50zd8812jg94mhtl8t2swfc0000gn/T/tmpujbu3wq5/kang',
   cells=28871 (kept 24562), genes=12526,
   hvg=False, pca=False, embeddings=none,
   knn=False, graph=False, magic=False, residuals=False,
@@ -3859,7 +3831,7 @@ sc</div>
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=1663ce2d">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=5953d92d">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3871,7 +3843,7 @@ sc</div>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=b6ffcfcc">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=07356f9c">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3925,7 +3897,7 @@ obs.pivot(on="stim", index="ind", values="cell_id", aggregate_function="len").so
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=bd126827">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=eb81fccf">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3942,7 +3914,7 @@ If the treatment shifts the monocyte fraction, every monocyte gene comes out
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=003295b4">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=71ff8794">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -3985,10 +3957,10 @@ mono</div>
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
 <pre>HVG (VST): 12_526 genes, 1 batches, 1 disk block(s)
-HVG (VST): Calculated gene statistics in 13.34ms
-HVG (VST): Fitted Loess in 527.92µs
-HVG (VST): Standardised variance in 417.00µs (569 gene(s) re-read for the clip)
-HVG (VST): Total run time -&gt; 14.33ms
+HVG (VST): Calculated gene statistics in 18.24ms
+HVG (VST): Fitted Loess in 699.29µs
+HVG (VST): Standardised variance in 1.09ms (569 gene(s) re-read for the clip)
+HVG (VST): Total run time -&gt; 20.11ms
 </pre>
 </div>
 </div>
@@ -3996,7 +3968,7 @@ HVG (VST): Total run time -&gt; 14.33ms
 <div class="jp-OutputPrompt jp-OutputArea-prompt">Out[5]:</div>
 <div class="jp-RenderedText jp-OutputArea-output jp-OutputArea-executeResult" data-mime-type="text/plain" tabindex="0">
 <pre>SingleCellsSubset(
-  dir='/var/folders/l0/d50zd8812jg94mhtl8t2swfc0000gn/T/tmpwdzj5o4g/kang',
+  dir='/var/folders/l0/d50zd8812jg94mhtl8t2swfc0000gn/T/tmpujbu3wq5/kang',
   group=cell = CD14+ Monocytes,
   cells=5355, genes=12526,
   hvg=True, pca=False, embeddings=none,
@@ -4009,7 +3981,7 @@ HVG (VST): Total run time -&gt; 14.33ms
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=f06d3f02">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=510e9dec">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4026,7 +3998,7 @@ are comparable.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=87861ad4">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=edc73a6b">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4076,9 +4048,9 @@ wilcox_res.filter(pl.col("gene_id").is_in(hvgs) &amp; (pl.col("fdr") &lt;= 0.05)
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>Loaded in data: 4.39ms
-Finished the ranking across cells: 16.74ms
-Finished DGE calculations: 504.33µs
+<pre>Counted expression per gene: 7.46ms
+Finished the ranking across cells: 8.52ms
+Finished DGE calculations: 621.75µs
 </pre>
 </div>
 </div>
@@ -4092,7 +4064,7 @@ Finished DGE calculations: 504.33µs
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=c36f948f">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=d5a92e9e">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4108,7 +4080,7 @@ name.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=9777a652">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=aad28e2c">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4200,7 +4172,7 @@ pb_res.filter(pl.col("feature_id").is_in(hvgs) &amp; (pl.col("fdr") &lt;= 0.05))
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>Processed group 10 out of 16 (took 367.00µs, completed 62.5%)
+<pre>Processed group 10 out of 16 (took 331.50µs, completed 62.5%)
 </pre>
 </div>
 </div>
@@ -4214,7 +4186,7 @@ pb_res.filter(pl.col("feature_id").is_in(hvgs) &amp; (pl.col("fdr") &lt;= 0.05))
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=e8d232c2">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=f47fb087">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4227,7 +4199,7 @@ separately. The donor is not a term in the design; it is the random effect.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=10f3a59e">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=25a45169">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4275,8 +4247,8 @@ nebula_res</div>
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>  Progress: 100% (500 / 500 genes, 189.62ms)
-NEBULA: fitted 425 of 500 genes in 190.60ms.
+<pre>  Progress: 100% (500 / 500 genes, 176.55ms)
+NEBULA: fitted 425 of 500 genes in 177.63ms.
 </pre>
 </div>
 </div>
@@ -4300,7 +4272,7 @@ NEBULA: fitted 425 of 500 genes in 190.60ms.
 </div>
 </div>
 </div><div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=aad7b86b">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=f0819acf">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4343,14 +4315,14 @@ NEBULA: fitted 425 of 500 genes in 190.60ms.
   white-space: pre-wrap;
 }
 </style>
-<small>shape: (8, 5)</small><table border="1" class="dataframe"><thead><tr><th>gene_id</th><th>log_fc</th><th>z</th><th>p_value</th><th>fdr</th></tr><tr><td>str</td><td>f64</td><td>f64</td><td>f64</td><td>f64</td></tr></thead><tbody><tr><td>"APOBEC3B"</td><td>4.666687</td><td>70.907509</td><td>0.0</td><td>0.0</td></tr><tr><td>"CCL8"</td><td>5.968163</td><td>84.06467</td><td>0.0</td><td>0.0</td></tr><tr><td>"CXCL10"</td><td>5.614731</td><td>108.353326</td><td>0.0</td><td>0.0</td></tr><tr><td>"CTSC"</td><td>2.641504</td><td>46.266847</td><td>0.0</td><td>0.0</td></tr><tr><td>"IL8"</td><td>-2.06757</td><td>-52.809536</td><td>0.0</td><td>0.0</td></tr><tr><td>"CXCL11"</td><td>5.931993</td><td>44.589627</td><td>0.0</td><td>0.0</td></tr><tr><td>"FAM26F"</td><td>3.230249</td><td>54.80334</td><td>0.0</td><td>0.0</td></tr><tr><td>"IL1RN"</td><td>4.216952</td><td>56.464707</td><td>0.0</td><td>0.0</td></tr></tbody></table></div>
+<small>shape: (8, 5)</small><table border="1" class="dataframe"><thead><tr><th>gene_id</th><th>log_fc</th><th>z</th><th>p_value</th><th>fdr</th></tr><tr><td>str</td><td>f64</td><td>f64</td><td>f64</td><td>f64</td></tr></thead><tbody><tr><td>"APOBEC3B"</td><td>4.666687</td><td>70.907516</td><td>0.0</td><td>0.0</td></tr><tr><td>"CCL8"</td><td>5.968163</td><td>84.064635</td><td>0.0</td><td>0.0</td></tr><tr><td>"CXCL10"</td><td>5.614731</td><td>108.353329</td><td>0.0</td><td>0.0</td></tr><tr><td>"CTSC"</td><td>2.641504</td><td>46.266847</td><td>0.0</td><td>0.0</td></tr><tr><td>"IL8"</td><td>-2.06757</td><td>-52.809534</td><td>0.0</td><td>0.0</td></tr><tr><td>"CXCL11"</td><td>5.931993</td><td>44.58963</td><td>0.0</td><td>0.0</td></tr><tr><td>"FAM26F"</td><td>3.230248</td><td>54.803334</td><td>0.0</td><td>0.0</td></tr><tr><td>"IL1RN"</td><td>4.216952</td><td>56.464712</td><td>0.0</td><td>0.0</td></tr></tbody></table></div>
 </div>
 </div>
 </div>
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=ad823c9c">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=712145eb">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4372,7 +4344,7 @@ subset for it is overkill. Same cells, same fit:</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=cfd893f7">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=c40c2f37">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4420,8 +4392,8 @@ assert nebula_res.results.equals(nebula_res_cells.results)</div>
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>  Progress: 100% (500 / 500 genes, 186.90ms)
-NEBULA: fitted 425 of 500 genes in 187.83ms.
+<pre>  Progress: 100% (500 / 500 genes, 177.79ms)
+NEBULA: fitted 425 of 500 genes in 178.67ms.
 </pre>
 </div>
 </div>
@@ -4429,7 +4401,7 @@ NEBULA: fitted 425 of 500 genes in 187.83ms.
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=f2f1bb43">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=4243546c">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4444,7 +4416,7 @@ It defaults to <code>0</code>, which is off and matches the <code>nebula</code> 
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=4ff4217e">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=8902d65e">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4498,8 +4470,8 @@ It defaults to <code>0</code>, which is off and matches the <code>nebula</code> 
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>  Progress: 100% (500 / 500 genes, 161.83ms)
-NEBULA: fitted 359 of 500 genes in 162.62ms.
+<pre>  Progress: 100% (500 / 500 genes, 162.57ms)
+NEBULA: fitted 359 of 500 genes in 163.39ms.
 </pre>
 </div>
 </div>
@@ -4513,7 +4485,7 @@ NEBULA: fitted 359 of 500 genes in 162.62ms.
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=c4c3372e">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=9ecdb3cd">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4528,7 +4500,7 @@ construction.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=fa5efd52">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=5321b918">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4594,7 +4566,7 @@ ctrl.pivot(on="fake", index="ind", values="cell_id", aggregate_function="len").s
 </div>
 </div>
 </div><div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=357c3450">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=5f5301c9">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4638,15 +4610,9 @@ wilcox_null.filter(pl.col("gene_id").is_in(hvgs) &amp; (pl.col("fdr") &lt;= 0.05
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>Loaded in data: 2.71ms
-</pre>
-</div>
-</div>
-<div class="jp-OutputArea-child">
-<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
-<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>Finished the ranking across cells: 7.39ms
-Finished DGE calculations: 483.42µs
+<pre>Counted expression per gene: 3.66ms
+Finished the ranking across cells: 5.84ms
+Finished DGE calculations: 353.33µs
 </pre>
 </div>
 </div>
@@ -4660,7 +4626,7 @@ Finished DGE calculations: 483.42µs
 </div>
 </div>
 </div><div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=3eeca168">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=2ceb944f">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4739,7 +4705,7 @@ pb_null.filter(pl.col("feature_id").is_in(hvgs) &amp; (pl.col("fdr") &lt;= 0.05)
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=855dd1e9">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=c73b2063">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4752,7 +4718,7 @@ restrictions into one grouping column on the parent.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=ec06f26a">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=0c7eccb9">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4836,8 +4802,8 @@ nebula_null.results.filter(pl.col("fdr") &lt;= 0.05).height</div>
 <div class="jp-OutputArea-child">
 <div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
 <div class="jp-RenderedText jp-OutputArea-output" data-mime-type="text/plain" tabindex="0">
-<pre>  Progress: 100% (500 / 500 genes, 107.86ms)
-NEBULA: fitted 415 of 500 genes in 108.73ms.
+<pre>  Progress: 100% (500 / 500 genes, 102.27ms)
+NEBULA: fitted 415 of 500 genes in 103.10ms.
 </pre>
 </div>
 </div>
@@ -4851,7 +4817,7 @@ NEBULA: fitted 415 of 500 genes in 108.73ms.
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=49ceb404">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=ae37cd00">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4874,7 +4840,7 @@ that motivated the model.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=d134e8d4">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=8b4c28a8">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4925,14 +4891,14 @@ that motivated the model.</p>
   white-space: pre-wrap;
 }
 </style>
-<small>shape: (6, 5)</small><table border="1" class="dataframe"><thead><tr><th>gene_id</th><th>subject_overdispersion</th><th>cell_overdispersion</th><th>sigma_at_bound</th><th>convergence</th></tr><tr><td>str</td><td>f64</td><td>f64</td><td>bool</td><td>i32</td></tr></thead><tbody><tr><td>"APOBEC3B"</td><td>1.749769</td><td>0.512098</td><td>false</td><td>1</td></tr><tr><td>"HLA-DRB5"</td><td>1.332351</td><td>0.696977</td><td>false</td><td>1</td></tr><tr><td>"GJB2"</td><td>0.980305</td><td>9.550365</td><td>false</td><td>1</td></tr><tr><td>"TMEM176B"</td><td>0.945358</td><td>1.088119</td><td>false</td><td>1</td></tr><tr><td>"AKR1C1_ENSG00000187134"</td><td>0.93143</td><td>64.414817</td><td>false</td><td>1</td></tr><tr><td>"TMEM176A"</td><td>0.915204</td><td>2.687036</td><td>false</td><td>1</td></tr></tbody></table></div>
+<small>shape: (6, 5)</small><table border="1" class="dataframe"><thead><tr><th>gene_id</th><th>subject_overdispersion</th><th>cell_overdispersion</th><th>sigma_at_bound</th><th>convergence</th></tr><tr><td>str</td><td>f64</td><td>f64</td><td>bool</td><td>i32</td></tr></thead><tbody><tr><td>"APOBEC3B"</td><td>1.749782</td><td>0.512098</td><td>false</td><td>1</td></tr><tr><td>"HLA-DRB5"</td><td>1.332352</td><td>0.696977</td><td>false</td><td>1</td></tr><tr><td>"GJB2"</td><td>0.980309</td><td>9.550344</td><td>false</td><td>1</td></tr><tr><td>"TMEM176B"</td><td>0.945386</td><td>1.088119</td><td>false</td><td>1</td></tr><tr><td>"AKR1C1_ENSG00000187134"</td><td>0.93143</td><td>64.414814</td><td>false</td><td>1</td></tr><tr><td>"TMEM176A"</td><td>0.915213</td><td>2.687033</td><td>false</td><td>1</td></tr></tbody></table></div>
 </div>
 </div>
 </div>
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=bbc57e2b">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=3aa3f4f3">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -4952,7 +4918,7 @@ sweep where most genes show either is telling you something about the design.</p
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=a68baf2d">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=629ae991">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -5006,7 +4972,7 @@ sweep where most genes show either is telling you something about the design.</p
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=290bd02f">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=7cd7814a">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -5020,7 +4986,7 @@ available without refitting.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=a9813cec">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=95b3a113">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -5059,14 +5025,14 @@ available without refitting.</p>
   white-space: pre-wrap;
 }
 </style>
-<small>shape: (4, 3)</small><table border="1" class="dataframe"><thead><tr><th>gene_id</th><th>(Intercept)</th><th>stimstim</th></tr><tr><td>str</td><td>f64</td><td>f64</td></tr></thead><tbody><tr><td>"HBB"</td><td>-7.310557</td><td>0.510598</td></tr><tr><td>"APOBEC3B"</td><td>-8.637594</td><td>4.666687</td></tr><tr><td>"HBA2"</td><td>-8.767422</td><td>0.243379</td></tr><tr><td>"HBA1"</td><td>-9.041931</td><td>0.071339</td></tr></tbody></table></div>
+<small>shape: (4, 3)</small><table border="1" class="dataframe"><thead><tr><th>gene_id</th><th>(Intercept)</th><th>stimstim</th></tr><tr><td>str</td><td>f64</td><td>f64</td></tr></thead><tbody><tr><td>"HBB"</td><td>-7.310557</td><td>0.510598</td></tr><tr><td>"APOBEC3B"</td><td>-8.637601</td><td>4.666687</td></tr><tr><td>"HBA2"</td><td>-8.767422</td><td>0.243379</td></tr><tr><td>"HBA1"</td><td>-9.041931</td><td>0.071339</td></tr></tbody></table></div>
 </div>
 </div>
 </div>
 </div>
 </div>
 </div>
-<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=b376c8a0">
+<div class="jp-Cell jp-MarkdownCell jp-Notebook-cell" id="cell-id=9f995a5c">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
@@ -5103,7 +5069,7 @@ donor structure argument applies, and Milo handles it the same way.</p>
 </div>
 </div>
 <div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs">
-<div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs" id="cell-id=253c4182">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs" id="cell-id=c1c204b1">
 <div class="jp-Cell-inputWrapper" tabindex="0">
 <div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
 </div>
