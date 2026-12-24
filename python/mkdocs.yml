@@ -19,21 +19,20 @@ theme:
     - content.code.copy
     - content.action.edit
     - toc.follow
+  # No `media` keys, so the first entry is the default for every visitor.
   palette:
-    - media: "(prefers-color-scheme: light)"
-      scheme: default
-      primary: custom
-      accent: custom
-      toggle:
-        icon: material/weather-night
-        name: Dark mode
-    - media: "(prefers-color-scheme: dark)"
-      scheme: slate
+    - scheme: slate
       primary: custom
       accent: custom
       toggle:
         icon: material/weather-sunny
         name: Light mode
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
 
 extra_css:
   - https://cdn.jsdelivr.net/gh/bixverse/.github@v1/assets/mkdocs/bixverse.css
@@ -41,6 +40,7 @@ extra_css:
 nav:
   - Home: index.md
   - Quickstart: quickstart.md
+  - Methods: methods.md
   - scVI: scvi.md
   - Vignettes:
       - Getting started:
