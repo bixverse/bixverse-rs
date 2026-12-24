@@ -226,6 +226,101 @@ def test_prep_lm_network_drops_and_warns():
         )
 
 
+def _ols_t(x, y):
+    """t values of an OLS fit with intercept, the independent reference."""
+    x = np.column_stack([np.ones(len(y)), x])
+    beta = np.linalg.lstsq(x, y, rcond=None)[0]
+    resid = y - x @ beta
+    s2 = resid @ resid / (len(y) - x.shape[1])
+    return beta[1:] / np.sqrt(s2 * np.diag(np.linalg.inv(x.T @ x))[1:])
+
+
+def _toy_contrasts():
+    """2 observations x 12 features, a signed 2-source net and its design."""
+    features = [f"g{i}" for i in range(12)]
+    mat = np.random.default_rng(3).normal(size=(2, 12))
+    net = pl.DataFrame(
+        {
+            "source": ["a"] * 4 + ["b"] * 4,
+            "target": ["g0", "g1", "g2", "g3", "g3", "g4", "g5", "g6"],
+            "weight": [1.0, -1.0, 0.5, 2.0, 1.0, 1.0, -0.5, 1.0],
+        }
+    )
+    w = np.zeros((12, 2))
+    for src, tgt, wt in net.iter_rows():
+        w[features.index(tgt), ["a", "b"].index(src)] = wt
+    return mat, features, net, w
+
+
+@pytest.mark.parametrize("method", ["ulm", "mlm"])
+def test_lm_activity_matrix_matches_ols(method):
+    mat, features, net, w = _toy_contrasts()
+    res = pathways.lm_activity_matrix(
+        mat,
+        features,
+        net,
+        obs_names=["x", "y"],
+        lm_params=LmActivityParams(method=method, tmin=2, p_values=True),
+    )
+    assert res is not None
+    assert res.columns == ["obs", "source", "es", "pvals", "fdr"]
+    assert res["obs"].to_list() == ["x", "x", "y", "y"]
+    assert res["source"].to_list() == ["a", "b", "a", "b"]
+    if method == "ulm":
+        ref = [_ols_t(w[:, [j]], row)[0] for row in mat for j in range(2)]
+    else:
+        ref = np.concatenate([_ols_t(w, row) for row in mat])
+    np.testing.assert_allclose(res["es"].to_numpy(), ref, rtol=1e-9)
+    p = res["pvals"].to_numpy().reshape(2, 2)
+    np.testing.assert_allclose(res["fdr"].to_numpy(), lm_padj_per_obs(p).ravel())
+
+
+def test_lm_activity_matrix_vector_and_non_finite_features():
+    mat, features, net, _ = _toy_contrasts()
+    params = LmActivityParams(tmin=2)
+    vec = mat[0].copy()
+    vec[[0, 7]] = [np.nan, np.inf]
+    with pytest.warns(UserWarning, match="Dropping 2 features"):
+        res = pathways.lm_activity_matrix(vec, features, net, lm_params=params)
+    keep = [i for i in range(12) if i not in (0, 7)]
+    ref = pathways.lm_activity_matrix(
+        mat[0, keep], [features[i] for i in keep], net, lm_params=params
+    )
+    assert res is not None and ref is not None
+    assert res.columns == ["obs", "source", "es"]
+    assert res["obs"].to_list() == ["stat", "stat"]
+    np.testing.assert_array_equal(res["es"].to_numpy(), ref["es"].to_numpy())
+
+
+def test_lm_activity_matrix_takes_arrays_and_series_for_names():
+    mat, features, net, _ = _toy_contrasts()
+    params = LmActivityParams(tmin=2)
+    ref = pathways.lm_activity_matrix(mat, features, net, lm_params=params)
+    got = pathways.lm_activity_matrix(
+        np.asfortranarray(mat),
+        np.array(features),
+        net,
+        obs_names=pl.Series(["0", "1"]),
+        lm_params=params,
+    )
+    assert ref is not None and got is not None
+    assert got.equals(ref)
+
+
+def test_lm_activity_matrix_rejects_bad_input():
+    mat, features, net, _ = _toy_contrasts()
+    with pytest.raises(ValueError, match="features"):
+        pathways.lm_activity_matrix(mat, features[:-1], net)
+    with pytest.raises(ValueError, match="duplicated"):
+        pathways.lm_activity_matrix(mat, ["g0", *features[:-1]], net)
+    with pytest.raises(ValueError, match="obs_names"):
+        pathways.lm_activity_matrix(mat, features, net, obs_names=["x"])
+    with pytest.raises(ValueError, match="2-D"):
+        pathways.lm_activity_matrix(mat[None], features, net)
+    with pytest.warns(UserWarning, match="tmin"):
+        assert pathways.lm_activity_matrix(mat, features, net) is None
+
+
 ###########
 # Results #
 ###########

@@ -540,6 +540,7 @@ pub fn nnls_gram<T: BixverseFloat>(
             // Move as far towards the unconstrained solution as non-negativity
             // allows. At least one passive coefficient lands exactly on zero.
             let mut alpha = T::infinity();
+            let mut blocking = None;
             for (i, &p) in passive.iter().enumerate() {
                 if step[i] <= zero {
                     let denom = x[p] - step[i];
@@ -547,16 +548,18 @@ pub fn nnls_gram<T: BixverseFloat>(
                         let ratio = x[p] / denom;
                         if ratio < alpha {
                             alpha = ratio;
+                            blocking = Some(p);
                         }
                     }
                 }
             }
-            if !alpha.is_finite() {
-                break;
-            }
+            let Some(blocking) = blocking else { break };
             for (i, &p) in passive.iter().enumerate() {
                 x[p] = x[p] + alpha * (step[i] - x[p]);
             }
+            // Rounding can leave it just above zero, small enough for the next
+            // ratio to underflow. Every pass must drop a variable.
+            x[blocking] = zero;
 
             kept.clear();
             for &p in &passive {
@@ -1135,6 +1138,33 @@ mod tests {
 
         assert_eq!(got[0], 0.0, "variable 0 should have been dropped: {got:?}");
         assert!((got[1] - 2.25).abs() < 1e-12, "got {got:?}");
+        assert_kkt(xtx.as_ref(), &xty, &got);
+    }
+
+    /// The alpha step leaves variable 3 at a subnormal instead of zero, and its
+    /// next ratio underflows to 0. A regression hangs here.
+    #[test]
+    #[rustfmt::skip]
+    fn test_nnls_gram_drops_a_blocking_variable_left_subnormal() {
+        let xtx = gram_from_rows(
+            &[
+                185.72174418154594, 20.177812173525, 47.34693698425251, 46.06098506344384, 24.83392542264766, 16.32075348596902, 4.855514373205726,
+                20.177812173525, 136.3813262920442, 36.92626724928947, 38.078093421766845, 67.50930732516832, 11.382273371016137, 6.977598782521882,
+                47.34693698425251, 36.92626724928947, 155.42272062373104, 216.56775252921764, 39.95292143820866, 40.126967461858364, 6.827758732920289,
+                46.06098506344384, 38.078093421766845, 216.56775252921764, 390.2320146657914, 42.13025286087983, 67.71772637853842, 10.11345379230688,
+                24.83392542264766, 67.50930732516832, 39.95292143820866, 42.13025286087983, 131.25204553850233, 17.94177127168872, 5.325511006161826,
+                16.32075348596902, 11.382273371016137, 40.126967461858364, 67.71772637853842, 17.94177127168872, 145.423980750864, 4.602788204283708,
+                4.855514373205726, 6.977598782521882, 6.827758732920289, 10.11345379230688, 5.325511006161826, 4.602788204283708, 12.01342528978015,
+            ],
+            7,
+        );
+        let xty = [
+            305.72430079867644, 1366.7863839964714, 2149.311939902719, 2263.5511014436433,
+            889.0595500606612, 1748.657628421947, 96.430455710873,
+        ];
+        let got = nnls_gram(xtx.as_ref(), &xty, None).unwrap();
+
+        assert!(got.iter().all(|v| *v >= 0.0), "got {got:?}");
         assert_kkt(xtx.as_ref(), &xty, &got);
     }
 

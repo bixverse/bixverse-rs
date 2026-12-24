@@ -39,7 +39,7 @@ from bixverse._core.atac_exp import (
     sync_gene_activity_filter,
     write_count_mode,
 )
-from bixverse._core.ingest import _prepare
+from bixverse._core.ingest import _staging
 from bixverse._core.integrate import _labels
 from bixverse._core.multimodal import SingleCellsMultiModal
 from bixverse._core.single_cells import CELLS_BIN, GENES_BIN, SingleCells
@@ -551,7 +551,7 @@ def _finish_atac_root(
     lib_size: np.ndarray,
     nnz: np.ndarray,
     count_mode: CountMode,
-) -> SingleCellsAtac:
+) -> None:
     """obs, var and the count mode of a freshly written ATAC-only store."""
     gene_nnz = _bixverse.gene_nnz(directory / GENES_BIN)
     with db.connect(db.db_path(directory)) as con:
@@ -581,7 +581,6 @@ def _finish_atac_root(
         )
         db.set_to_keep_column(con)
     write_count_mode(directory, count_mode)
-    x = SingleCellsAtac(directory)
     empty = int((np.asarray(lib_size) == 0).sum())
     if empty:
         logger.info(
@@ -589,7 +588,6 @@ def _finish_atac_root(
             "LSI. Filter them (lib_size > 0) unless they are meant to be there.",
             empty,
         )
-    return x
 
 
 @beartype
@@ -606,6 +604,7 @@ def load_atac_fragments(
     min_fragments: int | None = None,
     exclude_chroms: Sequence[str] = MITO_CHROMS,
     max_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = 1,
 ) -> SingleCellsAtac:
     """Load an ATAC-only experiment from a fragment file.
@@ -627,6 +626,8 @@ def load_atac_fragments(
         min_fragments: Call cells with at least this many fragments.
         exclude_chroms: Chromosomes the `min_fragments` count skips.
         max_mem_gb: Memory budget of the feature-major conversion.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` silent, `1` normal, `2` detailed.
 
     Returns:
@@ -635,6 +636,8 @@ def load_atac_fragments(
         `start`, `end`, `no_cells_exp`.
 
     Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
         ValueError: Unless exactly one cell source and exactly one of `peaks`
             and `tile_width` are given, or if no fragment of the cells lies
             on a feature's chromosome.
@@ -644,31 +647,32 @@ def load_atac_fragments(
         fragments, barcodes, cellranger, min_fragments, exclude_chroms
     )
     chrom, start, end, kind = _features(peaks, tile_width, chrom_sizes)
-    path = _prepare(directory)
-    res = _count_store(
-        fragments,
-        path,
-        cells,
-        chrom,
-        np.asarray(start),
-        np.asarray(end),
-        mode,
-        kind,
-        TF_IDF_SCALE,
-        max_mem_gb,
-        verbose,
-    )
-    return _finish_atac_root(
-        path,
-        cells,
-        _region_ids(chrom, start, end),
-        chrom,
-        np.asarray(start),
-        np.asarray(end),
-        res["lib_size"],
-        res["nnz"],
-        mode,
-    )
+    with _staging(directory, overwrite=overwrite) as stage:
+        res = _count_store(
+            fragments,
+            stage,
+            cells,
+            chrom,
+            np.asarray(start),
+            np.asarray(end),
+            mode,
+            kind,
+            TF_IDF_SCALE,
+            max_mem_gb,
+            verbose,
+        )
+        _finish_atac_root(
+            stage,
+            cells,
+            _region_ids(chrom, start, end),
+            chrom,
+            np.asarray(start),
+            np.asarray(end),
+            res["lib_size"],
+            res["nnz"],
+            mode,
+        )
+    return SingleCellsAtac(directory)
 
 
 @beartype
@@ -678,6 +682,7 @@ def load_atac_tenx(
     *,
     barcodes: Sequence[str] | np.ndarray | None = None,
     max_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = 1,
 ) -> SingleCellsAtac:
     """Load an ATAC-only experiment from a 10x peak matrix h5.
@@ -688,6 +693,8 @@ def load_atac_tenx(
             Cell Ranger ARC h5 (its `Peaks` rows).
         barcodes: Cells to load; `None` for every barcode of the h5.
         max_mem_gb: Memory budget of the feature-major conversion.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` silent, `1` normal, `2` detailed.
 
     Returns:
@@ -695,6 +702,8 @@ def load_atac_tenx(
         are insertions.
 
     Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
         ValueError: If a requested barcode is not in the h5.
     """
     h5 = Path(h5_path).expanduser()
@@ -703,21 +712,22 @@ def load_atac_tenx(
         if barcodes is None
         else [str(b) for b in barcodes]
     )
-    path = _prepare(directory)
-    res = _bixverse.atac_tenx_peaks_to_store(
-        h5, path / CELLS_BIN, path / GENES_BIN, cells, max_mem_gb, verbose
-    )
-    return _finish_atac_root(
-        path,
-        cells,
-        list(res["name"]),
-        list(res["chrom"]),
-        np.asarray(res["start"]),
-        np.asarray(res["end"]),
-        np.asarray(res["lib_size"]),
-        np.asarray(res["nnz"]),
-        "insertion",
-    )
+    with _staging(directory, overwrite=overwrite) as stage:
+        res = _bixverse.atac_tenx_peaks_to_store(
+            h5, stage / CELLS_BIN, stage / GENES_BIN, cells, max_mem_gb, verbose
+        )
+        _finish_atac_root(
+            stage,
+            cells,
+            list(res["name"]),
+            list(res["chrom"]),
+            np.asarray(res["start"]),
+            np.asarray(res["end"]),
+            np.asarray(res["lib_size"]),
+            np.asarray(res["nnz"]),
+            "insertion",
+        )
+    return SingleCellsAtac(directory)
 
 
 @beartype

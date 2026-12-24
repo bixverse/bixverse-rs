@@ -118,8 +118,8 @@ class LmActivityRes:
     Attributes:
         es: The activity scores.
         pvals: Two-sided p-values.
-        fdr: Benjamini-Hochberg adjusted per cell across the sources, as
-            decoupler does.
+        fdr: Benjamini-Hochberg adjusted per cell across the sources.
+            decoupler does so for ULM only and leaves its MLM p-values raw.
     """
 
     es: ScMatrixRes
@@ -1083,6 +1083,88 @@ def lm_activity(
         pvals=_matrix_res(sc, res["p_values"], names),
         fdr=_matrix_res(sc, lm_padj_per_obs(res["p_values"]), names),
     )
+
+
+@beartype
+def lm_activity_matrix(
+    mat: np.ndarray,
+    features: Sequence[str] | np.ndarray | pl.Series,
+    net: pl.DataFrame,
+    *,
+    obs_names: Sequence[str] | np.ndarray | pl.Series | None = None,
+    lm_params: LmActivityParams | None = None,
+) -> pl.DataFrame | None:
+    """ULM / MLM activity scores of a matrix or a named statistic vector.
+
+    For pseudobulk profiles or signed DE statistics (NEBULA's `z`, a t value)
+    that do not live in a store. Each row of `mat` is fitted on its own, as
+    `lm_activity` does per cell.
+
+    Args:
+        mat: `(n_obs, n_features)`, or a vector for a single observation.
+            Features with a non-finite value in any row are dropped with a
+            warning.
+        features: The gene id of each column.
+        net: `source`, `target` and optionally `weight`, see
+            `prep_lm_network`.
+        obs_names: One name per row. `None` numbers the rows, or names a
+            vector `"stat"`.
+        lm_params: The parameters. `None` uses the defaults.
+
+    Returns:
+        One row per observation and source: `obs`, `source`, `es` and, with
+        `p_values`, `pvals` and `fdr` (Benjamini-Hochberg per observation
+        across the sources). `None` with a warning if no source keeps `tmin`
+        targets. Observations keep their order, sources come in sorted order.
+
+    Raises:
+        ValueError: If the shapes do not match or a feature is duplicated.
+
+    Examples:
+        >>> de = bv.de.nebula(sc, "sample_id", "~ condition").results
+        >>> res = bv.pathways.lm_activity_matrix(de["z"].to_numpy(), de["gene_id"], net)
+    """
+    mat = np.asarray(mat, dtype=np.float64)
+    is_vector = mat.ndim == 1
+    mat = np.atleast_2d(mat)
+    features = [str(f) for f in features]
+    if mat.ndim != 2 or mat.shape[1] != len(features):
+        raise ValueError(
+            "mat must be a vector or a 2-D (n_obs, n_features) matrix with one "
+            f"column per entry of features ({len(features)}), got {mat.shape}."
+        )
+    if len(set(features)) != len(features):
+        raise ValueError("features has duplicated ids.")
+    if obs_names is None:
+        obs = ["stat"] if is_vector else [str(i) for i in range(mat.shape[0])]
+    else:
+        obs = [str(o) for o in obs_names]
+    if len(obs) != mat.shape[0]:
+        raise ValueError(f"obs_names needs {mat.shape[0]} entries, got {len(obs)}.")
+    finite = np.isfinite(mat).all(axis=0)
+    if not finite.all():
+        warnings.warn(
+            f"Dropping {int((~finite).sum())} features with non-finite values.",
+            stacklevel=3,
+        )
+        mat = mat[:, finite]
+        features = [f for f, ok in zip(features, finite, strict=True) if ok]
+    params = lm_params or LmActivityParams()
+    gs = prep_lm_network(net, features, params.tmin)
+    if gs is None:
+        return None
+    res = _bixverse.lm_activity_mat(
+        np.ascontiguousarray(mat), list(gs.values()), to_rust(params)
+    )
+    out = {
+        "obs": np.repeat(obs, len(gs)),
+        "source": list(gs) * len(obs),
+        "es": res["es"].ravel(),
+    }
+    if res["p_values"] is not None:
+        out["pvals"] = res["p_values"].ravel()
+        out["fdr"] = lm_padj_per_obs(res["p_values"]).ravel()
+    return pl.DataFrame(out)
 
 
 ###########

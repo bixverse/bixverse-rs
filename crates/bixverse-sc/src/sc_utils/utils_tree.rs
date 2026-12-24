@@ -8,6 +8,7 @@
 use faer::MatRef;
 use rand::RngExt;
 use rand::rngs::SmallRng;
+use std::sync::OnceLock;
 
 use crate::prelude::*;
 
@@ -36,6 +37,18 @@ pub struct QuantisedStore {
     pub feature_min: Vec<f32>,
     /// Per-feature range (`max - min`) prior to quantisation.
     pub feature_range: Vec<f32>,
+    /// Non-zero cells of every feature, built on first use.
+    non_zero: OnceLock<NonZeroBins>,
+}
+
+/// The non-zero entries of a [`QuantisedStore`], feature by feature.
+struct NonZeroBins {
+    /// Start of each feature in `cells` and `bins`.
+    offsets: Vec<usize>,
+    /// Cells with a non-zero bin, ascending within a feature.
+    cells: Vec<u32>,
+    /// Their bins.
+    bins: Vec<u8>,
 }
 
 impl QuantisedStore {
@@ -102,6 +115,7 @@ impl QuantisedStore {
             n_features,
             feature_min: mins,
             feature_range: ranges,
+            non_zero: OnceLock::new(),
         })
     }
 
@@ -161,6 +175,7 @@ impl QuantisedStore {
             n_features,
             feature_min: mins,
             feature_range: ranges,
+            non_zero: OnceLock::new(),
         }
     }
 
@@ -238,6 +253,7 @@ impl QuantisedStore {
             n_features,
             feature_min: mins,
             feature_range: ranges,
+            non_zero: OnceLock::new(),
         }
     }
 
@@ -264,6 +280,7 @@ impl QuantisedStore {
             n_features,
             feature_min: vec![0.0; n_features],
             feature_range: vec![0.0; n_features],
+            non_zero: OnceLock::new(),
         }
     }
 
@@ -280,6 +297,44 @@ impl QuantisedStore {
     pub fn get_col(&self, feature: usize) -> &[u8] {
         let start = feature * self.n_samples;
         &self.data[start..start + self.n_samples]
+    }
+
+    /// Return the non-zero entries of a feature column.
+    ///
+    /// The first call builds the lists for every feature.
+    ///
+    /// ### Params
+    ///
+    /// * `feature` - Feature (column) index.
+    ///
+    /// ### Returns
+    ///
+    /// The cells with a non-zero bin, ascending, and their bins.
+    #[inline]
+    pub fn non_zero(&self, feature: usize) -> (&[u32], &[u8]) {
+        let nz = self.non_zero.get_or_init(|| {
+            let mut offsets = Vec::with_capacity(self.n_features + 1);
+            offsets.push(0);
+            let n_entries = self.data.iter().filter(|&&b| b != 0).count();
+            let mut cells = Vec::with_capacity(n_entries);
+            let mut bins = Vec::with_capacity(n_entries);
+            for f in 0..self.n_features {
+                for (cell, &bin) in self.get_col(f).iter().enumerate() {
+                    if bin != 0 {
+                        cells.push(cell as u32);
+                        bins.push(bin);
+                    }
+                }
+                offsets.push(cells.len());
+            }
+            NonZeroBins {
+                offsets,
+                cells,
+                bins,
+            }
+        });
+        let range = nz.offsets[feature]..nz.offsets[feature + 1];
+        (&nz.cells[range.clone()], &nz.bins[range])
     }
 }
 
@@ -309,6 +364,22 @@ pub fn node_variance(sum: f32, sum_sq: f32, n: usize) -> f32 {
     }
     let nf = n as f32;
     f32::max(0.0, sum_sq / nf - (sum / nf) * (sum / nf))
+}
+
+/// Sum and sum of squares of a slice.
+///
+/// ### Params
+///
+/// * `values` - The values.
+///
+/// ### Returns
+///
+/// `(sum, sum of squares)`, accumulated in `f64`.
+pub fn sum_and_squares(values: &[f32]) -> (f32, f32) {
+    let (sum, sum_sq) = values.iter().fold((0.0f64, 0.0f64), |(s, q), &v| {
+        (s + v as f64, q + v as f64 * v as f64)
+    });
+    (sum as f32, sum_sq as f32)
 }
 
 /// Split eligible sample indices into a training set and an
@@ -362,6 +433,86 @@ pub fn init_and_split(buf: &mut [u32], n: usize, n_train: usize, rng: &mut Small
         buf[i] = i as u32;
     }
     train_oob_split(&mut buf[..n], n_train, rng)
+}
+
+/// Draws the cells of one tree, in ascending order.
+///
+/// Ascending indices keep every later gather over cells a forward walk through
+/// memory, and a stable partition preserves them down the tree.
+pub struct SampleSplitter {
+    /// Permutation buffer of the draw.
+    perm: Vec<u32>,
+    /// Marks the drawn cells.
+    drawn: Vec<bool>,
+    /// Training cells of the current tree.
+    pub train: Vec<u32>,
+    /// Remaining cells of the current tree.
+    pub oob: Vec<u32>,
+}
+
+impl SampleSplitter {
+    /// Allocate for `n_samples` cells.
+    ///
+    /// ### Params
+    ///
+    /// * `n_samples` - Number of cells to draw from.
+    ///
+    /// ### Returns
+    ///
+    /// Initialised self, with nothing drawn yet.
+    pub fn new(n_samples: usize) -> Self {
+        Self {
+            perm: vec![0; n_samples],
+            drawn: vec![false; n_samples],
+            train: Vec::with_capacity(n_samples),
+            oob: Vec::with_capacity(n_samples),
+        }
+    }
+
+    /// Split the cells into `n_train` training cells and the rest, without
+    /// replacement. Only the smaller part is drawn.
+    ///
+    /// ### Params
+    ///
+    /// * `n_train` - Training cells, clamped to the number of cells.
+    /// * `rng` - Random number generator.
+    pub fn split(&mut self, n_train: usize, rng: &mut SmallRng) {
+        let n = self.perm.len();
+        let n_train = n_train.min(n);
+        let draw_train = n_train <= n - n_train;
+        let n_draw = n_train.min(n - n_train);
+
+        init_and_split(&mut self.perm, n, n_draw, rng);
+        self.drawn.fill(false);
+        for &s in &self.perm[..n_draw] {
+            self.drawn[s as usize] = true;
+        }
+
+        self.train.clear();
+        self.oob.clear();
+        for (s, &drawn) in self.drawn.iter().enumerate() {
+            if drawn == draw_train {
+                self.train.push(s as u32);
+            } else {
+                self.oob.push(s as u32);
+            }
+        }
+    }
+
+    /// Draw `n_train` training cells with replacement; `oob` is left empty.
+    ///
+    /// ### Params
+    ///
+    /// * `n_train` - Number of draws.
+    /// * `rng` - Random number generator.
+    pub fn bootstrap(&mut self, n_train: usize, rng: &mut SmallRng) {
+        let n = self.perm.len() as u32;
+        self.train.clear();
+        self.oob.clear();
+        self.train
+            .extend((0..n_train).map(|_| rng.random_range(0..n)));
+        self.train.sort_unstable();
+    }
 }
 
 /// Reusable scratch buffers for partitioning samples around a split.
@@ -607,362 +758,6 @@ pub fn resolve_n_features_split(configured: usize, n_features: usize) -> usize {
     }
 }
 
-////////////////////
-// GBM split info //
-////////////////////
-
-/// Information about a split found in a node's histograms.
-///
-/// Captures everything needed to partition samples and propagate
-/// sufficient statistics to child nodes.
-#[derive(Clone, Debug)]
-pub struct GbmSplitInfo {
-    /// Feature index of the best split.
-    pub feature: usize,
-    /// Bin threshold; samples with `bin <= threshold` go left.
-    pub threshold: u8,
-    /// Weighted variance reduction score.
-    pub score: f32,
-    /// Number of training samples in the left child.
-    pub n_left: u32,
-    /// Sum of residuals in the left child.
-    pub y_sum_left: f32,
-    /// Sum of squared residuals in the left child.
-    pub y_sum_sq_left: f32,
-}
-
-/////////////////////////////////////
-// Node histograms (single target) //
-/////////////////////////////////////
-
-/// Full-feature bin histograms for a single GBM tree node.
-///
-/// Stores per-bin sample counts, residual sums, and residual
-/// sum-of-squares for every feature simultaneously. This enables
-/// the histogram subtraction trick: build the smaller child from
-/// scratch, derive the larger as `parent - smaller` in
-/// O(n_features * 256).
-///
-/// All arrays use layout `[feature * 256 + bin]`.
-pub struct NodeHistograms {
-    /// Per-bin sample counts.
-    pub counts: Vec<u32>,
-    /// Per-bin residual sums.
-    pub y_sums: Vec<f32>,
-    /// Per-bin residual sum-of-squares.
-    pub y_sum_sqs: Vec<f32>,
-    /// Number of features.
-    pub n_features: usize,
-}
-
-impl NodeHistograms {
-    /// Allocate zeroed histograms for the given number of features.
-    ///
-    /// ### Params
-    ///
-    /// * `n_features` - Number of features.
-    ///
-    /// ### Returns
-    ///
-    /// A `NodeHistograms` with all bins set to zero.
-    pub fn new(n_features: usize) -> Self {
-        let n = n_features * 256;
-        Self {
-            counts: vec![0u32; n],
-            y_sums: vec![0.0f32; n],
-            y_sum_sqs: vec![0.0f32; n],
-            n_features,
-        }
-    }
-
-    /// Zero all bins across all features.
-    pub fn reset(&mut self) {
-        let n = self.n_features * 256;
-        self.counts[..n].fill(0);
-        self.y_sums[..n].fill(0.0);
-        self.y_sum_sqs[..n].fill(0.0);
-    }
-
-    /// Build histograms from a set of sample indices.
-    ///
-    /// Iterates feature-major for cache-friendly access to the
-    /// quantised feature columns. The per-feature histogram (256
-    /// bins * 12 bytes) fits comfortably in L1.
-    ///
-    /// ### Params
-    ///
-    /// * `x` - Quantised feature store.
-    /// * `samples` - Indices of the samples to include.
-    /// * `residuals` - Dense residual (or target) array indexed by
-    ///   cell id.
-    pub fn build_from_samples(&mut self, x: &QuantisedStore, samples: &[u32], residuals: &[f32]) {
-        let n = self.n_features * 256;
-        self.counts[..n].fill(0);
-        self.y_sums[..n].fill(0.0);
-        self.y_sum_sqs[..n].fill(0.0);
-
-        for f in 0..self.n_features {
-            let col = x.get_col(f);
-            let base = f * 256;
-            for &s in samples {
-                let bin = col[s as usize] as usize;
-                let idx = base + bin;
-                self.counts[idx] += 1;
-                let r = residuals[s as usize];
-                self.y_sums[idx] += r;
-                self.y_sum_sqs[idx] += r * r;
-            }
-        }
-    }
-
-    /// Find the best split across all (or a random subset of)
-    /// features.
-    ///
-    /// For each candidate feature, computes prefix sums over the 256 bins and
-    /// evaluates every valid threshold. Returns `None` if no improving split
-    /// exists.
-    ///
-    /// ### Params
-    ///
-    /// * `total_sum` - Sum of residuals in this node.
-    /// * `total_sum_sq` - Sum of squared residuals in this node.
-    /// * `n_samples` - Number of training samples in this node.
-    /// * `min_samples_leaf` - Minimum samples per child.
-    /// * `n_features_split` - Features to evaluate; `0` means all.
-    /// * `feat_buf` - Scratch buffer for feature permutation
-    ///   (length >= `n_features`).
-    /// * `rng` - RNG for feature subsampling.
-    ///
-    /// ### Returns
-    ///
-    /// `Some(GbmSplitInfo)` if an improving split was found, `None`
-    /// otherwise.
-    #[allow(clippy::too_many_arguments)]
-    pub fn find_best_split(
-        &self,
-        total_sum: f32,
-        total_sum_sq: f32,
-        n_samples: u32,
-        min_samples_leaf: u32,
-        n_features_split: usize,
-        feat_buf: &mut [usize],
-        rng: &mut SmallRng,
-    ) -> Option<GbmSplitInfo> {
-        let n_features = self.n_features;
-        let k_feats = if n_features_split == 0 || n_features_split >= n_features {
-            n_features
-        } else {
-            n_features_split
-        };
-
-        sample_features(feat_buf, n_features, k_feats, rng);
-
-        let parent_var = node_variance(total_sum, total_sum_sq, n_samples as usize);
-        if parent_var < 1e-10 {
-            return None;
-        }
-
-        let nf = n_samples as f32;
-        let mut best = GbmSplitInfo {
-            feature: usize::MAX,
-            threshold: 0,
-            score: 0.0,
-            n_left: 0,
-            y_sum_left: 0.0,
-            y_sum_sq_left: 0.0,
-        };
-
-        for fi in 0..k_feats {
-            let feat = feat_buf[fi];
-            let base = feat * 256;
-
-            let mut cum_count = 0u32;
-            let mut cum_sum = 0.0f32;
-            let mut cum_sum_sq = 0.0f32;
-
-            for bin in 0..255usize {
-                cum_count += self.counts[base + bin];
-                cum_sum += self.y_sums[base + bin];
-                cum_sum_sq += self.y_sum_sqs[base + bin];
-
-                let nl = cum_count;
-                let nr = n_samples - nl;
-                if nl < min_samples_leaf || nr < min_samples_leaf {
-                    continue;
-                }
-
-                let nlf = nl as f32;
-                let nrf = nr as f32;
-                let mean_l = cum_sum / nlf;
-                let var_l = f32::max(0.0, cum_sum_sq / nlf - mean_l * mean_l);
-                let sum_r = total_sum - cum_sum;
-                let sum_sq_r = total_sum_sq - cum_sum_sq;
-                let mean_r = sum_r / nrf;
-                let var_r = f32::max(0.0, sum_sq_r / nrf - mean_r * mean_r);
-
-                let score = parent_var - (nlf / nf) * var_l - (nrf / nf) * var_r;
-                if score > best.score {
-                    best.score = score;
-                    best.feature = feat;
-                    best.threshold = bin as u8;
-                    best.n_left = nl;
-                    best.y_sum_left = cum_sum;
-                    best.y_sum_sq_left = cum_sum_sq;
-                }
-            }
-        }
-
-        if best.feature == usize::MAX {
-            None
-        } else {
-            Some(best)
-        }
-    }
-}
-
-////////////////////
-// Histogram pool //
-////////////////////
-
-/// Pre-allocated pool of `NodeHistograms` with acquire/release
-/// semantics.
-///
-/// Avoids repeated heap allocation during tree building. The pool
-/// should be sized for the maximum recursion depth at construction
-/// time (typically `2 * max_depth + 3`).
-pub struct HistogramPool {
-    /// The histogram storage. Indexed by pool slot.
-    pub histograms: Vec<NodeHistograms>,
-    /// Stack of free slot indices.
-    free: Vec<usize>,
-}
-
-impl HistogramPool {
-    /// Create a pool with `capacity` histograms, each sized for
-    /// `n_features` features.
-    ///
-    /// ### Params
-    ///
-    /// * `capacity` - Number of histogram slots to pre-allocate.
-    /// * `n_features` - Number of features per histogram.
-    ///
-    /// ### Returns
-    ///
-    /// A fully initialised `HistogramPool`.
-    pub fn new(capacity: usize, n_features: usize) -> Self {
-        let histograms = (0..capacity)
-            .map(|_| NodeHistograms::new(n_features))
-            .collect();
-        let free = (0..capacity).rev().collect();
-        Self { histograms, free }
-    }
-
-    /// Acquire a histogram slot from the pool.
-    ///
-    /// ### Returns
-    ///
-    /// Index into `self.histograms` for the acquired slot.
-    ///
-    /// ### Panics
-    ///
-    /// Panics if the pool is exhausted.
-    pub fn acquire(&mut self) -> usize {
-        self.free.pop().expect("histogram pool exhausted")
-    }
-
-    /// Return a histogram slot to the pool.
-    ///
-    /// ### Params
-    ///
-    /// * `idx` - Slot index to release.
-    pub fn release(&mut self, idx: usize) {
-        self.free.push(idx);
-    }
-
-    /// Compute `out = parent - child` element-wise for all bins.
-    ///
-    /// This is the histogram subtraction trick: after building the
-    /// smaller child's histogram from scratch, the larger child's
-    /// histogram is derived in O(n_features * 256) without scanning
-    /// the larger child's samples.
-    ///
-    /// ### Params
-    ///
-    /// * `parent` - Slot index of the parent node histogram.
-    /// * `child` - Slot index of the smaller child histogram.
-    /// * `out` - Slot index to write the result into.
-    ///
-    /// ### Panics
-    ///
-    /// Debug-asserts that all three indices are distinct.
-    pub fn subtract(&mut self, parent: usize, child: usize, out: usize) {
-        debug_assert_ne!(parent, out);
-        debug_assert_ne!(child, out);
-        let n = self.histograms[0].n_features * 256;
-        // take `out` so it can be written while `parent` and `child` are read
-        let mut out_h = std::mem::replace(&mut self.histograms[out], NodeHistograms::new(0));
-        let (p, c) = (&self.histograms[parent], &self.histograms[child]);
-        for ((o, a), b) in out_h.counts[..n]
-            .iter_mut()
-            .zip(&p.counts[..n])
-            .zip(&c.counts[..n])
-        {
-            *o = a - b;
-        }
-        for ((o, a), b) in out_h.y_sums[..n]
-            .iter_mut()
-            .zip(&p.y_sums[..n])
-            .zip(&c.y_sums[..n])
-        {
-            *o = a - b;
-        }
-        for ((o, a), b) in out_h.y_sum_sqs[..n]
-            .iter_mut()
-            .zip(&p.y_sum_sqs[..n])
-            .zip(&c.y_sum_sqs[..n])
-        {
-            *o = a - b;
-        }
-        self.histograms[out] = out_h;
-    }
-}
-
-/////////////////
-// GBM scratch //
-/////////////////
-
-/// Reusable scratch buffers for GBM tree building.
-///
-/// Combines the feature permutation buffer with partition scratch
-/// space. Allocated once per tree and reused across all nodes.
-pub struct GbmScratch {
-    /// Feature permutation buffer for partial Fisher-Yates.
-    pub feat_buf: Vec<usize>,
-    /// Partition buffers for train and OOB sample sets.
-    pub partitions: PartitionBuffers,
-}
-
-impl GbmScratch {
-    /// Allocate scratch buffers.
-    ///
-    /// ### Params
-    ///
-    /// * `n_features` - Number of features (determines `feat_buf`
-    ///   length).
-    /// * `n_samples` - Maximum number of samples (determines
-    ///   partition buffer lengths).
-    ///
-    /// ### Returns
-    ///
-    /// An initialised `GbmScratch`.
-    pub fn new(n_features: usize, n_samples: usize) -> Self {
-        Self {
-            feat_buf: (0..n_features).collect(),
-            partitions: PartitionBuffers::new(n_samples),
-        }
-    }
-}
-
 //////////////////////
 // Leaf application //
 // (regression GBM) //
@@ -1036,4 +831,38 @@ pub fn apply_regression_leaf(
 #[inline]
 pub fn tree_seed(base_seed: usize, tree_idx: usize) -> u64 {
     base_seed.wrapping_add(tree_idx.wrapping_mul(6_364_136_223_846_793_005)) as u64
+}
+
+///////////
+// Tests //
+///////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    /// Train and out-of-bag cells partition the input, in order, whichever of
+    /// the two is drawn.
+    #[test]
+    fn sample_splitter_partitions_the_cells() {
+        let mut sampler = SampleSplitter::new(50);
+        for n_train in [0, 10, 25, 45, 50, 80] {
+            sampler.split(n_train, &mut SmallRng::seed_from_u64(1));
+            assert_eq!(sampler.train.len(), n_train.min(50));
+            assert!(sampler.train.is_sorted() && sampler.oob.is_sorted());
+            let mut all = [sampler.train.clone(), sampler.oob.clone()].concat();
+            all.sort_unstable();
+            assert_eq!(all, (0..50).collect::<Vec<u32>>());
+        }
+    }
+
+    /// The non-zero lists hold exactly the non-zero bins of each column.
+    #[test]
+    fn non_zero_lists_match_the_columns() {
+        let store = QuantisedStore::from_raw(vec![0, 3, 0, 7, 0, 0, 0, 0, 1, 0, 0, 9], 4, 3);
+        assert_eq!(store.non_zero(0), (&[1, 3][..], &[3, 7][..]));
+        assert_eq!(store.non_zero(1), (&[][..], &[][..]));
+        assert_eq!(store.non_zero(2), (&[0, 3][..], &[1, 9][..]));
+    }
 }

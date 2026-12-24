@@ -17,6 +17,7 @@ import hashlib
 import uuid
 import warnings
 import weakref
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, no_type_check
@@ -99,9 +100,16 @@ def _lookup(ids: np.ndarray, wanted: Sequence[str], what: str) -> np.ndarray:
     Unmatched ids warn and are dropped.
 
     Raises:
-        ValueError: If nothing matched.
+        ValueError: If nothing matched, or a wanted id occurs more than once.
     """
     pos = {v: i for i, v in enumerate(ids)}
+    if len(pos) < len(ids):
+        counts = Counter(ids)
+        for w in wanted:
+            if counts[w] > 1:
+                raise ValueError(
+                    f"{what}_id '{w}' is ambiguous: it occurs {counts[w]} times."
+                )
     found = [pos.get(w) for w in wanted]
     n_missing = sum(f is None for f in found)
     if n_missing:

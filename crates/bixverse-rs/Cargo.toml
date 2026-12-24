@@ -151,6 +151,11 @@ harness = false
 required-features = ["single-cell"]
 
 [[bench]]
+name = "scenic_cpu_bench"
+harness = false
+required-features = ["single-cell"]
+
+[[bench]]
 name = "pca_input_bench"
 harness = false
 required-features = ["single-cell"]

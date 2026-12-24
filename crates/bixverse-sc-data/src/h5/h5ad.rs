@@ -14,6 +14,7 @@ use thousands::Separable;
 
 use crate::h5::ann_store::{AnnFile, NodeKind};
 use crate::h5::filters::{check_h5_filters, check_h5ad_filters};
+use crate::h5::scan::get_h5ad_slot_dimensions;
 use crate::h5::{H5_GENE_CHUNK, H5_SCAN_CHUNK, H5_SLICE_SIZE};
 use crate::prelude::*;
 use crate::store::chunk::{dense_index_map, remap};
@@ -165,6 +166,19 @@ impl RawDataSlot {
         }
     }
 
+    /// Returns the dataframe group naming the slot's genes
+    ///
+    /// ### Returns
+    ///
+    /// `"raw/var"` for `raw.X`, which keeps its own genes, else `"var"`
+    #[inline]
+    pub fn get_var_group(&self) -> &str {
+        match self {
+            RawDataSlot::RawX => "raw/var",
+            RawDataSlot::DataX | RawDataSlot::LayerCounts => "var",
+        }
+    }
+
     /// Get the dense path
     ///
     /// ### Returns
@@ -246,6 +260,28 @@ where
     }
 }
 
+/// One stored value as a raw count.
+///
+/// The up-front raw checks only sample, so every value that is loaded goes
+/// through here.
+///
+/// ### Params
+///
+/// * `x` - The stored value
+///
+/// ### Returns
+///
+/// The count, or [`ScDataErrors::NotRawCounts`] for a fractional, negative,
+/// non-finite or too large value.
+#[inline]
+pub(crate) fn raw_count(x: f32) -> Result<u32, ScDataErrors> {
+    if x >= 0.0 && x < u32::MAX as f32 && x.fract() == 0.0 {
+        Ok(x as u32)
+    } else {
+        Err(ScDataErrors::NotRawCounts)
+    }
+}
+
 /// Check raw data in h5ad
 ///
 /// ### Params
@@ -319,14 +355,17 @@ pub fn check_h5ad_dense_is_raw(
     check_is_raw(&nonzeros[..n], Some(n))
 }
 
-/// Refuse an h5ad whose count datasets use an HDF5 filter this build cannot
-/// decode. Zarr reports a missing codec itself on the first read.
+/// Refuse a layout or gene count that is not the slot's own (they were read
+/// from `X` and `var` before, which mislabels `raw.X`), and an h5ad whose count
+/// datasets use an HDF5 filter this build cannot decode. Zarr reports a missing
+/// codec itself on the first read.
 ///
 /// ### Params
 ///
 /// * `path` - The h5ad file or Zarr store
 /// * `raw_slot` - Where the counts are
-/// * `format` - How `X` is stored
+/// * `format` - How the slot is stored
+/// * `no_genes` - Genes the caller expects in the slot
 ///
 /// ### Returns
 ///
@@ -335,8 +374,24 @@ pub(crate) fn check_ann_filters(
     path: &Path,
     raw_slot: &RawDataSlot,
     format: &H5ADFormat,
+    no_genes: usize,
 ) -> Result<(), ScDataErrors> {
-    match AnnFile::open(path)?.h5() {
+    let file = AnnFile::open(path)?;
+    // a file of bare counts has no gene frame to compare with
+    if file.node(raw_slot.get_var_group()).is_some() {
+        let dims = get_h5ad_slot_dimensions(path, raw_slot)?;
+        if dims.format != *format || dims.n_var != no_genes {
+            return Err(ScDataErrors::UnsupportedH5adFormat(format!(
+                "/{} is {} with {} genes, but {} with {no_genes} genes was asked for; \
+                 read the dimensions of that slot",
+                raw_slot.get_dense_path(),
+                dims.format.as_str(),
+                dims.n_var,
+                format.as_str(),
+            )));
+        }
+    }
+    match file.h5() {
         Some(file) => check_h5ad_filters(file, raw_slot, format),
         None => Ok(()),
     }
@@ -368,7 +423,7 @@ fn h5ad_quality(
 ) -> Result<(H5ADFormat, CellOnFileQuality), ScDataErrors> {
     let format = parse_h5ad_format(h5ad_format)
         .ok_or_else(|| ScDataErrors::UnsupportedH5adFormat(h5ad_format.to_string()))?;
-    check_ann_filters(h5_path, raw_slot, &format)?;
+    check_ann_filters(h5_path, raw_slot, &format, shape.1)?;
     let quality = match format {
         H5ADFormat::Csr => parse_h5_csr_quality(h5_path, shape, raw_slot, cell_quality, verbose)?,
         H5ADFormat::Csc => parse_h5_csc_quality(h5_path, shape, raw_slot, cell_quality, verbose)?,
@@ -564,7 +619,7 @@ pub fn stream_h5_counts<P: AsRef<Path>>(
     let format = parse_h5ad_format(h5ad_format)
         .ok_or_else(|| ScDataErrors::UnsupportedH5adFormat(h5ad_format.to_string()))?;
     if matches!(format, H5ADFormat::Csr) {
-        check_ann_filters(h5_path.as_ref(), &raw_slot, &format)?;
+        check_ann_filters(h5_path.as_ref(), &raw_slot, &format, no_genes)?;
         if verbose {
             println!("Reading CSR h5ad: gene pass, then QC while writing the cells...");
         }
@@ -927,7 +982,7 @@ pub fn read_h5ad_x_data_csc<P: AsRef<Path>>(
                 let old_cell_idx = chunk_indices[local_idx] as usize;
 
                 if let Some(new_cell_idx) = remap(&cell_map, old_cell_idx) {
-                    new_data.push(chunk_data[local_idx] as u32);
+                    new_data.push(raw_count(chunk_data[local_idx])?);
                     new_indices.push(new_cell_idx as usize);
                 }
             }
@@ -1052,7 +1107,7 @@ pub fn write_h5_csc_to_csr_streaming<P: AsRef<Path>>(
                         .filter(|c| (c0..c1).contains(c))
                     {
                         let slot = &mut cursor[new_cell - c0];
-                        entries[*slot] = (new_gene_idx, chunk_data[local_idx] as u32);
+                        entries[*slot] = (new_gene_idx, raw_count(chunk_data[local_idx])?);
                         *slot += 1;
                     }
                 }
@@ -1500,7 +1555,7 @@ pub fn read_h5ad_x_data_csr<P: AsRef<Path>>(
                 let old_gene_idx = chunk_indices[local_idx] as usize;
 
                 if let Some(new_gene_idx) = remap(&gene_map, old_gene_idx) {
-                    cell_data.push((new_gene_idx as usize, chunk_data[local_idx] as u32));
+                    cell_data.push((new_gene_idx as usize, raw_count(chunk_data[local_idx])?));
                 }
             }
 
@@ -1690,7 +1745,7 @@ pub(crate) fn write_h5_cell_major_cells(
                     buf.clear();
                     for idx in indptr[old] - start..indptr[old + 1] - start {
                         if let Some(new) = remap(gene_map, indices[idx] as usize) {
-                            buf.push((new, data[idx] as u32));
+                            buf.push((new, raw_count(data[idx])?));
                         }
                     }
                     compress_cell_row(buf, cell_offset + offset + k, target_size, writer.format())
@@ -2202,7 +2257,7 @@ pub fn read_h5ad_x_data_dense_row<P: AsRef<Path>>(
                     continue;
                 }
                 if let Some(new_gene_idx) = remap(&gene_map, gene_idx) {
-                    new_data.push(val as u32);
+                    new_data.push(raw_count(val)?);
                     new_indices.push(new_gene_idx as usize);
                 }
             }
@@ -2338,7 +2393,7 @@ pub fn write_h5_dense_row_streaming<P: AsRef<Path>>(
                     if val != 0.0
                         && let Some(new_gene) = remap(&gene_map, gene_idx)
                     {
-                        buf.push((new_gene, val as u32));
+                        buf.push((new_gene, raw_count(val)?));
                     }
                 }
                 compress_cell_row(buf, offset + k, cell_qc.target_size, writer.format())
@@ -2587,6 +2642,10 @@ pub fn parse_h5_normalised_quality_csr<P: AsRef<Path>>(
 // Reconstruction helpers //
 ////////////////////////////
 
+/// How far a rebuilt count may sit from a whole number: the absolute part
+/// covers small counts, the relative part the `f32` rounding of large ones.
+const NORM_COUNT_TOL: (f32, f32) = (0.05, 1e-4);
+
 /// Reconstruct a raw integer count from a log1p-normalised value
 ///
 /// Reverses: norm = ln1p(x / lib_size * target_size)
@@ -2599,14 +2658,55 @@ pub fn parse_h5_normalised_quality_csr<P: AsRef<Path>>(
 ///
 /// ### Returns
 ///
-/// The reconstructed normalised counts as u32
+/// The reconstructed count, or [`ScDataErrors::InvalidArgument`] when the
+/// inputs do not give a whole, non-negative number.
 #[inline(always)]
-fn reconstruct_raw_count(norm_val: f32, lib_size: f32, target_size: f32) -> u32 {
-    if norm_val <= 0.0 || lib_size <= 0.0 {
-        return 0;
+fn reconstruct_raw_count(
+    norm_val: f32,
+    lib_size: f32,
+    target_size: f32,
+) -> Result<u32, ScDataErrors> {
+    if norm_val == 0.0 {
+        return Ok(0);
     }
-    let reconstructed = norm_val.exp_m1() * lib_size / target_size;
-    reconstructed.round().clamp(0.0, u32::MAX as f32) as u32
+    let x = norm_val.exp_m1() * lib_size / target_size;
+    let count = x.round();
+    let tol = NORM_COUNT_TOL.0.max(NORM_COUNT_TOL.1 * count);
+    // a stored value is at least one count
+    if norm_val > 0.0 && lib_size > 0.0 && count >= 1.0 && (x - count).abs() <= tol {
+        raw_count(count)
+    } else {
+        Err(ScDataErrors::InvalidArgument(format!(
+            "normalised value {norm_val} does not rebuild into a whole count (got {x}) with \
+             target_size {target_size} and size {lib_size}; check target_size, the size column and \
+             that X holds log1p(count / size * target_size)"
+        )))
+    }
+}
+
+/// Refuse a cell whose rebuilt counts add up to more than its library size.
+///
+/// A target size a power of ten too small still gives whole numbers, so only
+/// the sum gives it away.
+///
+/// ### Params
+///
+/// * `counts` - `(gene, count)` pairs of one cell
+/// * `lib_size` - The library size of that cell
+///
+/// ### Returns
+///
+/// `Ok(())`, or [`ScDataErrors::InvalidArgument`].
+fn check_rebuilt_sum(counts: &[(u32, u32)], lib_size: f32) -> Result<(), ScDataErrors> {
+    let sum: u64 = counts.iter().map(|&(_, c)| c as u64).sum();
+    // half a count of slack, plus the rounding of an `f32` library size
+    if sum as f64 > lib_size as f64 * (1.0 + 1e-6) + 0.5 {
+        return Err(ScDataErrors::InvalidArgument(format!(
+            "rebuilt counts of a cell sum to {sum}, more than its library size {lib_size}; check \
+             target_size and the library size column"
+        )));
+    }
+    Ok(())
 }
 
 /// Reconstruct raw counts from normalised CSR data and write to binary
@@ -2656,7 +2756,6 @@ fn reconstruct_and_write_csr<P: AsRef<Path>>(
     let total_cells = quality.cells_to_keep.len();
     // (gene_index, raw_count) - gene index as usize, count as u32
     let gene_map = dense_index_map(&quality.genes_to_keep);
-    let cell_map = dense_index_map(&quality.cells_to_keep);
     for (batch_idx, cell_batch) in quality.cells_to_keep.chunks(H5_SLICE_SIZE).enumerate() {
         if verbose && batch_idx % 10 == 0 {
             let processed = (batch_idx * H5_SLICE_SIZE).min(total_cells);
@@ -2684,10 +2783,9 @@ fn reconstruct_and_write_csr<P: AsRef<Path>>(
             )
         };
 
-        let (nnz_batch, lib_batch) = write_cell_chunks_built(
-            cell_batch.len(),
-            |k| {
-                let old_cell_idx = cell_batch[k];
+        let mut rows = cell_batch
+            .par_iter()
+            .map(|&old_cell_idx| {
                 let cell_start = indptr_raw[old_cell_idx];
                 let cell_end = indptr_raw[old_cell_idx + 1];
                 let lib_size = lib_sizes[old_cell_idx];
@@ -2699,30 +2797,22 @@ fn reconstruct_and_write_csr<P: AsRef<Path>>(
                     let old_gene_idx = chunk_indices[local_idx] as usize;
 
                     if let Some(new_gene_idx) = remap(&gene_map, old_gene_idx) {
-                        let raw_count =
-                            reconstruct_raw_count(chunk_data[local_idx], lib_size, target_size);
-                        if raw_count > 0 {
-                            cell_data.push((new_gene_idx, raw_count));
+                        let count =
+                            reconstruct_raw_count(chunk_data[local_idx], lib_size, target_size)?;
+                        if count > 0 {
+                            cell_data.push((new_gene_idx, count));
                         }
                     }
                 }
 
-                if cell_data.windows(2).any(|w| w[0].0 > w[1].0) {
-                    cell_data.sort_unstable_by_key(|&(g, _)| g);
-                }
-                let gene_indices: Vec<u32> = cell_data.iter().map(|&(g, _)| g).collect();
-                let gene_counts: Vec<u32> = cell_data.iter().map(|&(_, c)| c).collect();
+                check_rebuilt_sum(&cell_data, lib_size)?;
+                Ok(cell_data)
+            })
+            .collect::<Result<Vec<_>, ScDataErrors>>()?;
 
-                CsrCellChunk::from_data(
-                    &gene_counts,
-                    &gene_indices,
-                    cell_map[old_cell_idx] as usize,
-                    cell_qc.target_size,
-                    true,
-                )
-            },
-            &mut writer,
-        )?;
+        // kept cells are stored under their position in `cells_to_keep`
+        let (nnz_batch, lib_batch) =
+            write_cell_rows(&mut rows, nnz_out.len(), cell_qc.target_size, &mut writer)?;
         nnz_out.extend(nnz_batch);
         lib_size_out.extend(lib_batch);
     }
@@ -2812,9 +2902,9 @@ fn reconstruct_and_write_csc<P: AsRef<Path>>(
                 if let Some(new_cell_idx) = remap(&cell_map, old_cell_idx) {
                     let norm_val = chunk_data[local_idx];
                     let lib_size = lib_sizes[old_cell_idx];
-                    let raw_count = reconstruct_raw_count(norm_val, lib_size, target_size);
-                    if raw_count > 0 {
-                        cell_data[new_cell_idx as usize].push((new_gene_idx, raw_count));
+                    let count = reconstruct_raw_count(norm_val, lib_size, target_size)?;
+                    if count > 0 {
+                        cell_data[new_cell_idx as usize].push((new_gene_idx, count));
                     }
                 }
             }
@@ -2831,6 +2921,10 @@ fn reconstruct_and_write_csc<P: AsRef<Path>>(
             "  Writing {} cells to disk...",
             quality.cells_to_keep.len().separate_with_underscores()
         );
+    }
+
+    for (counts, &old) in cell_data.iter().zip(&quality.cells_to_keep) {
+        check_rebuilt_sum(counts, lib_sizes[old])?;
     }
 
     let mut writer = CellGeneSparseWriter::new(
@@ -3002,6 +3096,7 @@ pub fn write_h5_normalised_counts<P: AsRef<Path>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::h5::h5ad_multifile::{H5adFileTask, multi_h5ad_to_file};
     use hdf5::File;
     use tempfile::NamedTempFile;
 
@@ -3180,5 +3275,170 @@ mod tests {
         let csr = ingest_bytes(false, None);
         assert_eq!(single, phased);
         assert_eq!(single, csr);
+    }
+
+    #[test]
+    fn test_raw_count_takes_only_whole_non_negative_numbers() {
+        for (x, n) in [(0.0, 0), (-0.0, 0), (7.0, 7), (70_000.0, 70_000)] {
+            assert_eq!(raw_count(x).unwrap(), n);
+        }
+        for x in [0.5, -1.0, f32::NAN, f32::INFINITY, 5e9] {
+            assert!(
+                matches!(raw_count(x), Err(ScDataErrors::NotRawCounts)),
+                "{x}"
+            );
+        }
+    }
+
+    /// [`csc_test_dense`] as `f32`, with one value halved far past the sample
+    /// the up-front raw check looks at.
+    ///
+    /// ### Params
+    ///
+    /// * `path` - Output file
+    /// * `format` - `"csr"`, `"csc"` or `"dense_row"`
+    fn write_fractional_h5ad(path: &Path, format: &str) {
+        let dense = csc_test_dense();
+        if format == "dense_row" {
+            let mut x = Array2::<f32>::zeros((CSC_TEST_CELLS, CSC_TEST_GENES));
+            for ((c, g), v) in x.indexed_iter_mut() {
+                *v = dense[c][g] as f32;
+            }
+            let v = x.iter_mut().filter(|v| **v > 0.0).nth(500).unwrap();
+            *v += 0.5;
+            let file = File::create(path).unwrap();
+            file.new_dataset_builder()
+                .with_data(&x)
+                .create("X")
+                .unwrap();
+        } else {
+            write_sparse_h5ad(path, &dense, format == "csc");
+            let file = File::open_rw(path).unwrap();
+            let ds = file.dataset("X/data").unwrap();
+            let mut data = ds.read_raw::<f32>().unwrap();
+            data[500] += 0.5;
+            ds.write(&data).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_fractional_count_past_the_sample_is_refused_on_every_h5ad_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("counts.bin");
+        for format in ["csr", "csc", "dense_row"] {
+            let h5 = dir.path().join(format!("{format}.h5ad"));
+            write_fractional_h5ad(&h5, format);
+            let streamed = stream_h5_counts(
+                &h5,
+                &bin,
+                format,
+                CSC_TEST_CELLS,
+                CSC_TEST_GENES,
+                csc_test_qc(),
+                RawDataSlot::DataX,
+                None,
+                false,
+            );
+            let loaded = write_h5_counts(
+                &h5,
+                &bin,
+                format,
+                CSC_TEST_CELLS,
+                CSC_TEST_GENES,
+                csc_test_qc(),
+                RawDataSlot::DataX,
+                false,
+            );
+            let task = H5adFileTask {
+                exp_id: "a".into(),
+                h5_path: h5.to_str().unwrap().into(),
+                cs_type: parse_h5ad_format(format).unwrap(),
+                no_cells: CSC_TEST_CELLS,
+                no_genes: CSC_TEST_GENES,
+                gene_local_to_universe: (0..CSC_TEST_GENES).map(Some).collect(),
+                raw_slot: RawDataSlot::DataX,
+            };
+            let multi = multi_h5ad_to_file(&[task], &bin, CSC_TEST_GENES, &csc_test_qc(), false);
+            for (path, err) in [
+                ("stream", streamed.err()),
+                ("in memory", loaded.err()),
+                ("multi", multi.err()),
+            ] {
+                assert!(
+                    matches!(err, Some(ScDataErrors::NotRawCounts)),
+                    "{format} {path}: {err:?}"
+                );
+            }
+        }
+    }
+
+    /// Write [`csc_test_dense`] log-normalised to `1e4` in `X`, with the
+    /// library sizes in `obs/total`.
+    ///
+    /// ### Params
+    ///
+    /// * `path` - Output file
+    /// * `csc` - Write CSC rather than CSR
+    fn write_norm_h5ad(path: &Path, csc: bool) {
+        let dense = csc_test_dense();
+        write_sparse_h5ad(path, &dense, csc);
+        let lib: Vec<f32> = dense.iter().map(|c| c.iter().sum::<u32>() as f32).collect();
+        let file = File::open_rw(path).unwrap();
+        let ds = file.dataset("X/data").unwrap();
+        let indices = file
+            .dataset("X/indices")
+            .unwrap()
+            .read_raw::<i32>()
+            .unwrap();
+        let indptr = file.dataset("X/indptr").unwrap().read_raw::<i32>().unwrap();
+        let mut data = ds.read_raw::<f32>().unwrap();
+        for (o, w) in indptr.windows(2).enumerate() {
+            for k in w[0] as usize..w[1] as usize {
+                let cell = if csc { indices[k] as usize } else { o };
+                data[k] = (data[k] / lib[cell] * 1e4).ln_1p();
+            }
+        }
+        ds.write(&data).unwrap();
+        let obs = file.create_group("obs").unwrap();
+        obs.new_dataset_builder()
+            .with_data(&lib)
+            .create("total")
+            .unwrap();
+    }
+
+    #[test]
+    fn test_normalised_load_refuses_a_wrong_target_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("counts.bin");
+        for (csc, cs_type) in [(false, "csr"), (true, "csc")] {
+            let h5 = dir.path().join(format!("{cs_type}.h5ad"));
+            write_norm_h5ad(&h5, csc);
+            let load = |target: f32| {
+                write_h5_normalised_counts(
+                    &h5,
+                    &bin,
+                    cs_type,
+                    CSC_TEST_CELLS,
+                    CSC_TEST_GENES,
+                    "total",
+                    target,
+                    csc_test_qc(),
+                    false,
+                )
+            };
+            let (_, _, qc) = load(1e4).unwrap();
+            let dense = csc_test_dense();
+            let total: usize = qc.lib_size.iter().sum();
+            assert_eq!(total, dense.iter().flatten().sum::<u32>() as usize);
+            // ten times too small gives whole numbers, only the sum gives it away
+            // and a far too large one rounds every count to zero
+            for (target, why) in [(1e3, "library size"), (1.5e4, "whole"), (1e9, "whole")] {
+                let err = load(target).err();
+                assert!(
+                    matches!(&err, Some(ScDataErrors::InvalidArgument(m)) if m.contains(why)),
+                    "{cs_type} {target}: {err:?}"
+                );
+            }
+        }
     }
 }

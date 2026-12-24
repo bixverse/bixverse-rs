@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::h5::ann_store::{AnnFile, NodeKind};
 use crate::h5::h5ad::{H5ADFormat, RawDataSlot};
+use crate::h5::h5ad_frame::frame_children;
 use crate::prelude::*;
 
 ////////////////
@@ -45,9 +46,9 @@ fn len_of(file: &AnnFile, path: &str) -> Result<usize, ScDataErrors> {
 
 /// Number of rows of an anndata dataframe group
 ///
-/// Mirrors `.h5ad_frame_length()` in R: the length of the column named by the
-/// `_index` attribute (a plain array, or a group holding `codes` or
-/// `values`), else the length of the first plain array in the group.
+/// Mirrors `.h5ad_frame_length()` in R: the length of the index (a plain array,
+/// or a group holding `codes` or `values`), else of the first plain array in
+/// the group.
 ///
 /// ### Params
 ///
@@ -62,16 +63,16 @@ fn frame_length(file: &AnnFile, group: &str) -> Result<usize, ScDataErrors> {
     let unresolved =
         || ScDataErrors::UnsupportedH5adFormat(format!("cannot resolve the length of /{group}"));
 
-    let Some(index) = file.attr_str(group, "_index")? else {
-        let first = file
-            .members(group)?
-            .into_iter()
-            .find(|(_, k)| *k == NodeKind::Array)
-            .ok_or_else(unresolved)?;
-        return len_of(file, &format!("{group}/{}", first.0));
-    };
+    let children = frame_children(file, group)?;
+    let is_array = |(_, p): &&(String, String)| file.node(p) == Some(NodeKind::Array);
+    let (_, path) = children
+        .index
+        .as_ref()
+        .or_else(|| children.cols.iter().find(is_array))
+        .or_else(|| children.cols.first())
+        .ok_or_else(unresolved)?;
+    let path = path.clone();
 
-    let path = format!("{group}/{index}");
     match file.node(&path) {
         Some(NodeKind::Array) => len_of(file, &path),
         Some(NodeKind::Group) => {
@@ -134,11 +135,7 @@ fn sample_slot(
 
 /// Read the dimensions and the storage layout of an h5ad file
 ///
-/// Mirrors `get_h5ad_dimensions()` in R. Sparse `X` takes its layout from the
-/// `encoding-type` attribute, falling back to comparing the `indptr` length
-/// against the var length. Dense `X` is `DENSE_ROW` when its on-disk shape is
-/// `(n_obs, n_var)`, `DENSE_COL` when it is `(n_var, n_obs)`, and
-/// `DENSE_ROW` on a tie, the AnnData convention.
+/// [get_h5ad_slot_dimensions] for `X`. Mirrors `get_h5ad_dimensions()` in R.
 ///
 /// ### Params
 ///
@@ -149,46 +146,73 @@ fn sample_slot(
 /// The [H5adDimensions], or an error if `X` is missing or its shape fits
 /// neither ordering.
 pub fn get_h5ad_dimensions<P: AsRef<Path>>(h5_path: P) -> Result<H5adDimensions, ScDataErrors> {
+    get_h5ad_slot_dimensions(h5_path, &RawDataSlot::DataX)
+}
+
+/// Read the dimensions and the storage layout of one count slot
+///
+/// The layout is the slot's own, and `n_var` comes from its own gene frame:
+/// `raw.X` has `raw/var`, and a layer may be CSC under a CSR `X`. A sparse
+/// slot takes its layout from the `encoding-type` attribute, falling back to
+/// comparing the `indptr` length against the gene count. A dense slot is
+/// `DENSE_COL` when its on-disk shape is `(n_var, n_obs)` and `DENSE_ROW`
+/// otherwise, ties included, the AnnData convention.
+///
+/// ### Params
+///
+/// * `h5_path` - Path to the h5ad file or Zarr store
+/// * `slot` - Which count slot
+///
+/// ### Returns
+///
+/// The [H5adDimensions], or an error if the slot is missing or its shape fits
+/// neither ordering.
+pub fn get_h5ad_slot_dimensions<P: AsRef<Path>>(
+    h5_path: P,
+    slot: &RawDataSlot,
+) -> Result<H5adDimensions, ScDataErrors> {
     let file = AnnFile::open(h5_path)?;
     let n_obs = frame_length(&file, "obs")?;
-    let n_var = frame_length(&file, "var")?;
+    let n_var = frame_length(&file, slot.get_var_group())?;
+    let path = slot.get_dense_path();
 
-    let format = match file.node("X") {
+    let format = match file.node(path) {
         Some(NodeKind::Group) => {
-            if file.node("X/indptr") != Some(NodeKind::Array) {
-                return Err(ScDataErrors::UnsupportedH5adFormat(
-                    "/X is a group but contains no indptr dataset".to_string(),
-                ));
+            let indptr = slot.get_indptr();
+            if file.node(indptr) != Some(NodeKind::Array) {
+                return Err(ScDataErrors::UnsupportedH5adFormat(format!(
+                    "/{path} is a group but contains no indptr dataset"
+                )));
             }
-            match file.attr_str("X", "encoding-type")?.as_deref() {
+            match file.attr_str(path, "encoding-type")?.as_deref() {
                 Some("csr_matrix") => H5ADFormat::Csr,
                 Some("csc_matrix") => H5ADFormat::Csc,
-                _ if len_of(&file, "X/indptr")? == n_var + 1 => H5ADFormat::Csc,
+                _ if len_of(&file, indptr)? == n_var + 1 => H5ADFormat::Csc,
                 _ => H5ADFormat::Csr,
             }
         }
         Some(NodeKind::Array) => {
-            let shape = file.shape("X")?;
+            let shape = file.shape(path)?;
             match shape.as_slice() {
                 [r, c] if *r == n_obs && *c == n_var => H5ADFormat::DenseRow,
                 [r, c] if *r == n_var && *c == n_obs => H5ADFormat::DenseCol,
                 [r, c] => {
                     return Err(ScDataErrors::UnsupportedH5adFormat(format!(
-                        "/X dense dims ({r} x {c}) match neither obs/var ({n_obs} / {n_var}) ordering"
+                        "/{path} dense dims ({r} x {c}) match neither obs/var ({n_obs} / {n_var}) ordering"
                     )));
                 }
                 other => {
                     return Err(ScDataErrors::UnsupportedH5adFormat(format!(
-                        "unexpected /X rank: {}",
+                        "unexpected /{path} rank: {}",
                         other.len()
                     )));
                 }
             }
         }
         None => {
-            return Err(ScDataErrors::UnsupportedH5adFormat(
-                "could not locate /X in the h5ad file".to_string(),
-            ));
+            return Err(ScDataErrors::UnsupportedH5adFormat(format!(
+                "could not locate /{path} in the h5ad file"
+            )));
         }
     };
 
@@ -215,7 +239,9 @@ pub fn get_h5ad_dimensions<P: AsRef<Path>>(h5_path: P) -> Result<H5adDimensions,
 ///
 /// ### Returns
 ///
-/// The first qualifying slot, or `None`.
+/// The first qualifying slot, or `None`. An error when `layers/counts` is a
+/// candidate and the layers are stored by number (anndata's `compat="0.14"`),
+/// as passing over them could hand back a processed `X`.
 pub fn detect_raw_count_slot<P: AsRef<Path>>(
     h5_path: P,
     candidates: &[RawDataSlot],
@@ -223,6 +249,17 @@ pub fn detect_raw_count_slot<P: AsRef<Path>>(
     threshold: f64,
 ) -> Result<Option<RawDataSlot>, ScDataErrors> {
     let file = AnnFile::open(h5_path)?;
+    if candidates
+        .iter()
+        .any(|s| matches!(s, RawDataSlot::LayerCounts))
+        && file.node("layers/item_0").is_some()
+    {
+        return Err(ScDataErrors::UnsupportedH5adFormat(
+            "the layers are stored by number (anndata compat=\"0.14\"), so a counts layer cannot \
+             be found; re-save without compat, or name the slot if the counts are in X or raw.X"
+                .into(),
+        ));
+    }
     for slot in candidates {
         let Some(values) = sample_slot(&file, slot, n_sample)? else {
             continue;
@@ -278,6 +315,34 @@ mod tests {
     /// The HDF5 strings.
     fn strings(xs: &[&str]) -> Vec<VarLenUnicode> {
         xs.iter().map(|x| x.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn test_h5ad_slot_dimensions_take_the_slot_layout_and_genes() {
+        let file = NamedTempFile::with_suffix(".h5ad")
+            .unwrap()
+            .into_temp_path();
+        write_h5ad(&file, |f| {
+            f.new_dataset_builder()
+                .with_data(&ndarray::Array2::<f32>::zeros((3, 2)))
+                .create("X")
+                .unwrap();
+            let raw = f.create_group("raw").unwrap();
+            let var = raw.create_group("var").unwrap();
+            var.new_dataset_builder()
+                .with_data(&strings(&["g1", "g2", "g3", "g4"]))
+                .create("_index")
+                .unwrap();
+            let x = raw.create_group("X").unwrap();
+            x.new_dataset_builder()
+                .with_data(&[0i32, 0, 0, 0, 0])
+                .create("indptr")
+                .unwrap();
+        });
+        let dims = get_h5ad_slot_dimensions(&file, &RawDataSlot::RawX).unwrap();
+        // CSC by the indptr length: 4 genes + 1
+        assert_eq!((dims.n_var, dims.format), (4, H5ADFormat::Csc));
+        assert_eq!(get_h5ad_dimensions(&file).unwrap().n_var, 2);
     }
 
     /// An h5ad with a 3 x 2 obs / var, `X` as given by `write_x`.
@@ -354,5 +419,25 @@ mod tests {
                 .is_none()
         );
         assert_eq!(read_h5_strings(&dense, "var/_index").unwrap(), ["g1", "g2"]);
+    }
+
+    #[test]
+    fn test_detect_refuses_layers_without_readable_names() {
+        let file = NamedTempFile::with_suffix(".h5ad")
+            .unwrap()
+            .into_temp_path();
+        write_h5ad(&file, |f| {
+            for path in ["X", "layers/item_0"] {
+                f.new_dataset_builder()
+                    .with_data(&ndarray::Array2::<f32>::ones((3, 2)))
+                    .create(path)
+                    .unwrap();
+            }
+        });
+        let detect = |slots: &[RawDataSlot]| detect_raw_count_slot(&file, slots, 10, 0.99);
+        let err = detect(&[RawDataSlot::LayerCounts, RawDataSlot::DataX]).err();
+        assert!(matches!(err, Some(ScDataErrors::UnsupportedH5adFormat(_))));
+        let found = detect(&[RawDataSlot::DataX]).unwrap();
+        assert!(matches!(found, Some(RawDataSlot::DataX)));
     }
 }

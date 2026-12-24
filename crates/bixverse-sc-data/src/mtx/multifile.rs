@@ -247,6 +247,7 @@ fn write_mtx_file_cells(
                 cell_data[new_cell as usize].push((final_gene, value));
             }
         })
+        .map(|_| ())
     })?;
 
     let (nnz, lib_size) = write_cell_rows(&mut cell_data, cell_offset, target_size, writer)?;

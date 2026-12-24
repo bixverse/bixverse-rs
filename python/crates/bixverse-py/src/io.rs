@@ -8,18 +8,23 @@
 
 use std::path::{Path, PathBuf};
 
+use bixverse_sc_data::h5::ann_store::AnnFile;
+use bixverse_sc_data::h5::chunked::Stored;
 use bixverse_sc_data::h5::h5ad::{
     RawDataSlot, parse_raw_slot, stream_h5_counts, write_h5_counts, write_h5_normalised_counts,
 };
+use bixverse_sc_data::h5::h5ad_frame::read_h5ad_frame_strings;
 use bixverse_sc_data::h5::h5ad_multifile::{self, H5adFileTask};
-use bixverse_sc_data::h5::scan::{detect_raw_count_slot, get_h5ad_dimensions, read_h5_strings};
+use bixverse_sc_data::h5::scan::{
+    detect_raw_count_slot, get_h5ad_slot_dimensions, read_h5_strings,
+};
 use bixverse_sc_data::h5::tenx::{
     TenxFeatures, TenxVersion, detect_tenx_version, get_tenx_dimensions, parse_tenx_version,
     stream_h5_tenx_counts, write_tenx_h5,
 };
 use bixverse_sc_data::h5::tenx_multifile::{TenxFileTask, multi_10x_h5_to_file};
-use bixverse_sc_data::mtx::MtxReader;
 use bixverse_sc_data::mtx::multifile::{self, MtxFileTask};
+use bixverse_sc_data::mtx::{MtxReader, read_mtx_csr as read_mtx_csr_rs};
 use bixverse_sc_data::obs_var::{
     FrameKind, ParquetColumnType, ParquetFrameInfo, h5ad_frame_to_parquet, parse_frame_kind,
     tenx_frame_to_parquet, to_snake_case,
@@ -30,6 +35,7 @@ use bixverse_sc_data::store::archive::{archive_cell_file, restore_archive};
 use bixverse_sc_data::store::convert::{upgrade_store_to_v5, upgrade_store_to_v5_with_target};
 use bixverse_sc_data::store::gene_file::write_gene_file;
 use bixverse_sc_data::store::merge::{BinMergeTask, merge_sc_bin_files};
+use bixverse_sc_data::store::publish;
 use bixverse_sc_data::store::v4::ChunkCodec;
 use bixverse_sc_data::store::v4::parse_chunk_codec;
 use bixverse_sc_data::store::v5::{
@@ -42,11 +48,11 @@ use bixverse_sc_data::store::{
 };
 use numpy::{IntoPyArray, PyReadonlyArray1, PyUntypedArrayMethods};
 use py_common::convert::CSlice;
-use py_common::convert::{from_py, indptr_in, max_nnz, path_str, u32_array};
+use py_common::convert::{from_py, indptr_in, indptr_out, max_nnz, path_str, u32_array};
 use py_common::error::BvErr;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
 /////////////
 // Helpers //
@@ -1038,6 +1044,32 @@ pub fn verify_store(py: Python<'_>, path: PathBuf) -> PyResult<bool> {
     Ok(py.detach(|| v5_verify_store(p)).map_err(BvErr::from)?)
 }
 
+/// Move freshly built files over the ones of an experiment directory
+///
+/// ### Params
+///
+/// * `from_dir` - Staging directory, on the same filesystem as `to_dir`
+/// * `to_dir` - Experiment directory
+/// * `names` - File names, renamed in this order
+///
+/// ### Returns
+///
+/// `None`; raises on an I/O error.
+#[pyfunction]
+pub fn publish_files(
+    py: Python<'_>,
+    from_dir: PathBuf,
+    to_dir: PathBuf,
+    names: Vec<String>,
+) -> PyResult<()> {
+    py.detach(|| {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        publish::publish_files(&from_dir, &to_dir, &names)
+    })
+    .map_err(BvErr::from)?;
+    Ok(())
+}
+
 /// Error unless a cell file and a gene file belong to the same store
 ///
 /// ### Params
@@ -1240,22 +1272,96 @@ pub fn snake_case(names: Vec<String>) -> Vec<String> {
 // Scans //
 ////////////
 
-/// Dimensions and storage layout of an h5ad file
+/// Dimensions and storage layout of one count slot of an h5ad file
 ///
 /// ### Params
 ///
 /// * `h5_path` - The h5ad file
+/// * `slot` - `"X"`, `"raw.X"` or `"layers.counts"`
 ///
 /// ### Returns
 ///
 /// `(n_obs, n_var, format)` with `format` one of `"CSR"`, `"CSC"`,
 /// `"DENSE_ROW"` or `"DENSE_COL"`.
 #[pyfunction]
-pub fn h5ad_dimensions(py: Python<'_>, h5_path: PathBuf) -> PyResult<(usize, usize, &'static str)> {
+#[pyo3(signature = (h5_path, slot = "X"))]
+pub fn h5ad_dimensions(
+    py: Python<'_>,
+    h5_path: PathBuf,
+    slot: &str,
+) -> PyResult<(usize, usize, &'static str)> {
+    let slot = raw_slot(slot)?;
     let dims = py
-        .detach(|| get_h5ad_dimensions(&h5_path))
+        .detach(|| get_h5ad_slot_dimensions(&h5_path, &slot))
         .map_err(BvErr::from)?;
     Ok((dims.n_obs, dims.n_var, dims.format.as_str()))
+}
+
+/// Read a plain or gzipped mtx into an in-memory cells x genes CSR
+///
+/// No QC and no store. Counts must be non-negative integers, entries outside
+/// the declared shape are skipped.
+///
+/// ### Params
+///
+/// * `path` - The mtx file
+/// * `cells_as_rows` - Whether the file's rows are cells (`false` for the 10x
+///   genes x cells layout)
+///
+/// ### Returns
+///
+/// `(data, indices, indptr, shape)` with cells as rows, `float32` data,
+/// `uint32` indices and `int64` row pointers.
+#[pyfunction]
+pub fn read_mtx_csr<'py>(
+    py: Python<'py>,
+    path: PathBuf,
+    cells_as_rows: bool,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let csr = py
+        .detach(|| read_mtx_csr_rs::<_, f32>(&path, cells_as_rows))
+        .map_err(BvErr::from)?;
+    (
+        csr.data.into_pyarray(py),
+        csr.indices.into_pyarray(py),
+        indptr_out(py, csr.indptr),
+        csr.shape,
+    )
+        .into_pyobject(py)
+}
+
+/// Element type on disk of an array in an h5ad file or Zarr store
+///
+/// ### Params
+///
+/// * `path` - The h5ad file or Zarr store
+/// * `array` - Path of the array inside it, e.g. `"X/data"`
+///
+/// ### Returns
+///
+/// The NumPy dtype name (`"int32"`, `"float32"`, ...), or `None` for anything
+/// that is not a plain number.
+#[pyfunction]
+pub fn ann_array_dtype(
+    py: Python<'_>,
+    path: PathBuf,
+    array: String,
+) -> PyResult<Option<&'static str>> {
+    let stored = py
+        .detach(|| AnnFile::open(&path)?.array(&array).map(|a| a.stored()))
+        .map_err(BvErr::from)?;
+    Ok(stored.map(|s| match s {
+        Stored::I8 => "int8",
+        Stored::I16 => "int16",
+        Stored::I32 => "int32",
+        Stored::I64 => "int64",
+        Stored::U8 => "uint8",
+        Stored::U16 => "uint16",
+        Stored::U32 => "uint32",
+        Stored::U64 => "uint64",
+        Stored::F32 => "float32",
+        Stored::F64 => "float64",
+    }))
 }
 
 /// Detect which slot of an h5ad file holds raw counts
@@ -1302,6 +1408,29 @@ pub fn raw_count_slot(
 pub fn h5_strings(py: Python<'_>, h5_path: PathBuf, dataset: &str) -> PyResult<Vec<String>> {
     Ok(py
         .detach(|| read_h5_strings(&h5_path, dataset))
+        .map_err(BvErr::from)?)
+}
+
+/// Read one column of an h5ad dataframe as strings
+///
+/// ### Params
+///
+/// * `h5_path` - The h5ad file or Zarr store
+/// * `group` - `"var"` or `"raw/var"`
+/// * `column` - Column name, `"_index"` for the index
+///
+/// ### Returns
+///
+/// The strings.
+#[pyfunction]
+pub fn h5ad_frame_strings(
+    py: Python<'_>,
+    h5_path: PathBuf,
+    group: &str,
+    column: &str,
+) -> PyResult<Vec<String>> {
+    Ok(py
+        .detach(|| read_h5ad_frame_strings(&h5_path, group, column))
         .map_err(BvErr::from)?)
 }
 

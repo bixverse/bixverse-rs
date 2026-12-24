@@ -5,6 +5,7 @@ The ATAC-only paths share their implementation with the multi-modal ones, so
 most checks here are that both give the same numbers on the same cells.
 """
 
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -231,6 +232,29 @@ def test_mismatched_inputs_fail_loudly(x, barcodes, tmp_path):
         bv.io.load_atac_fragments(
             tmp_path / "chr", FRAGS, peaks=renamed, barcodes=barcodes, verbose=0
         )
+
+
+def test_reload_keeps_the_old_experiment_unless_it_succeeds(x, barcodes, tmp_path):
+    before = bv.get_counts(x).scipy_csr().toarray()
+    load = partial(
+        bv.io.load_atac_fragments, x.dir, FRAGS, peaks=FIX / "peaks.bed", verbose=0
+    )
+    with pytest.raises(ValueError, match="barcodes are not in the input"):
+        load(barcodes=["nobody"])
+    with pytest.raises(FileExistsError):
+        load(barcodes=barcodes, overwrite=False)
+    with pytest.raises(FileExistsError):
+        bv.io.load_atac_tenx(x.dir, "unread.h5", barcodes=barcodes, overwrite=False)
+    back = bv.io.load_existing(x.dir)
+    np.testing.assert_array_equal(bv.get_counts(back).scipy_csr().toarray(), before)
+
+
+def test_reload_detaches_the_atac_store_of_the_old_cells(mm):
+    data = bv.io.generate_single_cell_test_data(
+        SyntheticDataParams(n_cells=50, n_genes=40), seed=1
+    )
+    bv.io.load_csr(mm.dir, data.counts, data.obs, data.var, qc=QC)
+    assert bv.SingleCellsMultiModal(mm.dir).atac is None
 
 
 def test_profiles_annotation_blacklist(x):

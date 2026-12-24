@@ -1034,25 +1034,38 @@ impl ParallelSparseReader {
     /// `true` when all match, `false` without a checksum section, or
     /// [`ScDataErrors::V4ChunkCorrupt`] naming the first bad chunk.
     pub(crate) fn verify_chunks(&self) -> Result<bool, ScDataErrors> {
-        let Some(sums) = self.section_bytes(SectionKind::ChunkChecksums) else {
+        if self.section_bytes(SectionKind::ChunkChecksums).is_none() {
             return Ok(false);
-        };
+        }
         let starts: Vec<usize> = (0..self.n_chunks).step_by(SCAN_BLOCK).collect();
         let bad = starts.par_iter().find_map_first(|&start| {
             let mut block = start..(start + SCAN_BLOCK).min(self.n_chunks);
             self.prefetch_chunks(block.clone());
             block.find(|&c| {
-                self.chunk_bytes(c).map_or(true, |(stored, _)| {
-                    xxhash_rust::xxh3::xxh3_64(stored) != le_u64(sums, 8 * c)
-                })
+                self.chunk_bytes(c)
+                    .map_or(true, |(stored, _)| !self.checksum_matches(c, stored))
             })
         });
         match bad {
-            Some(c) => Err(ScDataErrors::V4ChunkCorrupt(format!(
-                "chunk {c} does not match its checksum"
-            ))),
+            Some(c) => Err(checksum_error(c)),
             None => Ok(true),
         }
+    }
+
+    /// Whether the stored bytes of chunk `c` have the checksum the file holds
+    /// for it.
+    ///
+    /// ### Params
+    ///
+    /// * `c` - Chunk ordinal, below `n_chunks`
+    /// * `stored` - The bytes of [`Self::chunk_bytes`]
+    ///
+    /// ### Returns
+    ///
+    /// `true` when they match, or the file has no checksums (v3, v4).
+    fn checksum_matches(&self, c: usize, stored: &[u8]) -> bool {
+        self.section_bytes(SectionKind::ChunkChecksums)
+            .is_none_or(|sums| xxhash_rust::xxh3::xxh3_64(stored) == le_u64(sums, 8 * c))
     }
 
     /// The genome interval index of the store's features.
@@ -1422,9 +1435,15 @@ impl ParallelSparseReader {
     /// ### Returns
     ///
     /// The compressed slice, still carrying lz4's own size prefix, and the
-    /// chunk's byte offset for error reporting.
+    /// chunk's byte offset for error reporting, or
+    /// [`ScDataErrors::V4ChunkCorrupt`] when it fails its checksum.
     fn locate_chunk(&self, original_index: usize) -> Result<(&[u8], usize), ScDataErrors> {
-        self.chunk_bytes(self.chunk_index_of(original_index)?)
+        let c = self.chunk_index_of(original_index)?;
+        let (stored, at) = self.chunk_bytes(c)?;
+        if !self.checksum_matches(c, stored) {
+            return Err(checksum_error(c));
+        }
+        Ok((stored, at))
     }
 
     /// The stored bytes of chunk `c`, after its length prefix.
@@ -1514,6 +1533,19 @@ impl ParallelSparseReader {
 
         Ok(())
     }
+}
+
+/// The error for a chunk that fails its checksum.
+///
+/// ### Params
+///
+/// * `c` - Chunk ordinal
+///
+/// ### Returns
+///
+/// [`ScDataErrors::V4ChunkCorrupt`].
+fn checksum_error(c: usize) -> ScDataErrors {
+    ScDataErrors::V4ChunkCorrupt(format!("chunk {c} does not match its checksum"))
 }
 
 //////////////

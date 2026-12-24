@@ -122,7 +122,7 @@ Everything through the facade:
 
 ```toml
 [dependencies]
-bixverse-rs = { version = "0.15", features = ["single-cell", "h5"] }
+bixverse-rs = { version = "0.16", features = ["single-cell", "h5"] }
 ```
 
 ```rust
@@ -133,7 +133,7 @@ Or only the layer you need, e.g. the binary store without HDF5:
 
 ```toml
 [dependencies]
-bixverse-sc-data = "0.15"
+bixverse-sc-data = "0.16"
 ```
 
 Every crate has a prelude that re-exports the ones below it: the errors, sparse

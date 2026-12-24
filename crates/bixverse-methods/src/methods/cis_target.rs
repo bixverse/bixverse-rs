@@ -227,7 +227,7 @@ fn calculate_rcc(gene_ranks: &[i32], max_rank: i32) -> Vec<u32> {
     let mut filtered: Vec<i32> = gene_ranks
         .iter()
         .copied()
-        .filter(|&r| r > 0 && r < max_rank)
+        .filter(|&r| r >= 0 && r < max_rank)
         .collect();
 
     if filtered.is_empty() {
@@ -280,7 +280,7 @@ where
         let mut ranks: Vec<i32> = gene_indices
             .iter()
             .map(|&idx| *matrix.get(idx, m_idx))
-            .filter(|&r| r > 0 && r <= max_rank_extra as i32)
+            .filter(|&r| r >= 0 && r <= max_rank_extra as i32)
             .collect();
 
         if ranks.is_empty() {
@@ -405,7 +405,7 @@ where
         .iter()
         .filter(|&&idx| {
             let rank = *matrix.get(idx, motif_idx);
-            rank > 0 && rank <= rank_at_max as i32
+            rank >= 0 && rank <= rank_at_max as i32
         })
         .copied()
         .collect();
@@ -559,7 +559,7 @@ where
 ///
 /// ### Params
 ///
-/// * `matrix` - Genes x motifs ranks
+/// * `matrix` - Genes x motifs ranks, 0-based (rank 0 is the best gene)
 /// * `gene_sets` - 0-based gene (row) indices per gene set
 /// * `auc_threshold` - Maximum rank to consider for the AUC
 /// * `nes_threshold` - Minimum NES for a motif to be reported
@@ -673,11 +673,19 @@ mod tests {
         assert_eq!(calculate_rcc(&[2, 4, 9], 6), vec![0, 0, 1, 1, 2, 2]);
     }
 
-    /// Rank 0 is filtered out by the `r > 0` guard, so it counts as absent
-    /// rather than as the best possible rank.
+    /// Rankings are 0-based, so rank 0 is a motif's best gene.
     #[test]
-    fn rcc_treats_rank_zero_as_absent() {
-        assert_eq!(calculate_rcc(&[0, 3], 5), vec![0, 0, 0, 1, 1]);
+    fn rcc_counts_rank_zero() {
+        assert_eq!(calculate_rcc(&[0, 3], 5), vec![1, 1, 1, 2, 2]);
+    }
+
+    /// The top gene of a motif belongs to its leading edge.
+    #[test]
+    fn leading_edge_keeps_rank_zero() {
+        let ranks = faer::Mat::from_fn(3, 1, |i, _| [0, 2, 9][i]);
+        let (rank, n, genes) =
+            find_leading_edge::<f64>(ranks.as_ref(), &[0, 1, 2], 0, &[0.0; 5], None);
+        assert_eq!((rank, n, genes), (2, 2, vec![0, 1]));
     }
 
     /// NES z-scores against the sample standard deviation.

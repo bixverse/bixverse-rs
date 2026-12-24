@@ -137,13 +137,36 @@ pub fn nmf_process_sparse<T>(
 where
     T: BixverseFloat + BixverseSimd,
 {
+    nmf_process_sparse_owned(x.clone(), process, use_second_layer)
+}
+
+/// [nmf_process_sparse] on a matrix nobody else needs, scaled in place.
+///
+/// ### Params
+///
+/// * `x` - Sparse matrix to preprocess, in CSC.
+/// * `process` - Which approach of NMF pre-processing to apply, see
+///   [NmfPreprocessing].
+/// * `use_second_layer` - Use the second data layer.
+///
+/// ### Returns
+///
+/// The pre-processed matrix
+pub fn nmf_process_sparse_owned<T>(
+    mut x: CompressedSparseData2<T>,
+    process: &NmfPreprocessing,
+    use_second_layer: bool,
+) -> Result<CompressedSparseData2<T>, MethodsErrors>
+where
+    T: BixverseFloat + BixverseSimd,
+{
     let epsilon = T::from_f32(1e-6).unwrap();
 
     match process {
-        NmfPreprocessing::None => Ok(x.clone()),
+        NmfPreprocessing::None => Ok(x),
         NmfPreprocessing::SdScaling | NmfPreprocessing::SqrtSdScaling => {
             let use_sqrt = matches!(process, NmfPreprocessing::SqrtSdScaling);
-            let mut sds = sparse_col_sds_csc(x, use_second_layer)?;
+            let mut sds = sparse_col_sds_csc(&x, use_second_layer)?;
 
             sds.par_iter_mut().for_each(|s| {
                 *s = if *s <= epsilon {
@@ -155,15 +178,13 @@ where
                 };
             });
 
-            let mut out = x.clone();
             let active_data: &mut Vec<T> = if use_second_layer {
-                out.data_2.as_mut().ok_or(CoreErrors::Data2NotAvailable)?
+                x.data_2.as_mut().ok_or(CoreErrors::Data2NotAvailable)?
             } else {
-                &mut out.data
+                &mut x.data
             };
 
-            let ncols = x.shape().1;
-            for j in 0..ncols {
+            for j in 0..x.shape.1 {
                 let start = x.indptr[j] as usize;
                 let end = x.indptr[j + 1] as usize;
                 let divisor = sds[j];
@@ -172,7 +193,7 @@ where
                 }
             }
 
-            Ok(out)
+            Ok(x)
         }
     }
 }

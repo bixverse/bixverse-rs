@@ -316,7 +316,8 @@ pub(crate) fn bgzf_block_len(bytes: &[u8]) -> Option<usize> {
 /// ### Returns
 ///
 /// Block start offsets plus the file length as a final sentinel, or an error
-/// for a truncated or non-BGZF block.
+/// for a truncated or non-BGZF block, or a file cut between blocks (the last
+/// block is not the empty end-of-file one).
 fn bgzf_block_offsets(bytes: &[u8]) -> Result<Vec<usize>, AtacErrors> {
     let mut offsets = Vec::new();
     let mut pos = 0;
@@ -329,6 +330,12 @@ fn bgzf_block_offsets(bytes: &[u8]) -> Result<Vec<usize>, AtacErrors> {
         }
         offsets.push(pos);
         pos += len;
+    }
+    // a gzip member ends with its text length, zero for the end-of-file block
+    if !bytes.ends_with(&[0; 4]) {
+        return Err(AtacErrors::InvalidArgument(
+            "truncated BGZF file: no end-of-file block".into(),
+        ));
     }
     offsets.push(bytes.len());
     Ok(offsets)
@@ -1861,6 +1868,28 @@ mod tests {
         let mut gz = GzEncoder::new(Vec::new(), GzLevel::fast());
         gz.write_all(&idx).unwrap();
         gz.finish().unwrap()
+    }
+
+    #[test]
+    fn test_bgzf_cut_at_a_block_boundary_is_an_error() {
+        let text = synthetic_text(200);
+        let whole = bgzf_bytes(text.as_bytes(), 997);
+        let offsets = bgzf_block_offsets(&whole).unwrap();
+        let cells = vec!["AAAC-1".to_string()];
+        let idx = BarcodeIndex::new(&cells).unwrap();
+        let read = |bytes: &[u8]| {
+            let f = temp_file(bytes);
+            fold_fragments(&f, &idx, || 0usize, |a, _, f| *a += f.len(), |a, b| a + b)
+        };
+        assert!(read(&whole).is_ok());
+        // without the end block, and without the last data block too
+        for back in [2, 3] {
+            let err = read(&whole[..offsets[offsets.len() - back]]).err();
+            assert!(
+                matches!(&err, Some(AtacErrors::InvalidArgument(m)) if m.contains("end")),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

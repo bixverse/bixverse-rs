@@ -24,19 +24,17 @@ use rand::rngs::SmallRng;
 
 use bixverse_rs::gpu::sc_gpu::scenic_gpu::{
     ScenicGpuParams, fit_extra_trees_gpu_single, fit_multi_trees_gpu, run_scenic_grn_gpu,
+    run_scenic_grn_streaming_gpu,
 };
 use bixverse_rs::prelude::*;
+#[cfg(feature = "large-test")]
+use bixverse_rs::single_cell::sc_analysis::scenic::run_scenic_grn;
 use bixverse_rs::single_cell::sc_analysis::scenic::{
     ExtraTreesConfig, GradientBoostingConfig, RandomForestConfig, RegressionLearner, ScenicParams,
     SparseYBatch, fit_multi_trees_sparse,
 };
 use bixverse_rs::single_cell::sc_data::store::writer::CellGeneSparseWriter;
 use bixverse_rs::single_cell::sc_utils::utils_tree::QuantisedStore;
-#[cfg(feature = "large-test")]
-use bixverse_rs::{
-    gpu::sc_gpu::scenic_gpu::run_scenic_grn_streaming_gpu,
-    single_cell::sc_analysis::scenic::run_scenic_grn,
-};
 
 ///////////////
 // Constants //
@@ -1524,5 +1522,51 @@ fn test_run_scenic_grn_gpu_rejects_gbm() {
             assert_eq!(learner, "GradientBoosting");
         }
         other => panic!("unexpected error variant: {other:?}"),
+    }
+}
+
+/// A TF that is also a target is not its own regulator, in memory and streaming.
+#[test]
+fn test_scenic_grn_gpu_tf_never_predicts_itself() {
+    let Some(device) = try_device() else { return };
+
+    let path = tempfile::NamedTempFile::with_suffix(".bin")
+        .unwrap()
+        .into_temp_path();
+    let path_str = path.to_str().expect("utf-8 temp path");
+    write_synthetic_scenic_file(path_str);
+    let reader = ParallelSparseReader::new(path_str).expect("failed to open synthetic file");
+
+    let cells: Vec<usize> = (0..RT_CELLS).collect();
+    let tfs: Vec<usize> = (0..RT_TFS).collect();
+    let genes: Vec<usize> = (0..RT_TOTAL_GENES).collect();
+    let params = scenic_params_for_roundtrip();
+    let gpu_params = ScenicGpuParams::default();
+
+    for run in [
+        run_scenic_grn_gpu::<ParallelSparseReader>,
+        run_scenic_grn_streaming_gpu::<ParallelSparseReader>,
+    ] {
+        let imp = run(
+            &reader,
+            &cells,
+            &genes,
+            &tfs,
+            &params,
+            &gpu_params,
+            42,
+            device.clone().into(),
+            0,
+        )
+        .expect("GPU GRN failed");
+
+        for &tf in &tfs {
+            assert_eq!(imp[(tf, tf)], 0.0, "TF {tf} predicts itself");
+            let total: f32 = (0..RT_TFS).map(|j| imp[(tf, j)]).sum();
+            assert!((total - 1.0).abs() < 1e-4, "TF {tf} has no regulators");
+        }
+        // targets that are not TFs keep their driver on top
+        let driven = RT_TFS;
+        assert!((1..RT_TFS).all(|j| imp[(driven, 0)] > imp[(driven, j)]));
     }
 }

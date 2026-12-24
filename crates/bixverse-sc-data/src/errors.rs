@@ -34,7 +34,11 @@ pub enum ScDataErrors {
     BinaryIo(#[from] io::Error),
 
     /// Error if counts do not seem to be raw counts during i/o
-    #[error("The counts you are trying to load in do not seem to be raw counts")]
+    #[error(
+        "The counts you are trying to load in do not seem to be raw counts: every value must be a \
+         non-negative whole number. Round estimated counts first; for normalised values, load the \
+         raw counts instead"
+    )]
     NotRawCounts,
 
     /// Bincode failed to encode the `FileHeader` or `SparseDataHeader`.
@@ -340,6 +344,25 @@ pub enum ScDataErrors {
     MtxNotACount {
         /// The offending value as written in the file.
         value: String,
+    },
+
+    /// The file does not hold as many entry lines as its shape line declares,
+    /// usually because it was cut short.
+    #[error(
+        "MTX header declares {expected} entries, the file holds {found}: it is truncated or damaged"
+    )]
+    MtxEntryCount {
+        /// Entry count on the shape line.
+        expected: usize,
+        /// Entry lines read.
+        found: usize,
+    },
+
+    /// A line that is neither blank, a comment nor an entry.
+    #[error("Not an MTX entry line: '{line}'")]
+    MtxEntryInvalid {
+        /// The offending line.
+        line: String,
     },
 
     // -- Format parsing --

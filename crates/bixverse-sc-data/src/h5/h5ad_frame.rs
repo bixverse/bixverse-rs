@@ -165,6 +165,8 @@ pub struct H5adFrame {
     pub cols: Vec<(String, ColumnData)>,
     /// The index column, if the group has one
     pub idx: Option<ColumnData>,
+    /// Name of the index column, `"_index"` for an unnamed one
+    pub idx_name: Option<String>,
     /// Columns left out for an unsupported encoding
     pub skipped: Vec<String>,
 }
@@ -186,6 +188,25 @@ pub struct H5adFrame {
 #[inline]
 pub(crate) fn to_r_int<T: TryInto<i32>>(x: T) -> Option<i32> {
     x.try_into().ok().filter(|&v| v != i32::MIN)
+}
+
+/// An integer column as `Integer`, or as `Double` when any value is not an R
+/// integer, so that large values are not lost
+///
+/// ### Params
+///
+/// * `v` - The values
+///
+/// ### Returns
+///
+/// The column.
+pub(crate) fn int_column<T: Into<i128> + Copy>(v: Vec<T>) -> ColumnData {
+    let ints: Vec<Option<i32>> = v.iter().map(|&x| to_r_int(x.into())).collect();
+    if ints.contains(&None) {
+        ColumnData::Double(v.into_iter().map(|x| Some(x.into() as f64)).collect())
+    } else {
+        ColumnData::Integer(ints)
+    }
 }
 
 /// Read a plain 1-D array
@@ -223,12 +244,8 @@ fn read_dataset(file: &AnnFile, path: &str) -> Result<Option<ColumnData>, ScData
 /// The values flattened, or `None` for an unsupported dtype.
 fn read_values(ds: &impl Deref<Target = Container>) -> Result<Option<ColumnData>, ScDataErrors> {
     let col = match ds.dtype()?.to_descriptor()? {
-        TypeDescriptor::Integer(_) => {
-            ColumnData::Integer(ds.read_raw::<i64>()?.into_iter().map(to_r_int).collect())
-        }
-        TypeDescriptor::Unsigned(_) => {
-            ColumnData::Integer(ds.read_raw::<u64>()?.into_iter().map(to_r_int).collect())
-        }
+        TypeDescriptor::Integer(_) => int_column(ds.read_raw::<i64>()?),
+        TypeDescriptor::Unsigned(_) => int_column(ds.read_raw::<u64>()?),
         TypeDescriptor::Float(_) => {
             ColumnData::Double(ds.read_raw::<f64>()?.into_iter().map(Some).collect())
         }
@@ -329,10 +346,78 @@ fn read_column(file: &AnnFile, path: &str) -> Result<Option<ColumnData>, ScDataE
     }
 }
 
+/// Where the index and the columns of a dataframe group are, as
+/// `(name, path)` pairs
+pub(crate) struct FrameChildren {
+    /// The index, if the group has one
+    pub index: Option<(String, String)>,
+    /// The columns
+    pub cols: Vec<(String, String)>,
+}
+
+/// Locate the index and columns of an anndata dataframe group
+///
+/// Up to encoding 0.2.0 the children carry the column names, and the index is
+/// the one named by the `_index` attribute, else an `_index` array. Encoding
+/// 0.3.0 keeps the names in a list and calls the children `column_{i}`.
+///
+/// ### Params
+///
+/// * `file` - The open h5ad file or Zarr store
+/// * `group` - Path of the dataframe group
+///
+/// ### Returns
+///
+/// The [`FrameChildren`], or an error for a legacy compound table.
+pub(crate) fn frame_children(file: &AnnFile, group: &str) -> Result<FrameChildren, ScDataErrors> {
+    if file.node(group) == Some(NodeKind::Array) {
+        return Err(ScDataErrors::UnsupportedH5adFormat(format!(
+            "/{group} is a compound table (legacy h5ad); re-save the file with anndata: \
+             anndata.read_h5ad(old).write_h5ad(new)"
+        )));
+    }
+    let col = |name: &str| format!("{group}/{name}");
+
+    if file.attr_str(group, "encoding-version")?.as_deref() == Some("0.3.0") {
+        let (names, idx_pos) = file.indexed_frame_names(group)?;
+        let mut cols: Vec<(String, String)> = names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| (name, col(&format!("column_{i}"))))
+            .collect();
+        let index = idx_pos.filter(|&i| i < cols.len()).map(|i| {
+            let (name, path) = cols.remove(i);
+            let name = if name.is_empty() {
+                "_index".to_string()
+            } else {
+                name
+            };
+            (name, path)
+        });
+        return Ok(FrameChildren { index, cols });
+    }
+
+    let index = match file.attr_str(group, "_index")? {
+        Some(name) => {
+            let path = col(&name);
+            Some((name, path))
+        }
+        None => (file.node(&col("_index")) == Some(NodeKind::Array))
+            .then(|| ("_index".to_string(), col("_index"))),
+    };
+    let mut names = members_of_kind(file, group, NodeKind::Group)?;
+    names.extend(members_of_kind(file, group, NodeKind::Array)?);
+    names.retain(|n| {
+        n != "_index" && n != "__categories" && index.as_ref().is_none_or(|(i, _)| n != i)
+    });
+    let cols = names.into_iter().map(|n| (n.clone(), col(&n))).collect();
+    Ok(FrameChildren { index, cols })
+}
+
 /// Read an anndata dataframe group
 ///
-/// The index is the column named by the `_index` attribute, else an `_index`
-/// array. Old-style categoricals (integer codes in an array, levels under
+/// The index and columns are found by [`frame_children`]. Old-style
+/// categoricals (integer codes in an array, levels under
 /// `__categories/<name>`) are resolved.
 ///
 /// ### Params
@@ -344,17 +429,11 @@ fn read_column(file: &AnnFile, path: &str) -> Result<Option<ColumnData>, ScDataE
 ///
 /// The [`H5adFrame`].
 pub(crate) fn read_frame(file: &AnnFile, group: &str) -> Result<H5adFrame, ScDataErrors> {
-    let mut skip: Vec<String> = vec!["_index".into(), "__categories".into()];
     let col = |name: &str| format!("{group}/{name}");
-
-    let idx = if let Some(idx_col) = file.attr_str(group, "_index")? {
-        let idx = read_column(file, &col(&idx_col))?;
-        skip.push(idx_col);
-        idx
-    } else if file.node(&col("_index")) == Some(NodeKind::Array) {
-        read_dataset(file, &col("_index"))?
-    } else {
-        None
+    let children = frame_children(file, group)?;
+    let (idx_name, idx) = match children.index {
+        Some((name, path)) => (Some(name), read_column(file, &path)?),
+        None => (None, None),
     };
 
     let old_cats: Vec<String> = if file.node(&col("__categories")) == Some(NodeKind::Group) {
@@ -363,14 +442,10 @@ pub(crate) fn read_frame(file: &AnnFile, group: &str) -> Result<H5adFrame, ScDat
         Vec::new()
     };
 
-    let mut names = members_of_kind(file, group, NodeKind::Group)?;
-    names.extend(members_of_kind(file, group, NodeKind::Array)?);
-    names.retain(|n| !skip.contains(n));
-
-    let mut cols = Vec::with_capacity(names.len());
+    let mut cols = Vec::with_capacity(children.cols.len());
     let mut skipped = Vec::new();
-    for name in names {
-        let Some(mut c) = read_column(file, &col(&name))? else {
+    for (name, path) in children.cols {
+        let Some(mut c) = read_column(file, &path)? else {
             skipped.push(name);
             continue;
         };
@@ -389,7 +464,12 @@ pub(crate) fn read_frame(file: &AnnFile, group: &str) -> Result<H5adFrame, ScDat
         cols.push((name, c));
     }
 
-    Ok(H5adFrame { cols, idx, skipped })
+    Ok(H5adFrame {
+        cols,
+        idx,
+        idx_name,
+        skipped,
+    })
 }
 
 /////////////
@@ -408,6 +488,55 @@ pub(crate) fn read_frame(file: &AnnFile, group: &str) -> Result<H5adFrame, ScDat
 /// The decoded [`H5adFrame`].
 pub fn read_h5ad_frame<P: AsRef<Path>>(h5_path: P, group: &str) -> Result<H5adFrame, ScDataErrors> {
     read_frame(&AnnFile::open(h5_path)?, group)
+}
+
+/// Read one column of a dataframe group as strings, e.g. the gene names
+///
+/// ### Params
+///
+/// * `h5_path` - The h5ad file or Zarr store
+/// * `group` - Path of the dataframe group
+/// * `column` - Column name; `"_index"` is the index whatever it is called
+///
+/// ### Returns
+///
+/// The values, or an error if the column is missing or has missing values.
+pub fn read_h5ad_frame_strings<P: AsRef<Path>>(
+    h5_path: P,
+    group: &str,
+    column: &str,
+) -> Result<Vec<String>, ScDataErrors> {
+    let frame = read_h5ad_frame(h5_path, group)?;
+    let found = if column == "_index" || frame.idx_name.as_deref() == Some(column) {
+        frame.idx
+    } else {
+        frame
+            .cols
+            .into_iter()
+            .find(|(name, _)| name == column)
+            .map(|(_, c)| c)
+    };
+    let values = match found {
+        None => {
+            return Err(ScDataErrors::InvalidArgument(format!(
+                "column '{column}' not found in {group}"
+            )));
+        }
+        Some(ColumnData::String(v)) => v.into_iter().collect(),
+        Some(ColumnData::Categorical { codes, categories }) => codes
+            .into_iter()
+            .map(|c| {
+                usize::try_from(c)
+                    .ok()
+                    .and_then(|c| categories.get(c))
+                    .cloned()
+            })
+            .collect(),
+        Some(other) => other.into_levels(),
+    };
+    values.ok_or_else(|| {
+        ScDataErrors::InvalidArgument(format!("{group} column '{column}' has missing values"))
+    })
 }
 
 /// Read one 1-D dataset or encoded column (categorical, nullable) at any path
@@ -723,4 +852,79 @@ pub fn write_h5ad_plain<P: AsRef<Path>>(
         }
     }
     Ok(())
+}
+
+///////////
+// Tests //
+///////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h5::scan::get_h5ad_dimensions;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_read_frame_indexed_keys_dataframe_0_3_0() {
+        let file = NamedTempFile::with_suffix(".h5ad")
+            .unwrap()
+            .into_temp_path();
+        let strings =
+            |xs: &[&str]| -> Vec<VarLenUnicode> { xs.iter().map(|x| x.parse().unwrap()).collect() };
+        {
+            let f = File::create(&file).unwrap();
+            f.new_dataset_builder()
+                .with_data(&ndarray::Array2::<f32>::zeros((3, 2)))
+                .create("X")
+                .unwrap();
+            for (group, n) in [("obs", 3), ("var", 2)] {
+                let g = f.create_group(group).unwrap();
+                for (attr, value) in [
+                    ("encoding-type", "dataframe"),
+                    ("encoding-version", "0.3.0"),
+                ] {
+                    g.new_attr::<VarLenUnicode>()
+                        .create(attr)
+                        .unwrap()
+                        .write_scalar(&value.parse::<VarLenUnicode>().unwrap())
+                        .unwrap();
+                }
+                g.new_attr::<i64>()
+                    .create("df:index")
+                    .unwrap()
+                    .write_scalar(&0)
+                    .unwrap();
+                // unnamed index first, then a column whose name no HDF5 child could have
+                g.new_dataset_builder()
+                    .with_data(&strings(&["", "a/b"]))
+                    .create("columns")
+                    .unwrap();
+                g.new_dataset_builder()
+                    .with_data(&strings(&["r1", "r2", "r3"][..n]))
+                    .create("column_0")
+                    .unwrap();
+                g.new_dataset_builder()
+                    .with_data(&[7i32, 8, 9][..n])
+                    .create("column_1")
+                    .unwrap();
+            }
+        }
+        let dims = get_h5ad_dimensions(&file).unwrap();
+        assert_eq!((dims.n_obs, dims.n_var), (3, 2));
+        let frame = read_h5ad_frame(&file, "var").unwrap();
+        assert_eq!(
+            frame.idx,
+            Some(ColumnData::String(vec![
+                Some("r1".into()),
+                Some("r2".into())
+            ]))
+        );
+        assert_eq!(
+            frame.cols,
+            [(
+                "a/b".to_string(),
+                ColumnData::Integer(vec![Some(7), Some(8)])
+            )]
+        );
+    }
 }

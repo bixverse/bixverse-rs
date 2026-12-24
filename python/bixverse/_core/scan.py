@@ -162,16 +162,23 @@ def _mapping(genes: list[str], lookup: dict[str, int]) -> list[int | None]:
 ########
 
 
+def _var_group(slot: str | None) -> str:
+    """The h5ad group naming the genes of a count slot."""
+    return "raw/var" if slot == "raw.X" else "var"
+
+
 @beartype
-def get_h5ad_dimensions(f_path: Path | str) -> H5adDims:
+def get_h5ad_dimensions(f_path: Path | str, slot: RawSlot = "X") -> H5adDims:
     """Dimensions and storage layout of an h5ad file or anndata Zarr store.
 
-    Sparse `X` is `CSR` or `CSC` by its encoding attribute (or the length of
+    The layout and gene count are the slot's own: `raw.X` has its genes in
+    `raw/var`. Sparse `X` is `CSR` or `CSC` by its encoding attribute (or the length of
     `indptr`). Dense `X` is `DENSE_ROW` (cells x genes on disk) or
     `DENSE_COL`, with ties going to `DENSE_ROW`.
 
     Args:
         f_path: The h5ad file or anndata Zarr store.
+        slot: The count slot to describe.
 
     Returns:
         The dimensions and layout.
@@ -183,8 +190,30 @@ def get_h5ad_dimensions(f_path: Path | str) -> H5adDims:
     path = Path(f_path).expanduser()
     if not path.exists():
         raise FileNotFoundError(f"{path} does not exist")
-    n_obs, n_var, kind = _bixverse.h5ad_dimensions(path)
+    n_obs, n_var, kind = _bixverse.h5ad_dimensions(path, slot)
     return H5adDims(n_obs=n_obs, n_var=n_var, type=kind)
+
+
+@beartype
+def get_array_dtype(f_path: Path | str, array: str) -> str | None:
+    """Element type on disk of an array in an h5ad file or anndata Zarr store.
+
+    Args:
+        f_path: The h5ad file or anndata Zarr store.
+        array: Path of the array inside it, e.g. `"X/data"` or `"X"`.
+
+    Returns:
+        The NumPy dtype name (`"int32"`, `"float32"`, ...), or `None` when the
+        array is not a plain number.
+
+    Raises:
+        FileNotFoundError: If the file is missing.
+        BixverseError: If the array does not exist.
+    """
+    path = Path(f_path).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist")
+    return _bixverse.ann_array_dtype(path, array)
 
 
 @beartype
@@ -284,7 +313,7 @@ def prescan_h5ad_files(
         h5_paths: The files. A mapping supplies the experiment ids, otherwise
             the file stems are used.
         gene_universe: `"intersection"` or `"union"` of the gene names.
-        var_index: Dataset in `/var` holding the gene names.
+        var_index: `/var` column holding the gene names, `"_index"` for the index.
         raw_count_slot: `"auto"` detects per file, see
             `detect_raw_count_slot`.
 
@@ -300,13 +329,13 @@ def prescan_h5ad_files(
     ids, files = _exp_ids(h5_paths)
     metas = []
     for exp_id, path in zip(ids, files, strict=True):
-        dims = get_h5ad_dimensions(path)
-        genes = _bixverse.h5_strings(path, f"var/{var_index}")
         slot = (
             detect_raw_count_slot(path) if raw_count_slot == "auto" else raw_count_slot
         )
         if slot is None:
             warnings.warn(f"Could not detect a raw count slot for {path}", stacklevel=2)
+        dims = get_h5ad_dimensions(path, slot or "X")
+        genes = _bixverse.h5ad_frame_strings(path, _var_group(slot), var_index)
         metas.append((exp_id, path, dims, genes, slot))
 
     universe = _universe([m[3] for m in metas], gene_universe)

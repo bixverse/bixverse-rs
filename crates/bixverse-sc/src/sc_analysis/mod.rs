@@ -29,6 +29,7 @@ pub mod module_scoring;
 pub mod nebula;
 pub mod nichenet;
 pub mod nmf_sc;
+pub mod nmf_scores;
 pub mod pseudobulk_dge;
 pub mod regulon_binarise;
 pub mod scenic;

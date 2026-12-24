@@ -469,11 +469,11 @@ plt.show()
 #   randomly, an optional SVD + k-means step groups co-expressed genes
 #   together so that the shared tree structure is more informative for each
 #   target in the batch.
-# - **GRNBoost2 with histogram subtraction**: for the gradient boosted path
-#   (single-target), the code builds full-feature histograms at each node and
-#   derives the larger child via parent-minus-smaller subtraction, avoiding a
-#   redundant scan of the larger child's samples. OOB early stopping prevents
-#   overfitting and is the main source of speedup.
+# - **GRNBoost2 on non-zero cells**: for the gradient boosted path
+#   (single-target), each split tries a random tenth of the TFs by default, and
+#   their histograms only visit the cells that express the TF. The rest follows
+#   from the node totals. OOB early stopping prevents overfitting and ends most
+#   ensembles well before the tree limit.
 #
 # On the 2,700-cell PBMC3k dataset these optimisations are not that
 # noticeable... The data is too small for any method to take long. On datasets

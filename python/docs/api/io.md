@@ -24,6 +24,7 @@ Worked through in [Single-cell data I/O in bixverse](../vignettes/single_cell_io
         - load_atac_fragments
         - load_atac_tenx
         - load_mtx
+        - read_mtx_csr
         - get_cell_ranger_params
 
 ## Loading several files
@@ -52,6 +53,7 @@ Worked through in [Single-cell data I/O in bixverse](../vignettes/single_cell_io
       heading_level: 3
       members:
         - detect_raw_count_slot
+        - get_array_dtype
         - get_h5ad_dimensions
         - H5adDims
         - read_h5ad_metadata

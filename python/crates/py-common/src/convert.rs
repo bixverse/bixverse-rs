@@ -139,7 +139,7 @@ pub fn index_vec(idx: &PyReadonlyArray1<'_, u32>) -> PyResult<Vec<usize>> {
     Ok(idx.c_slice()?.iter().map(|&x| x as usize).collect())
 }
 
-/// A C-contiguous `float32` array as a faer view
+/// A C-contiguous array as a faer view
 ///
 /// ### Params
 ///
@@ -148,7 +148,7 @@ pub fn index_vec(idx: &PyReadonlyArray1<'_, u32>) -> PyResult<Vec<usize>> {
 /// ### Returns
 ///
 /// The view, or an error if the array is not contiguous.
-pub fn mat_view<'a>(m: &'a PyReadonlyArray2<'_, f32>) -> PyResult<MatRef<'a, f32>> {
+pub fn mat_view<'a, T: numpy::Element>(m: &'a PyReadonlyArray2<'_, T>) -> PyResult<MatRef<'a, T>> {
     let (n, d) = (m.shape()[0], m.shape()[1]);
     Ok(MatRef::from_row_major_slice(m.c_slice()?, n, d))
 }

@@ -595,15 +595,24 @@ fn upgrade_store_impl(
 /// ### Returns
 ///
 /// `Ok(())`, or the I/O error. A no-op off unix, where directories cannot be
-/// opened for syncing.
-fn sync_parent_dirs(files: &[&str]) -> Result<(), ScDataErrors> {
+/// opened for syncing, and on a filesystem that cannot sync them.
+pub(crate) fn sync_parent_dirs<P: AsRef<std::path::Path>>(files: &[P]) -> Result<(), ScDataErrors> {
     #[cfg(unix)]
     for p in files {
-        let dir = std::path::Path::new(p)
+        let dir = p
+            .as_ref()
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        std::fs::File::open(dir)?.sync_all()?;
+        match std::fs::File::open(dir)?.sync_all() {
+            // some network filesystems cannot flush a directory
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                ) => {}
+            res => res?,
+        }
     }
     #[cfg(not(unix))]
     let _ = files;

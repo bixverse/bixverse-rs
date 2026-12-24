@@ -52,6 +52,18 @@ pub enum ScErrors {
     #[error("Error from the cnv-sc-rs crate: {0}")]
     CnvRsError(#[from] cnv_sc_rs::errors::CnvErrors),
 
+    /// SCENIC was given too few cells for any tree to split
+    #[error(
+        "SCENIC: {n_cells} cells are too few for min_samples_leaf = {min_samples_leaf}; no tree can split below {} cells",
+        2 * min_samples_leaf
+    )]
+    ScenicTooFewCells {
+        /// Cells in the input
+        n_cells: usize,
+        /// Minimum samples per leaf of the learner
+        min_samples_leaf: usize,
+    },
+
     /// Most of the supplied kNN indices point outside the cell set
     ///
     /// The usual cause is a kNN computed against a reference index rather than

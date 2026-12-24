@@ -439,6 +439,12 @@ bv.nmf.get_w(res)
 - Consensus raises when restarts disagree: raise `density_threshold`
   (`NmfConsensusParams`), add runs or change `k`. The sweep nulls that `k`.
 - `consensus_target="w"` clusters in cell space; expensive past ~20,000 cells.
+- `spectra_score(sc, res)` scores all genes, not just the HVGs, as cNMF does:
+  `get_scores`, `get_top_genes`, and `get_data` for the refitted usages.
+- `usage_test(sc, res, sample_col, group_col)` compares usage between two groups
+  of samples; at least four per group, or six pairs with `paired=True`.
+- `match_programs(a, b)` pairs the programmes of two `spectra_score` results;
+  `meta_programs({sample: [scores, ...]})` finds those recurring across samples.
 - No LDA / topic model.
 
 ## DIALOGUE

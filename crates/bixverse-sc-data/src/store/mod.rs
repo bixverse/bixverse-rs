@@ -11,6 +11,7 @@ pub mod gene_file;
 pub mod in_memory;
 pub mod interval_index;
 pub mod merge;
+pub mod publish;
 pub mod quality;
 pub mod reader;
 pub mod v4;

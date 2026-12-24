@@ -5,7 +5,9 @@ the archive, and the download cache.
 """
 
 import gzip
+import json
 import shutil
+import sys
 import urllib.request
 import warnings
 from pathlib import Path
@@ -102,6 +104,129 @@ def test_h5ad_round_trip_and_auto_slot(data, tmp_path):
     np.testing.assert_array_equal(_dense(sc), _truth(data))
     with pytest.raises(FileExistsError):
         bv.io.write_h5ad_sc(f, data.counts, data.obs, data.var, overwrite=False)
+
+
+@pytest.mark.parametrize("layout", ["raw", "layer"])
+def test_load_h5ad_reads_counts_from_the_slot_not_x(data, layout, tmp_path):
+    # raw keeps every gene while X is a subset; a layer can be CSC under a CSR X
+    ad = pytest.importorskip("anndata")
+    sp = pytest.importorskip("scipy.sparse")
+    counts = sp.csr_matrix(_truth(data).astype(np.float32))
+    a = ad.AnnData(X=counts * 0.37)
+    a.obs_names = data.obs["cell_id"].to_list()
+    a.var_names = data.var["gene_id"].to_list()
+    if layout == "raw":
+        a.raw = ad.AnnData(X=counts, obs=a.obs, var=a.var)
+        a = a[:, 1::2].copy()
+    else:
+        a.layers["counts"] = counts.tocsc()
+    f = tmp_path / "x.h5ad"
+    a.write_h5ad(f)
+
+    sc = bv.io.load_h5ad(tmp_path / "sc", f, qc=QC)
+    np.testing.assert_array_equal(_dense(sc), _truth(data))
+    assert sc.var()["gene_id"].to_list() == data.var["gene_id"].to_list()
+
+    multi = bv.io.load_multi_h5ad(
+        tmp_path / "multi", bv.io.prescan_h5ad_files({"a": f, "b": f}), qc=QC
+    )
+    np.testing.assert_array_equal(_dense(multi), np.tile(_truth(data), (2, 1)))
+    assert multi.var()["gene_id"].to_list() == data.var["gene_id"].to_list()
+
+
+def _anndata(data, **obs_cols):
+    """The fixture as anndata writes it: pandas string indexes and columns."""
+    ad = pytest.importorskip("anndata")
+    a = ad.AnnData(X=sp.csr_matrix(_truth(data).astype(np.float32)))
+    a.obs_names = data.obs["cell_id"].to_list()
+    a.var_names = data.var["gene_id"].to_list()
+    for name, values in obs_cols.items():
+        a.obs[name] = values
+    return a
+
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
+def test_prescan_reads_a_named_nullable_var_index(data, fmt, tmp_path):
+    ad = pytest.importorskip("anndata")
+    a = _anndata(data)
+    a.var["symbol"] = [f"S{i:02d}" for i in range(40)]
+    a.var.index.name = "ensembl"
+    f = tmp_path / f"x.{fmt}"
+    with ad.settings.override(allow_write_nullable_strings=True):
+        getattr(a, f"write_{fmt}")(f)
+    files = {"a": f, "b": f}
+
+    prescan = bv.io.prescan_h5ad_files(files)
+    assert list(prescan.universe) == data.var["gene_id"].to_list()
+    sc = bv.io.load_multi_h5ad(tmp_path / "sc", prescan, qc=QC)
+    assert sc.var()["gene_id"].to_list() == data.var["gene_id"].to_list()
+
+    by_symbol = bv.io.prescan_h5ad_files(files, var_index="symbol")
+    assert list(by_symbol.universe) == a.var["symbol"].tolist()
+
+
+def test_legacy_compound_obs_says_how_to_fix(data, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    f = tmp_path / "x.h5ad"
+    with h5py.File(f, "w") as h:
+        h["X"] = _truth(data).astype(np.float32)
+        for name, frame in (("obs", data.obs), ("var", data.var)):
+            table = np.zeros(frame.height, dtype=[("index", "S16")])
+            table["index"] = frame[frame.columns[0]].to_list()
+            h[name] = table
+    with pytest.raises(bv.BixverseError, match="re-save"):
+        bv.io.load_h5ad(tmp_path / "sc", f, qc=QC)
+
+
+@pytest.mark.parametrize("start", [2**31 - 1, -(2**31)])  # the latter is R's NA
+def test_load_h5ad_keeps_integers_beyond_int32(data, start, tmp_path):
+    big = np.arange(120, dtype=np.int64) + start
+    f = tmp_path / "x.h5ad"
+    _anndata(data, big=big).write_h5ad(f)
+    sc = bv.io.load_h5ad(tmp_path / "sc", f, qc=QC)
+    np.testing.assert_array_equal(sc.obs(cols=["big"])["big"].to_numpy(), big)
+
+
+@pytest.mark.parametrize("index_name", [None, "cell_id"])
+def test_load_h5ad_honours_cell_id_col_beside_an_index(data, index_name, tmp_path):
+    codes = [f"code{i}" for i in range(120)]
+    f = tmp_path / "x.h5ad"
+    a = _anndata(data, code=codes)
+    a.obs.index.name = index_name
+    a.write_h5ad(f)
+    sc = bv.io.load_h5ad(tmp_path / "sc", f, qc=QC, cell_id_col="code")
+    assert sc.obs()["cell_id"].to_list() == codes
+    assert sc.obs()["index"].to_list() == data.obs["cell_id"].to_list()
+    # naming the index itself stays valid
+    sc = bv.io.load_h5ad(tmp_path / "sc2", f, qc=QC, cell_id_col="_index")
+    assert sc.obs()["cell_id"].to_list() == data.obs["cell_id"].to_list()
+    with pytest.raises(bv.BixverseError, match="'cdoe' not found"):
+        bv.io.load_h5ad(tmp_path / "sc3", f, qc=QC, cell_id_col="cdoe")
+
+
+def test_a_source_to_keep_column_does_not_filter_cells(data, tmp_path):
+    f = tmp_path / "x.h5ad"
+    _anndata(data, to_keep=np.arange(120) < 10).write_h5ad(f)
+    with pytest.warns(UserWarning, match="to_keep"):
+        sc = bv.io.load_h5ad(tmp_path / "sc", f, qc=QC)
+    assert sc.cells_to_keep.size == 120
+    assert sc.obs()["to_keep_source"].sum() == 10
+
+
+def test_duplicate_ids_warn_and_are_refused_by_name(data, tmp_path):
+    obs = data.obs.with_columns(
+        cell_id=pl.Series(["twin", "twin", *data.obs["cell_id"].to_list()[2:]])
+    )
+    genes = data.var["gene_id"].to_list()
+    var = data.var.with_columns(gene_id=pl.Series(["dup", "dup", *genes[2:]]))
+    with pytest.warns(UserWarning, match="ids are not unique"):
+        sc = bv.io.load_csr(tmp_path / "sc", data.counts, obs, var, qc=QC)
+    assert sc.var()["gene_id"].to_list()[:2] == ["dup", "dup"]
+    assert sc.gene_indices([genes[5]]).tolist() == [5]
+    with pytest.raises(ValueError, match="'dup' is ambiguous"):
+        sc.gene_indices(["dup"])
+    with pytest.raises(ValueError, match="'twin' is ambiguous"):
+        sc.cell_indices(["twin"])
 
 
 def test_load_h5ad_without_raw_counts_raises(data, tmp_path):
@@ -282,6 +407,136 @@ def test_rbind_fill_unions_levels():
     assert out["n"].to_list() == [None, None, 1, 2]
 
 
+###########
+# Reloads #
+###########
+
+
+@pytest.fixture
+def other():
+    """A second, smaller experiment to load over the first."""
+    return bv.io.generate_single_cell_test_data(
+        SyntheticDataParams(n_cells=50, n_genes=40), seed=1
+    )
+
+
+def _load_with_memory(data, directory: Path) -> bv.SingleCells:
+    sc = bv.io.load_csr(directory, data.counts, data.obs, data.var, qc=QC)
+    sc.set_cells_to_keep(np.arange(10, dtype=np.uint32))
+    bv.io.save(sc)
+    return sc
+
+
+def test_failed_reload_keeps_the_old_experiment(data, other, tmp_path):
+    ad = pytest.importorskip("anndata")
+    a = ad.AnnData(X=sp.csr_matrix(_truth(other).astype(np.float32)))
+    a.obs["Batch"] = 1
+    a.obs["batch"] = 2  # collides after snake_casing, once the counts are written
+    a.write_h5ad(tmp_path / "bad.h5ad")
+    _load_with_memory(data, tmp_path / "sc")
+    files = sorted(p.name for p in (tmp_path / "sc").iterdir())
+
+    with pytest.raises(bv.BixverseError, match="Duplicate column"):
+        bv.io.load_h5ad(tmp_path / "sc", tmp_path / "bad.h5ad", qc=QC)
+
+    assert sorted(p.name for p in (tmp_path / "sc").iterdir()) == files
+    back = bv.io.load_existing(tmp_path / "sc")
+    np.testing.assert_array_equal(_dense(back), _truth(data)[:10])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="cannot replace a mapped file")
+def test_reload_replaces_the_old_experiment(data, other, tmp_path):
+    old = _load_with_memory(data, tmp_path / "sc")
+    before = _dense(old)
+
+    new = bv.io.load_csr(tmp_path / "sc", other.counts, other.obs, other.var, qc=QC)
+
+    np.testing.assert_array_equal(_dense(new), _truth(other))
+    assert sorted(p.name for p in (tmp_path / "sc").iterdir()) == [
+        "counts_cells.bin",
+        "counts_genes.bin",
+        "sc_duckdb.db",
+    ]
+    # a reader opened before the reload still holds the old file
+    np.testing.assert_array_equal(_dense(old), before)
+
+
+def test_interrupted_publish_leaves_no_stale_memory(data, other, tmp_path, monkeypatch):
+    _load_with_memory(data, tmp_path / "sc")
+    publish = bv._bixverse.publish_files
+
+    def interrupted(*args):
+        publish(*args)
+        raise KeyboardInterrupt  # Ctrl-C while the files are flushed lands here
+
+    monkeypatch.setattr(bv._bixverse, "publish_files", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        bv.io.load_csr(tmp_path / "sc", other.counts, other.obs, other.var, qc=QC)
+    assert not list((tmp_path / "sc").glob("memory_py.*"))
+
+
+def test_reload_drops_a_stale_duckdb_wal(data, other, tmp_path):
+    bv.io.load_csr(tmp_path / "sc", data.counts, data.obs, data.var, qc=QC)
+    wal = tmp_path / "sc" / "sc_duckdb.db.wal"
+    with db.connect(db.db_path(tmp_path / "sc")) as con:
+        con.execute("PRAGMA disable_checkpoint_on_shutdown")
+        con.execute("SET checkpoint_threshold = '1TB'")
+        con.execute("CREATE TABLE left_behind AS SELECT 1 AS x")
+    assert wal.exists()
+
+    sc = bv.io.load_csr(tmp_path / "sc", other.counts, other.obs, other.var, qc=QC)
+
+    assert not wal.exists()
+    assert sc.obs()["cell_id"].to_list() == other.obs["cell_id"].to_list()
+
+
+@pytest.mark.parametrize(
+    "loader",
+    [
+        "csr",
+        "h5ad",
+        "stream_h5ad",
+        "h5ad_norm",
+        "multi_h5ad",
+        "mtx",
+        "multi_mtx",
+        "tenx_h5",
+        "multi_tenx_h5",
+    ],
+)
+def test_overwrite_false_refuses_a_used_directory(data, loader, tmp_path):
+    h5ad, h5, cr = tmp_path / "x.h5ad", tmp_path / "x.h5", tmp_path / "cr"
+    bv.io.write_h5ad_sc(h5ad, data.counts, data.obs, data.var)
+    features = pl.DataFrame({"id": data.var["gene_id"], "name": data.var["gene_id"]})
+    bv.io.write_tenx_h5_sc(h5, data.counts, data.obs["cell_id"].to_list(), features)
+    bv.io.write_cellranger_output(
+        cr, data.counts, data.obs, data.var, rows="genes", format_type="tsv"
+    )
+    bv.io.load_csr(tmp_path / "sc", data.counts, data.obs, data.var, qc=QC)
+    load = {
+        "csr": lambda d, **kw: bv.io.load_csr(d, data.counts, data.obs, data.var, **kw),
+        "h5ad": lambda d, **kw: bv.io.load_h5ad(d, h5ad, **kw),
+        "stream_h5ad": lambda d, **kw: bv.io.stream_h5ad(d, h5ad, **kw),
+        "h5ad_norm": lambda d, **kw: bv.io.load_h5ad_norm(d, h5ad, "n", 1e4, **kw),
+        "multi_h5ad": lambda d, **kw: bv.io.load_multi_h5ad(
+            d, bv.io.prescan_h5ad_files({"a": h5ad, "b": h5ad}), **kw
+        ),
+        "mtx": lambda d, **kw: bv.io.load_mtx(
+            d, bv.io.get_cell_ranger_params(cr, has_hdr=True), **kw
+        ),
+        "multi_mtx": lambda d, **kw: bv.io.load_multi_mtx(
+            d, bv.io.prescan_mtx_dirs([cr, cr], ["a", "b"], has_hdr=True), **kw
+        ),
+        "tenx_h5": lambda d, **kw: bv.io.load_tenx_h5(d, h5, **kw),
+        "multi_tenx_h5": lambda d, **kw: bv.io.load_multi_tenx_h5(
+            d, bv.io.prescan_tenx_h5_files({"a": h5, "b": h5}), **kw
+        ),
+    }[loader]
+    with pytest.raises(FileExistsError):
+        load(tmp_path / "sc", qc=QC, overwrite=False)
+    assert bv.io.load_existing(tmp_path / "sc").shape == (120, 40)
+
+
 #############
 # Downloads #
 #############
@@ -456,3 +711,61 @@ def test_save_writes_a_gene_selection(data, fmt, tmp_path):
         assert got.obs_names.tolist() == ref.obs_names.tolist()
     with pytest.raises(ValueError, match="repeated"):
         save(sc, tmp_path / "bad", genes=[1, 1])
+
+
+@pytest.mark.parametrize("store", ["counts_cells.bin", "counts_genes.bin"])
+def test_verify_checks_both_store_files(data, store, tmp_path, monkeypatch):
+    csr = sp.csr_matrix(_truth(data))
+    bv.io.load_csr(tmp_path / "sc", csr, data.obs, data.var, qc=QC)
+    assert bv.io.verify(tmp_path / "sc") is True
+    path = tmp_path / "sc" / store
+    raw = bytearray(path.read_bytes())
+    # past the 128 byte header and the first chunk's length prefix and header
+    raw[128 + 8 + 32] ^= 0x01
+    path.write_bytes(bytes(raw))
+    with pytest.raises(bv.SparseFileError, match="checksum"):
+        bv.io.verify(tmp_path / "sc")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(bv.SparseFileError, match="checksum"):
+        bv.io.verify("~/sc")
+
+
+@pytest.mark.parametrize("name", ["anndata_csr_v2.zarr", "anndata_csc_v2.zarr"])
+def test_get_array_dtype_matches_the_zarr_metadata(name):
+    meta = json.loads((FIXTURES / name / "X" / "data" / ".zarray").read_text())
+    got = bv.io.get_array_dtype(FIXTURES / name, "X/data")
+    assert got == np.dtype(meta["dtype"]).name
+
+
+def test_get_array_dtype_h5ad_and_errors():
+    got = bv.io.get_array_dtype(FIXTURES / "anndata_csr.h5ad", "X/data")
+    assert got in {"int32", "int64", "uint32", "uint64", "float32", "float64"}
+    assert bv.io.get_array_dtype(FIXTURES / "anndata_csr.h5ad", "X/indptr") is not None
+    with pytest.raises(bv.BixverseError):
+        bv.io.get_array_dtype(FIXTURES / "anndata_csr.h5ad", "X/nope")
+    with pytest.raises(FileNotFoundError):
+        bv.io.get_array_dtype(FIXTURES / "missing.h5ad", "X/data")
+
+
+@pytest.mark.parametrize("gz", [False, True])
+def test_read_mtx_csr_matches_the_truth_and_the_dtype(data, tmp_path, gz):
+    bv.io.write_cellranger_output(
+        tmp_path / "cr",
+        data.counts,
+        data.obs,
+        data.var,
+        rows="genes",
+        format_type="tsv",
+    )
+    f = tmp_path / "cr" / "matrix.mtx"
+    if gz:
+        with f.open("rb") as src, gzip.open(f"{f}.gz", "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        f = Path(f"{f}.gz")
+    csr = bv.io.read_mtx_csr(f)
+    assert isinstance(csr, bv.CsrMatrix)
+    assert csr.shape == (120, 40)
+    assert csr.data.dtype == np.float32 and csr.indices.dtype == np.uint32
+    np.testing.assert_array_equal(csr.scipy_csr().toarray(), _truth(data))
+    with pytest.raises(FileNotFoundError):
+        bv.io.read_mtx_csr(tmp_path / "missing.mtx")

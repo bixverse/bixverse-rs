@@ -45,6 +45,7 @@ Worked through in [Gene set analysis and GRN inference on PBMCs](../vignettes/ba
       heading_level: 3
       members:
         - lm_activity
+        - lm_activity_matrix
         - LmActivityRes
         - prep_lm_network
 

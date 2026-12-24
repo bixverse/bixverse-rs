@@ -238,9 +238,12 @@ class SingleCellsMultiModal(SingleCells):
             )
         self.adt: AdtCounts | None = None
         self.adt_cache = ScCache()
+        # a reload drops the table but not `atac/`, which holds the old cells
+        with db.connect(self.db_path, read_only=True) as con:
+            counted = db.has_table(con, self.atac_var_table)
         self.atac: AtacInfo | None = (
             read_atac_info(self.atac_dir)
-            if (self.atac_dir / CELLS_BIN).is_file()
+            if counted and (self.atac_dir / CELLS_BIN).is_file()
             else None
         )
         self.atac_cache = ScCache()

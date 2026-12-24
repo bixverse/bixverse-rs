@@ -455,6 +455,24 @@ def reset_cells_to_keep(con: duckdb.DuckDBPyConnection) -> None:
 
 
 @beartype
+def rename_source_to_keep(con: duckdb.DuckDBPyConnection) -> None:
+    """Rename a `to_keep` column of the input, which would filter cells."""
+    names = columns(con, "obs")
+    for name in names:
+        if name.lower() != "to_keep":
+            continue
+        new = "to_keep_source"
+        while new in [n.lower() for n in names]:
+            new += "_"
+        con.execute(f"ALTER TABLE obs RENAME COLUMN {_qi(name)} TO {_qi(new)}")
+        warnings.warn(
+            f"obs column '{name}' of the input is now '{new}'; 'to_keep' is the "
+            "cell filter.",
+            stacklevel=4,
+        )
+
+
+@beartype
 def set_to_keep_column(con: duckdb.DuckDBPyConnection) -> None:
     """Add `to_keep` if missing and set it to `TRUE` wherever it is null."""
     check_table(con, "obs")

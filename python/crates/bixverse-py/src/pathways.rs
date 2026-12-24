@@ -1,6 +1,6 @@
 //! Pathway activity, HotSpot and SCENIC: the Python twins of
 //! `rs_module_scoring`, `rs_aucell`, `rs_regulon_thresholds`, `rs_vision`,
-//! `rs_vision_with_autocorrelation`, `rs_lm_activity_sc`,
+//! `rs_vision_with_autocorrelation`, `rs_lm_activity_sc`, `rs_lm_activity`,
 //! `rs_hotspot_autocor`, `rs_hotspot_gene_cor`, `rs_hotspot_cluster_genes`,
 //! `rs_scenic_gene_filter`, `rs_scenic_grn(_streaming)`, `rs_top_k_targets`,
 //! `rs_importance_threshold`, `rs_pairwise_gene_cors`, `rs_cistarget` and
@@ -14,7 +14,7 @@
 //! crates keep in `f32` widen to `float64` on the way out, as R's do.
 
 use bixverse_methods::enrichment::lm_activity::{
-    FeatureSetWeights, LmActivityParams, LmActivityRes,
+    FeatureSetWeights, LmActivityParams, LmActivityRes, lm_activity as lm_activity_dense,
 };
 use bixverse_methods::methods::cis_target::{cistarget_gene_sets, parse_rcc_type};
 use bixverse_sc::prelude::{KnnParams, ScErrors};
@@ -269,7 +269,10 @@ fn vision_autocor_dict<'py>(
 ///
 /// Dict with `es` and `p_values` (`(n_cells, n_sets)` `float64`, the latter
 /// `None` unless asked for).
-fn lm_dict<'py>(py: Python<'py>, res: LmActivityRes<f32>) -> PyResult<Bound<'py, PyDict>> {
+fn lm_dict<'py, T: Copy + Into<f64>>(
+    py: Python<'py>,
+    res: LmActivityRes<T>,
+) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("es", mat_f64(py, &res.es)?)?;
     match res.p_values {
@@ -335,20 +338,6 @@ fn links_dict<'py>(py: Python<'py>, links: Vec<ImportanceLink>) -> PyResult<Boun
     out.set_item("tf", u32_array(py, &tfs))?;
     out.set_item("importance", imp.into_pyarray(py))?;
     Ok(out)
-}
-
-/// A row-major `float64` numpy matrix as a faer view
-///
-/// ### Params
-///
-/// * `m` - The C-contiguous matrix
-///
-/// ### Returns
-///
-/// The view.
-fn mat_view_f64<'a>(m: &'a PyReadonlyArray2<'_, f64>) -> PyResult<MatRef<'a, f64>> {
-    let (r, c) = (m.shape()[0], m.shape()[1]);
-    Ok(MatRef::from_row_major_slice(m.c_slice()?, r, c))
 }
 
 ///////////////////
@@ -715,7 +704,7 @@ pub fn regulon_thresholds<'py>(
     params: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let params: BinariseParams = from_py(params, "binarisation params")?;
-    let m = mat_view_f64(&auc)?;
+    let m = mat_view(&auc)?;
     // the crate wants one row of cell scores per regulon, in f32 as AUCell
     // returns them
     let rows: Vec<Vec<f32>> = (0..m.ncols())
@@ -1053,6 +1042,36 @@ pub fn mc_lm_activity<'py>(
     let res = py
         .detach(|| calculate_lm_activity(&counts.cells(), &net, &all, Some(params), verbose))
         .map_err(BvErr::from)?;
+    lm_dict(py, res)
+}
+
+/// ULM / MLM activity scores over a dense matrix
+///
+/// The twin of `rs_lm_activity`.
+///
+/// ### Params
+///
+/// * `mat` - C-contiguous `(n_obs, n_features)` values, all finite
+/// * `net` - `(indices, weights)` per source, 0-based feature indices
+/// * `params` - `to_rust(LmActivityParams)`
+///
+/// ### Returns
+///
+/// See [lm_dict].
+#[pyfunction]
+pub fn lm_activity_mat<'py>(
+    py: Python<'py>,
+    mat: PyReadonlyArray2<'py, f64>,
+    net: Vec<PyFeatureSet<'py>>,
+    params: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let params: LmActivityParams = from_py(params, "lm activity params")?;
+    let mat = mat_view_f64(&mat)?;
+    let net = feature_sets(&net, mat.ncols())?;
+    // the crate takes features x observations
+    let res = py
+        .detach(|| lm_activity_dense(mat.transpose(), &net, Some(params)))
+        .map_err(|e| BvErr::from(ScErrors::from(e)))?;
     lm_dict(py, res)
 }
 
@@ -1412,7 +1431,7 @@ pub fn hotspot_cluster_genes<'py>(
     if z.shape()[0] != z.shape()[1] {
         return Err(PyValueError::new_err("z must be square"));
     }
-    let m = mat_view_f64(&z)?;
+    let m = mat_view(&z)?;
     let res = py.detach(|| hotspot_gene_clusters(m, fdr_threshold, min_size));
     Ok(res.into_pyarray(py).into_any())
 }
@@ -1593,7 +1612,7 @@ pub fn top_k_targets<'py>(
     by_gene: bool,
     min_value: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let m = mat_view_f64(&importance)?;
+    let m = mat_view(&importance)?;
     links_dict(py, top_k_links(m, k, by_gene, min_value))
 }
 
@@ -1618,7 +1637,7 @@ pub fn importance_threshold<'py>(
     n_sd: f64,
     min_value: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let m = mat_view_f64(&importance)?;
+    let m = mat_view(&importance)?;
     links_dict(py, importance_threshold_links(m, n_sd, min_value))
 }
 

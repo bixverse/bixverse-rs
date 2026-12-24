@@ -24,7 +24,7 @@ use zarrs::group::Group as ZGroup;
 
 use crate::h5::chunked::{H5ChunkedReader, H5Elem, Stored};
 #[cfg(feature = "zarr")]
-use crate::h5::h5ad_frame::{ColumnData, to_r_int};
+use crate::h5::h5ad_frame::{ColumnData, int_column};
 use crate::h5::tenx::read_string_dataset;
 use crate::prelude::*;
 
@@ -131,6 +131,51 @@ impl AnnFile {
                 } else {
                     None
                 }
+            }
+        }
+    }
+
+    /// The names of a `dataframe` 0.3.0 group and the position of its index
+    ///
+    /// The names are the `columns` array, or in a Zarr store the `df:columns`
+    /// attribute.
+    ///
+    /// ### Params
+    ///
+    /// * `group` - Path of the dataframe group
+    ///
+    /// ### Returns
+    ///
+    /// The names, index included, and the `df:index` attribute if present.
+    pub(crate) fn indexed_frame_names(
+        &self,
+        group: &str,
+    ) -> Result<(Vec<String>, Option<usize>), ScDataErrors> {
+        let columns = format!("{group}/columns");
+        match self {
+            Self::H5(f) => {
+                let g = f.group(group)?;
+                let index = if g.attr_names()?.iter().any(|a| a == "df:index") {
+                    Some(g.attr("df:index")?.read_scalar::<u64>()? as usize)
+                } else {
+                    None
+                };
+                Ok((self.read_strings(&columns)?, index))
+            }
+            #[cfg(feature = "zarr")]
+            Self::Zarr(store) => {
+                let g = ZGroup::open(store.clone(), &zpath(group)).map_err(zarr_err)?;
+                let attrs = g.attributes();
+                let listed = attrs
+                    .get("df:columns")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
+                let names = match listed {
+                    Some(names) => names,
+                    None => self.read_strings(&columns)?,
+                };
+                let index = attrs.get("df:index").and_then(|v| v.as_u64());
+                Ok((names, index.map(|i| i as usize)))
             }
         }
     }
@@ -395,12 +440,7 @@ impl AnnFile {
             zdt::uint64(),
         ];
         Ok(Some(if ints.contains(dt) {
-            ColumnData::Integer(
-                zread::<i64>(&arr, whole(&arr))?
-                    .into_iter()
-                    .map(to_r_int)
-                    .collect(),
-            )
+            int_column(zread::<i64>(&arr, whole(&arr))?)
         } else if *dt == zdt::float32() || *dt == zdt::float64() {
             ColumnData::Double(
                 zread::<f64>(&arr, whole(&arr))?

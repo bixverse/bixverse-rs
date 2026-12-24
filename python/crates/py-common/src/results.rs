@@ -14,9 +14,11 @@ use bixverse_sc::prelude::{CompressedSparseData2, ScErrors};
 use bixverse_sc::sc_analysis::bonsai::{BonsaiScResult, NO_NODE};
 use bixverse_sc::sc_analysis::fast_clusters::{FastClusterResult, GridStats};
 use bixverse_sc::sc_analysis::nebula::NebulaScRes;
+use bixverse_sc::sc_analysis::nmf_scores::ProgramScores;
 use bixverse_sc::sc_batch_correction::bbknn::bbknn_balanced_neighbours;
 use bixverse_sc::sc_processing::knn::pad_knn_rows;
 use bixverse_sc::sc_processing::scrublet::FinalScrubletRes;
+use faer::Mat;
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -431,6 +433,45 @@ pub fn nmf_single_dict<'py>(py: Python<'py>, res: NmfResult<f32>) -> PyResult<Bo
     out.set_item("final_loss", res.final_loss as f64)?;
     out.set_item("n_iter", res.n_iter)?;
     out.set_item("converged", res.converged)?;
+    Ok(out)
+}
+
+/// Gene scores and TPM spectra of NMF programmes as a dict
+///
+/// ### Params
+///
+/// * `py` - GIL token
+/// * `res` - The scores; `score` and `tpm` are genes x k
+/// * `usage` - The refitted usages, k x cells, when the refit ran
+///
+/// ### Returns
+///
+/// Dict with `score`, `tpm` (genes x k), `gene_mean`, `gene_sd`, `top_genes`
+/// (k x n_top, 0-based gene positions), `n_low_sd_genes`, `usage_rank` and
+/// `usage` (`None` without the refit).
+pub fn program_scores_dict<'py>(
+    py: Python<'py>,
+    res: ProgramScores,
+    usage: Option<Mat<f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("score", mat_f64(py, &res.score)?)?;
+    out.set_item("tpm", mat_f64(py, &res.tpm)?)?;
+    out.set_item("gene_mean", res.gene_mean.into_pyarray(py))?;
+    out.set_item("gene_sd", res.gene_sd.into_pyarray(py))?;
+    let n_top = res.top_genes.first().map_or(0, Vec::len);
+    let flat: Vec<u32> = res
+        .top_genes
+        .iter()
+        .flat_map(|row| row.iter().map(|&g| g as u32))
+        .collect();
+    out.set_item(
+        "top_genes",
+        flat_array(py, flat, res.top_genes.len(), n_top)?,
+    )?;
+    out.set_item("n_low_sd_genes", res.n_low_sd_genes)?;
+    out.set_item("usage_rank", res.usage_rank)?;
+    out.set_item("usage", usage.map(|u| mat_f64(py, &u)).transpose()?)?;
     Ok(out)
 }
 

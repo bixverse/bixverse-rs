@@ -3,6 +3,7 @@
 
 use bixverse_core::utils::gemm::gram;
 use faer::linalg::matmul::triangular::BlockStructure;
+use faer::prelude::{Reborrow, ReborrowMut};
 use faer::{Accum, Mat, MatRef, Par};
 use num_traits::Float;
 use rand::SeedableRng;
@@ -10,6 +11,7 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
 use rayon::prelude::*;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::prelude::*;
 use bixverse_core::core::math::pca_svd::SvdResults;
@@ -26,6 +28,9 @@ const HALS_COL_CHUNK: usize = 64;
 
 /// Rows of W per task in the column sweep.
 const HALS_ROW_TILE: usize = 256;
+
+/// Why a column of a tile of a column-major matrix can be read as a slice.
+const CONTIGUOUS: &str = "columns of a column-major matrix are contiguous";
 
 /// Multiply-adds (long side times `k^2`) from which a `k x k` Gram runs in
 /// parallel. Below it, waking the pool can cost more than the product; above
@@ -413,6 +418,49 @@ pub trait NmfInput<F: BixverseFloat> {
     /// * `out` - Output buffer `m x k`. Overwritten on return.
     fn v_ht(&self, h: MatRef<F>, out: &mut Mat<F>);
 
+    /// Restarts at rank `k` that should share their passes over V.
+    ///
+    /// One by default, for backends that gain nothing from sharing.
+    ///
+    /// ### Params
+    ///
+    /// * `k` - Number of components per restart, at least 1.
+    ///
+    /// ### Returns
+    ///
+    /// The number of restarts, at least 1.
+    fn runs_per_pass(&self, _k: usize) -> usize {
+        1
+    }
+
+    /// [`Self::wt_v`] for several left factors.
+    ///
+    /// Has to give the bits of one call per factor.
+    ///
+    /// ### Params
+    ///
+    /// * `ws` - Left factors, `m x k` each.
+    /// * `outs` - Output buffers `k x n`, one per factor. Overwritten on return.
+    fn wt_v_many(&self, ws: &[MatRef<F>], outs: &mut [&mut Mat<F>]) {
+        for (w, out) in ws.iter().zip(outs) {
+            self.wt_v(*w, out);
+        }
+    }
+
+    /// [`Self::v_ht`] for several right factors.
+    ///
+    /// Has to give the bits of one call per factor.
+    ///
+    /// ### Params
+    ///
+    /// * `hs` - Right factors, `k x n` each.
+    /// * `outs` - Output buffers `m x k`, one per factor. Overwritten on return.
+    fn v_ht_many(&self, hs: &[MatRef<F>], outs: &mut [&mut Mat<F>]) {
+        for (h, out) in hs.iter().zip(outs) {
+            self.v_ht(*h, out);
+        }
+    }
+
     /// Top-k truncated SVD of V.
     ///
     /// Used to seed NNDSVD initialisation.
@@ -564,76 +612,64 @@ where
 ///
 /// * `w` - Left factor `m x k`, updated in-place.
 /// * `d` - Gram matrix `H H^T`, shape `k x k`.
-/// * `c_mat` - Product `V H^T`, shape `m x k`.
+/// * `c_mat` - Product `V H^T`, shape `m x k`, with contiguous columns (a view
+///   of a [`Mat`], not a transposed or strided one).
 /// * `eps` - Non-negativity floor.
+///
+/// ### Panics
+///
+/// If the columns of `c_mat` are not contiguous.
 pub fn hals_sweep_cols<F>(w: &mut Mat<F>, d: MatRef<F>, c_mat: MatRef<F>, eps: F)
 where
     F: BixverseFloat + Send + Sync,
 {
-    let m = w.nrows();
     let k = w.ncols();
 
-    let w_ptr = w.as_ptr_mut() as usize;
-    let w_row_stride = w.row_stride();
-    let w_col_stride = w.col_stride();
-
-    let d_cols: Vec<F> = (0..k)
-        .flat_map(|c| (0..k).map(move |s| (s, c)))
-        .map(|(s, c)| d[(s, c)])
-        .collect();
-
     // Row i of W only reads and writes row i, so tiles of rows are processed
-    // independently, each staged row-major so the k-length dots are contiguous.
-    (0..m.div_ceil(HALS_ROW_TILE))
-        .into_par_iter()
-        .for_each_init(
-            || vec![F::zero(); HALS_ROW_TILE * k],
-            |scratch, tile| {
-                let i0 = tile * HALS_ROW_TILE;
-                let rows = HALS_ROW_TILE.min(m - i0);
-                let base = w_ptr as *mut F;
-                let offset =
-                    |i: usize, s: usize| i as isize * w_row_stride + s as isize * w_col_stride;
+    // independently. Within a tile the sum over the components runs down whole
+    // column pieces, which vectorises over the rows and keeps the order per row.
+    w.as_mut()
+        .par_row_chunks_mut(HALS_ROW_TILE)
+        .zip(c_mat.par_row_chunks(HALS_ROW_TILE))
+        .for_each(|(mut tile, c_tile)| {
+            let rows = tile.nrows();
+            let mut wd = [F::zero(); HALS_ROW_TILE];
+            for c in 0..k {
+                let dcc = d[(c, c)];
+                if dcc <= F::zero() {
+                    // Same as in the row sweep: revive instead of skipping.
+                    tile.rb_mut().col_mut(c).fill(eps);
+                    continue;
+                }
+                let inv_dcc = F::one() / dcc;
 
+                let wd = &mut wd[..rows];
+                wd.fill(F::zero());
                 for s in 0..k {
-                    for ii in 0..rows {
-                        // SAFETY: i0 + ii < m and s < k, and tiles cover disjoint rows.
-                        scratch[ii * k + s] = unsafe { *base.offset(offset(i0 + ii, s)) };
+                    let d_sc = d[(s, c)];
+                    let w_s = tile.rb().col(s).try_as_col_major().expect(CONTIGUOUS);
+                    let w_s = w_s.as_slice();
+                    for (sum, &w_is) in wd.iter_mut().zip(w_s) {
+                        *sum += w_is * d_sc;
                     }
                 }
 
-                for c in 0..k {
-                    let dcc = d_cols[c * k + c];
-                    if dcc <= F::zero() {
-                        // Same as in the row sweep: revive instead of skipping.
-                        for ii in 0..rows {
-                            scratch[ii * k + c] = eps;
-                        }
-                        continue;
-                    }
-                    let inv_dcc = F::one() / dcc;
-                    let d_col_c = &d_cols[c * k..(c + 1) * k];
-                    for ii in 0..rows {
-                        let row = &mut scratch[ii * k..(ii + 1) * k];
-                        let mut wd_ic = F::zero();
-                        for (&w_is, &d_sc) in row.iter().zip(d_col_c) {
-                            wd_ic += w_is * d_sc;
-                        }
-                        let new_val = row[c] + (c_mat[(i0 + ii, c)] - wd_ic) * inv_dcc;
-                        row[c] = if new_val > eps { new_val } else { eps };
-                    }
+                let w_c = tile
+                    .rb_mut()
+                    .col_mut(c)
+                    .try_as_col_major_mut()
+                    .expect(CONTIGUOUS);
+                let c_c = c_tile
+                    .col(c)
+                    .try_as_col_major()
+                    .expect(CONTIGUOUS)
+                    .as_slice();
+                for ((w_ic, &c_ic), &wd_ic) in w_c.as_slice_mut().iter_mut().zip(c_c).zip(&*wd) {
+                    let new_val = *w_ic + (c_ic - wd_ic) * inv_dcc;
+                    *w_ic = if new_val > eps { new_val } else { eps };
                 }
-
-                for s in 0..k {
-                    for ii in 0..rows {
-                        // SAFETY: as above; this tile is the only writer of its rows.
-                        unsafe {
-                            *base.offset(offset(i0 + ii, s)) = scratch[ii * k + s];
-                        }
-                    }
-                }
-            },
-        );
+            }
+        });
 }
 
 /// Normalise columns of W to unit L2 norm.
@@ -780,9 +816,8 @@ pub fn check_solver_args(
 /// An [`NmfResult`] containing W, H, the final reconstruction loss, the iter
 /// count, and whether the loss change between two consecutive checks (every
 /// `check_every` iterations), divided by `max(||V||_F^2, 1)`, fell below `tol`.
-/// [`CoreErrors::InvalidArgument`]
-/// (wrapped in [`MethodsErrors::Core`]) if `k` is 0 or above `min(m, n)`, or if
-/// `max_iter` or `check_every` is 0.
+/// [`CoreErrors::InvalidArgument`] (wrapped in [`MethodsErrors::Core`]) if `k`
+/// is 0 or above `min(m, n)`, or if `max_iter` or `check_every` is 0.
 pub fn nmf_hals<F, In>(
     v: &In,
     k: usize,
@@ -795,113 +830,213 @@ where
 {
     let (m, n) = v.shape();
     check_solver_args((m, n), k, opts.max_iter, opts.check_every)?;
-    let sq_frob = v.sq_frob();
 
-    let verbosity = parse_verbosity_level(verbose);
-
-    let (mut w, mut h) = match &opts.init {
+    let init = match &opts.init {
         NmfInit::Nndsvd => {
             let svd = v.top_k_svd(k)?;
             nndsvd_from_svd(&svd, k, m, n)?
         }
-        NmfInit::Random { seed } => random_init(m, n, k, sq_frob, *seed),
+        NmfInit::Random { seed } => random_init(m, n, k, v.sq_frob(), *seed),
     };
 
-    let mut wtv = Mat::<F>::zeros(k, n);
-    let mut vht = Mat::<F>::zeros(m, k);
-    let mut wtw = Mat::<F>::zeros(k, k);
-    let mut hht = Mat::<F>::zeros(k, k);
+    let mut init = Some(init);
+    let mut result = None;
+    hals_lockstep(
+        v,
+        opts,
+        1,
+        verbose,
+        || init.take().map(|factors| (0, factors)),
+        |_, res| result = Some(res),
+    );
+    Ok(result.expect("the one run handed in finishes"))
+}
 
-    let mut final_loss = F::infinity();
-    let mut last_loss = F::infinity();
-    let mut converged = false;
-    let mut n_iter = 0usize;
+/// One HALS run in flight in [`hals_lockstep`].
+struct HalsRun<F: BixverseFloat> {
+    /// Number the caller gave the run.
+    id: usize,
+    /// Left factor (m x k).
+    w: Mat<F>,
+    /// Right factor (k x n).
+    h: Mat<F>,
+    /// `W^T V`.
+    wtv: Mat<F>,
+    /// `V H^T`.
+    vht: Mat<F>,
+    /// `W^T W`.
+    wtw: Mat<F>,
+    /// `H H^T`.
+    hht: Mat<F>,
+    /// Objective at the last check.
+    last_loss: F,
+    /// Outer iterations done.
+    n_iter: usize,
+    /// Whether the last two checks were within the tolerance.
+    converged: bool,
+}
 
-    // the convergence check leaves wtw and wtv current for the unchanged w
-    let mut grams_current = false;
-
-    for iter in 0..opts.max_iter {
-        n_iter = iter + 1;
-
-        if !grams_current {
-            gram_wt_w(w.as_ref(), &mut wtw);
-            v.wt_v(w.as_ref(), &mut wtv);
-        }
-        grams_current = false;
-        hals_sweep_rows(&mut h, wtw.as_ref(), wtv.as_ref(), opts.eps);
-
-        gram_h_ht(h.as_ref(), &mut hht);
-        v.v_ht(h.as_ref(), &mut vht);
-        hals_sweep_cols(&mut w, hht.as_ref(), vht.as_ref(), opts.eps);
-
-        normalise_w_cols(&mut w, &mut h);
-
-        if n_iter.is_multiple_of(opts.check_every) {
-            gram_wt_w(w.as_ref(), &mut wtw);
-            v.wt_v(w.as_ref(), &mut wtv);
-            gram_h_ht(h.as_ref(), &mut hht);
-            grams_current = true;
-
-            let loss = compute_objective(
-                sq_frob,
-                h.as_ref(),
-                wtv.as_ref(),
-                wtw.as_ref(),
-                hht.as_ref(),
-            );
-            final_loss = loss;
-
-            if n_iter > opts.check_every {
-                if verbosity.normal_verbosity() {
-                    println!(
-                        "  NMF: Iteration {} out of {} - current loss: {:.2?}",
-                        iter + 1,
-                        opts.max_iter,
-                        loss
-                    );
-                }
-
-                let denom = if sq_frob > F::one() {
-                    sq_frob
-                } else {
-                    F::one()
-                };
-                let rel = (last_loss - loss).abs() / denom;
-                if rel < opts.tol {
-                    converged = true;
-                    if verbosity.normal_verbosity() {
-                        println!("  NMF converged successfully after {} iters", iter + 1)
-                    };
-
-                    break;
-                }
-            }
-            last_loss = loss;
+impl<F: BixverseFloat + Send + Sync> HalsRun<F> {
+    /// A run at its initial factors.
+    ///
+    /// ### Params
+    ///
+    /// * `id` - Number of the run.
+    /// * `w` - Initial left factor, `m x k`.
+    /// * `h` - Initial right factor, `k x n`.
+    ///
+    /// ### Returns
+    ///
+    /// The run, with all products still to be computed.
+    fn new(id: usize, w: Mat<F>, h: Mat<F>) -> Self {
+        let (m, n, k) = (w.nrows(), h.ncols(), w.ncols());
+        Self {
+            id,
+            w,
+            h,
+            wtv: Mat::zeros(k, n),
+            vht: Mat::zeros(m, k),
+            wtw: Mat::zeros(k, k),
+            hht: Mat::zeros(k, k),
+            last_loss: F::infinity(),
+            n_iter: 0,
+            converged: false,
         }
     }
 
-    // Defensive: `check_solver_args` rejects `max_iter = 0`, but 0 is a multiple of
-    // everything, so without this clause a zero-iteration run would report infinity.
-    if n_iter == 0 || !n_iter.is_multiple_of(opts.check_every) {
-        gram_wt_w(w.as_ref(), &mut wtw);
-        v.wt_v(w.as_ref(), &mut wtv);
-        gram_h_ht(h.as_ref(), &mut hht);
-        final_loss = compute_objective(
+    /// Evaluate the objective if it is due, and decide whether to stop.
+    ///
+    /// It is due every `check_every` iterations and after the last one. Expects
+    /// `W^T W` and `W^T V` of the current W.
+    ///
+    /// ### Params
+    ///
+    /// * `sq_frob` - Precomputed `||V||_F^2`.
+    /// * `opts` - Solver options.
+    /// * `verbosity` - Whether to report the objective.
+    ///
+    /// ### Returns
+    ///
+    /// `true` if the run is finished.
+    fn check(&mut self, sq_frob: F, opts: &HalsOpts<F>, verbosity: Verbosity) -> bool {
+        let scheduled = self.n_iter.is_multiple_of(opts.check_every);
+        let last = self.n_iter == opts.max_iter;
+        if self.n_iter == 0 || !(scheduled || last) {
+            return false;
+        }
+
+        gram_h_ht(self.h.as_ref(), &mut self.hht);
+        let loss = compute_objective(
             sq_frob,
-            h.as_ref(),
-            wtv.as_ref(),
-            wtw.as_ref(),
-            hht.as_ref(),
+            self.h.as_ref(),
+            self.wtv.as_ref(),
+            self.wtw.as_ref(),
+            self.hht.as_ref(),
         );
-    }
 
-    Ok(NmfResult {
-        w,
-        h,
-        final_loss,
-        n_iter,
-        converged,
-    })
+        if scheduled && self.n_iter > opts.check_every {
+            if verbosity.normal_verbosity() {
+                println!(
+                    "  NMF: Iteration {} out of {} - current loss: {:.2?}",
+                    self.n_iter, opts.max_iter, loss
+                );
+            }
+            let denom = if sq_frob > F::one() {
+                sq_frob
+            } else {
+                F::one()
+            };
+            self.converged = (self.last_loss - loss).abs() / denom < opts.tol;
+            if self.converged && verbosity.normal_verbosity() {
+                println!("  NMF converged successfully after {} iters", self.n_iter)
+            }
+        }
+        self.last_loss = loss;
+        self.converged || last
+    }
+}
+
+/// Run HALS on several initialisations at once, with shared passes over V.
+///
+/// Nearly all of the time goes into `W^T V` and `V H^T`, and a pass over V costs
+/// little more for several runs than for one. The runs do not influence each
+/// other: each gets the bits it would get alone. One that finishes makes room
+/// for the next, so the passes stay full until the runs are used up.
+///
+/// ### Params
+///
+/// * `v` - Input matrix backend.
+/// * `opts` - Solver options. The `init` field is ignored.
+/// * `width` - Runs in flight, at least 1.
+/// * `verbose` - Verbosity, see [`nmf_hals`].
+/// * `next` - Hands out the number and the initial `(W, H)` of the next run.
+/// * `done` - Receives the number and the result of every finished run.
+fn hals_lockstep<F, In>(
+    v: &In,
+    opts: &HalsOpts<F>,
+    width: usize,
+    verbose: usize,
+    mut next: impl FnMut() -> Option<(usize, (Mat<F>, Mat<F>))>,
+    mut done: impl FnMut(usize, NmfResult<F>),
+) where
+    F: BixverseFloat + Send + Sync,
+    In: NmfInput<F> + Sync,
+{
+    let sq_frob = v.sq_frob();
+    let verbosity = parse_verbosity_level(verbose);
+    let mut runs: Vec<HalsRun<F>> = Vec::with_capacity(width);
+
+    loop {
+        while runs.len() < width
+            && let Some((id, (w, h))) = next()
+        {
+            runs.push(HalsRun::new(id, w, h));
+        }
+        if runs.is_empty() {
+            return;
+        }
+
+        let (ws, mut outs): (Vec<_>, Vec<_>) =
+            runs.iter_mut().map(|r| (r.w.as_ref(), &mut r.wtv)).unzip();
+        v.wt_v_many(&ws, &mut outs);
+        let finished: Vec<bool> = runs
+            .par_iter_mut()
+            .map(|r| {
+                gram_wt_w(r.w.as_ref(), &mut r.wtw);
+                if r.check(sq_frob, opts, verbosity) {
+                    return true;
+                }
+                hals_sweep_rows(&mut r.h, r.wtw.as_ref(), r.wtv.as_ref(), opts.eps);
+                gram_h_ht(r.h.as_ref(), &mut r.hht);
+                false
+            })
+            .collect();
+        for i in (0..runs.len()).rev().filter(|&i| finished[i]) {
+            let run = runs.remove(i);
+            done(
+                run.id,
+                NmfResult {
+                    w: run.w,
+                    h: run.h,
+                    final_loss: run.last_loss,
+                    n_iter: run.n_iter,
+                    converged: run.converged,
+                },
+            );
+        }
+        if runs.is_empty() {
+            continue;
+        }
+
+        let (hs, mut outs): (Vec<_>, Vec<_>) =
+            runs.iter_mut().map(|r| (r.h.as_ref(), &mut r.vht)).unzip();
+        v.v_ht_many(&hs, &mut outs);
+        runs.par_iter_mut().for_each(|r| {
+            hals_sweep_cols(&mut r.w, r.hht.as_ref(), r.vht.as_ref(), opts.eps);
+            normalise_w_cols(&mut r.w, &mut r.h);
+            r.n_iter += 1;
+        });
+    }
 }
 
 //////////////////////////
@@ -927,11 +1062,13 @@ pub struct StabilisedNmfResult<F: BixverseFloat> {
 ///
 /// Runs `nmf_hals` `n_runs` times with random initialisations seeded by
 /// `base_seed + i` and column-binds the resulting `W` matrices for downstream
-/// consensus clustering. The restarts run in the caller's rayon pool, with no
-/// pool of their own: the restart level and the inner HALS products share the
-/// same threads and work stealing divides them, so a caller that limits its
-/// pool limits this function too. A thread waiting on an inner product can
-/// start another restart, so up to `n_runs` fits can be in memory at once.
+/// consensus clustering. Restarts share their passes over V where the backend
+/// gains from it ([`NmfInput::runs_per_pass`]), which changes no bit of any of
+/// them. The restarts run in the caller's rayon pool, with no pool of their
+/// own: the restart level and the inner HALS products share the same threads
+/// and work stealing divides them, so a caller that limits its pool limits
+/// this function too. Up to `runs_per_pass` fits per thread can be in memory at
+/// once, and never more than `n_runs`.
 /// The sweeps do not depend on the pool size, but the loss is a parallel float
 /// sum, so a fit right at `tol` can stop at another check.
 /// The `init` field of `opts` is ignored; random init is always used.
@@ -971,28 +1108,36 @@ where
 
     let verbosity = parse_verbosity_level(verbose);
 
-    let runs: Vec<NmfResult<F>> = (0..n_runs)
+    let (m, n) = v.shape();
+    let width = v.runs_per_pass(k);
+    let n_groups = n_runs.div_ceil(width).min(rayon::current_num_threads());
+    let queue = AtomicUsize::new(0);
+    let mut runs: Vec<(usize, NmfResult<F>)> = (0..n_groups)
         .into_par_iter()
-        .map(|i| {
-            let opts_i = HalsOpts {
-                init: NmfInit::Random {
-                    seed: base_seed.wrapping_add(i as u64),
+        .flat_map_iter(|_| {
+            let mut finished = Vec::new();
+            hals_lockstep(
+                v,
+                opts,
+                width,
+                verbose.saturating_sub(1),
+                || {
+                    let i = queue.fetch_add(1, Ordering::Relaxed);
+                    let seed = base_seed.wrapping_add(i as u64);
+                    (i < n_runs).then(|| (i, random_init(m, n, k, v.sq_frob(), seed)))
                 },
-                ..opts.clone()
-            };
-            let inner_verbose = verbose.saturating_sub(1);
-
-            let res = nmf_hals(v, k, &opts_i, inner_verbose);
-
-            if verbosity.normal_verbosity() {
-                println!(" Finished stabilised NMF run: {}", i + 1);
-            }
-
-            res
+                |i, res| {
+                    if verbosity.normal_verbosity() {
+                        println!(" Finished stabilised NMF run: {}", i + 1);
+                    }
+                    finished.push((i, res));
+                },
+            );
+            finished
         })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let (m, _) = v.shape();
+        .collect();
+    runs.sort_unstable_by_key(|&(i, _)| i);
+    let runs: Vec<NmfResult<F>> = runs.into_iter().map(|(_, res)| res).collect();
 
     let w_all = Mat::<F>::from_fn(m, k * n_runs, |row, col| {
         let run_idx = col / k;
@@ -1383,6 +1528,82 @@ mod tests {
             assert!(fingerprint(&dense, &opts, t) == ref_dense, "dense t={t}");
             assert!(fingerprint(&sparse, &opts, t) == ref_sparse, "sparse t={t}");
         }
+    }
+
+    /// Restarts that share their passes over V end with the bits, the loss and
+    /// the iteration count each has alone, whether they stop early or not.
+    #[test]
+    fn shared_passes_leave_every_restart_unchanged() {
+        let v = Mat::<f32>::from_fn(300, 200, |i, j| {
+            let x = (i * 31 + j * 17 + (i * j) % 7) % 13;
+            if x < 6 { x as f32 / 3.0 } else { 0.0 }
+        });
+        let csr = CompressedSparseData2::<f32, f32>::from_dense_matrix(
+            v.as_ref(),
+            CompressedSparseFormat::Csr,
+        );
+        let input: SparseInput<f32, f32> = SparseInput::from_primary(&csr).unwrap();
+        let (n_runs, seed) = (11, 9);
+
+        let mut stops = Vec::new();
+        for (k, max_iter) in [(4, 200), (7, 33), (30, 6)] {
+            let opts = HalsOpts::<f32>::new(max_iter, 1e-4, 1e-10, 5, NmfInit::Nndsvd);
+            let many = stabilised_nmf(&input, k, n_runs, seed, &opts, 0).unwrap();
+            for i in 0..n_runs {
+                let init = NmfInit::Random {
+                    seed: seed + i as u64,
+                };
+                let one = nmf_hals(
+                    &input,
+                    k,
+                    &HalsOpts {
+                        init,
+                        ..opts.clone()
+                    },
+                    0,
+                )
+                .unwrap();
+                assert_eq!(many.w_all.subcols(i * k, k), one.w, "k={k} run {i}");
+                assert_eq!(many.h_per_run[i], one.h, "k={k} run {i}");
+                assert_eq!(many.losses[i], one.final_loss, "k={k} run {i}");
+                assert_eq!(many.converged[i], one.converged, "k={k} run {i}");
+                stops.push(one.n_iter);
+            }
+        }
+        assert!(input.runs_per_pass(4) > 1 && input.runs_per_pass(30) == 1);
+        stops.truncate(n_runs);
+        assert!(
+            stops.iter().any(|&n| n != stops[0]),
+            "all runs stopped together, so no slot was refilled: {stops:?}"
+        );
+    }
+
+    /// The tiled W sweep gives the bits of the row by row formula, over a full
+    /// and a partial tile and with a dead component.
+    #[test]
+    fn sweep_cols_is_bit_identical_to_the_plain_loop() {
+        let (m, k, eps) = (HALS_ROW_TILE + 37, 5, 1e-6_f32);
+        let entry = |a: usize, b: usize| ((a * 31 + b * 17) % 97) as f32 / 7.0;
+        let c_mat = Mat::from_fn(m, k, |i, r| entry(i, r + 3) * 9.0);
+        let d = Mat::from_fn(k, k, |a, b| if a == 2 { 0.0 } else { entry(a + b, a * b) });
+
+        let mut got = Mat::from_fn(m, k, entry);
+        let mut want = got.clone();
+        hals_sweep_cols(&mut got, d.as_ref(), c_mat.as_ref(), eps);
+        for i in 0..m {
+            for c in 0..k {
+                if d[(c, c)] <= 0.0 {
+                    want[(i, c)] = eps;
+                    continue;
+                }
+                let mut wd = 0.0_f32;
+                for s in 0..k {
+                    wd += want[(i, s)] * d[(s, c)];
+                }
+                want[(i, c)] = (want[(i, c)] + (c_mat[(i, c)] - wd) * (1.0 / d[(c, c)])).max(eps);
+            }
+        }
+        assert_eq!(got, want);
     }
 
     /// Grams on both sides of the parallel threshold are bitwise identical for

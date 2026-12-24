@@ -699,538 +699,113 @@ pub fn fused_mul_add_simd(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
     }
 }
 
-////////////
-// SCENIC //
-////////////
-
-//////////////////
-// Accumulation //
-//////////////////
-
-/// Element-wise f32 accumulation (scalar fallback)
-///
-/// ### Params
-///
-/// * `dst` - Destination slice (mutated in place).
-/// * `src` - Source slice to add from.
-/// * `n` - Number of elements to process.
-#[inline(always)]
-fn accumulate_f32_scalar(dst: &mut [f32], src: &[f32], n: usize) {
-    for k in 0..n {
-        dst[k] += src[k];
-    }
-}
-
-/// Element-wise f32 accumulation (128-bit: SSE2 / NEON)
-///
-/// ### Params
-///
-/// * `dst` - Destination slice (mutated in place).
-/// * `src` - Source slice to add from.
-/// * `n` - Number of elements to process.
-#[inline(always)]
-fn accumulate_f32_sse(dst: &mut [f32], src: &[f32], n: usize) {
-    let chunks = n / 4;
-    unsafe {
-        let dst_ptr = dst.as_mut_ptr();
-        let src_ptr = src.as_ptr();
-        for i in 0..chunks {
-            let off = i * 4;
-            let vd = f32x4::from(*(dst_ptr.add(off) as *const [f32; 4]));
-            let vs = f32x4::from(*(src_ptr.add(off) as *const [f32; 4]));
-            *(dst_ptr.add(off) as *mut [f32; 4]) = (vd + vs).into();
-        }
-    }
-    for k in (chunks * 4)..n {
-        dst[k] += src[k];
-    }
-}
-
-/// Element-wise f32 accumulation (256-bit: AVX2)
-///
-/// ### Params
-///
-/// * `dst` - Destination slice (mutated in place).
-/// * `src` - Source slice to add from.
-/// * `n` - Number of elements to process.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn accumulate_f32_avx2(dst: &mut [f32], src: &[f32], n: usize) {
-    const W: usize = 8;
-
-    unsafe {
-        let chunks = n / W;
-        let dst_ptr = dst.as_mut_ptr();
-        let src_ptr = src.as_ptr();
-
-        for i in 0..chunks {
-            let off = i * W;
-            let vd = _mm256_loadu_ps(dst_ptr.add(off));
-            let vs = _mm256_loadu_ps(src_ptr.add(off));
-            _mm256_storeu_ps(dst_ptr.add(off), _mm256_add_ps(vd, vs));
-        }
-
-        for k in (chunks * W)..n {
-            dst[k] += src[k];
-        }
-    }
-}
-
-/// Element-wise f32 accumulation (512-bit: AVX-512F)
-///
-/// ### Params
-///
-/// * `dst` - Destination slice (mutated in place).
-/// * `src` - Source slice to add from.
-/// * `n` - Number of elements to process.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn accumulate_f32_avx512(dst: &mut [f32], src: &[f32], n: usize) {
-    const W: usize = 16;
-
-    unsafe {
-        let chunks = n / W;
-        let dst_ptr = dst.as_mut_ptr();
-        let src_ptr = src.as_ptr();
-
-        for i in 0..chunks {
-            let off = i * W;
-            let vd = _mm512_loadu_ps(dst_ptr.add(off));
-            let vs = _mm512_loadu_ps(src_ptr.add(off));
-            _mm512_storeu_ps(dst_ptr.add(off), _mm512_add_ps(vd, vs));
-        }
-
-        for k in (chunks * W)..n {
-            dst[k] += src[k];
-        }
-    }
-}
-
-/// Element-wise f32 accumulation (dispatch)
-///
-/// Computes `dst[k] += src[k]` for `k in 0..n` using the widest available
-/// SIMD. Used for prefix-sum accumulation of histogram bins over targets.
-///
-/// ### Params
-///
-/// * `dst` - Destination slice (mutated in place).
-/// * `src` - Source slice to add from.
-/// * `n` - Number of elements to process.
-#[inline]
-pub fn accumulate_f32_simd(dst: &mut [f32], src: &[f32], n: usize) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: see `fused_mul_square_sum_simd`.
-    unsafe {
-        match detect_simd_level() {
-            SimdLevel::Avx512 => accumulate_f32_avx512(dst, src, n),
-            SimdLevel::Avx2 => accumulate_f32_avx2(dst, src, n),
-            SimdLevel::Sse => accumulate_f32_sse(dst, src, n),
-            SimdLevel::Scalar => accumulate_f32_scalar(dst, src, n),
-        }
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    match detect_simd_level() {
-        SimdLevel::Sse => accumulate_f32_sse(dst, src, n),
-        _ => accumulate_f32_scalar(dst, src, n),
-    }
-}
-
 //////////////////
 // Split scores //
 //////////////////
 
-/// Split score evaluation (scalar fallback)
+/// Lanes accumulated side by side in [`side_deviation_body`], enough
+/// independent chains to hide the latency of the additions.
+const DEVIATION_LANES: usize = 16;
+
+/// Add a histogram row to the running side sums and return the squared
+/// deviation from the node mean, summed over targets.
+///
+/// Fixed-width and branch-free, so it vectorises to whatever the enclosing
+/// function enables. The dispatchers below instantiate it per instruction set.
 ///
 /// ### Params
 ///
-/// * `parent_vars` - Per-target parent node variance.
-/// * `y_sums_total` - Per-target Y sums for the full node.
-/// * `y_sum_sqs_total` - Per-target Y squared sums for the full node.
-/// * `cum_y_sums` - Cumulative Y sums at the split threshold.
-/// * `cum_y_sum_sqs` - Cumulative Y squared sums at the split threshold.
-/// * `n_targets` - Number of active targets.
-/// * `inv_nl` - 1.0 / n_left.
-/// * `inv_nr` - 1.0 / n_right.
-/// * `wl` - n_left / n.
-/// * `wr` - n_right / n.
+/// * `sums` - Per-target Y sums of the side, updated in place.
+/// * `row` - Per-target Y sums to add.
+/// * `means` - Per-target node means.
+/// * `n_side` - Samples on the side, `row` included.
 ///
 /// ### Returns
 ///
-/// Sum of per-target weighted variance reductions.
+/// `sum_k (sums[k] - n_side * means[k])^2` after the addition.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn evaluate_split_score_f32_scalar(
-    parent_vars: &[f32],
-    y_sums_total: &[f32],
-    y_sum_sqs_total: &[f32],
-    cum_y_sums: &[f32],
-    cum_y_sum_sqs: &[f32],
-    n_targets: usize,
-    inv_nl: f32,
-    inv_nr: f32,
-    wl: f32,
-    wr: f32,
+fn side_deviation_body<const N: usize>(
+    sums: &mut [f32; N],
+    row: &[f32; N],
+    means: &[f32; N],
+    n_side: f32,
 ) -> f32 {
-    let mut score = 0.0f32;
-    for k in 0..n_targets {
-        let y_sum_l = cum_y_sums[k];
-        let y_sum_sq_l = cum_y_sum_sqs[k];
-        let y_sum_r = y_sums_total[k] - y_sum_l;
-        let y_sum_sq_r = y_sum_sqs_total[k] - y_sum_sq_l;
-        let mean_l = y_sum_l * inv_nl;
-        let var_l = f32::max(0.0, y_sum_sq_l * inv_nl - mean_l * mean_l);
-        let mean_r = y_sum_r * inv_nr;
-        let var_r = f32::max(0.0, y_sum_sq_r * inv_nr - mean_r * mean_r);
-        score += parent_vars[k] - wl * var_l - wr * var_r;
-    }
-    score
-}
-
-/// Split score evaluation (128-bit: SSE2 / NEON)
-///
-/// ### Params
-///
-/// * `parent_vars` - Per-target parent node variance.
-/// * `y_sums_total` - Per-target Y sums for the full node.
-/// * `y_sum_sqs_total` - Per-target Y squared sums for the full node.
-/// * `cum_y_sums` - Cumulative Y sums at the split threshold.
-/// * `cum_y_sum_sqs` - Cumulative Y squared sums at the split threshold.
-/// * `n_targets` - Number of active targets.
-/// * `inv_nl` - 1.0 / n_left.
-/// * `inv_nr` - 1.0 / n_right.
-/// * `wl` - n_left / n.
-/// * `wr` - n_right / n.
-///
-/// ### Returns
-///
-/// Sum of per-target weighted variance reductions.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn evaluate_split_score_f32_sse(
-    parent_vars: &[f32],
-    y_sums_total: &[f32],
-    y_sum_sqs_total: &[f32],
-    cum_y_sums: &[f32],
-    cum_y_sum_sqs: &[f32],
-    n_targets: usize,
-    inv_nl: f32,
-    inv_nr: f32,
-    wl: f32,
-    wr: f32,
-) -> f32 {
-    let inv_nl_v = f32x4::splat(inv_nl);
-    let inv_nr_v = f32x4::splat(inv_nr);
-    let wl_v = f32x4::splat(wl);
-    let wr_v = f32x4::splat(wr);
-    let zero_v = f32x4::ZERO;
-    let chunks = n_targets / 4;
-    let mut acc = f32x4::ZERO;
-
-    unsafe {
-        let pv = parent_vars.as_ptr();
-        let ys = y_sums_total.as_ptr();
-        let yss = y_sum_sqs_total.as_ptr();
-        let cys = cum_y_sums.as_ptr();
-        let cyss = cum_y_sum_sqs.as_ptr();
-
-        for i in 0..chunks {
-            let off = i * 4;
-            let parent_v = f32x4::from(*(pv.add(off) as *const [f32; 4]));
-            let y_sum_l = f32x4::from(*(cys.add(off) as *const [f32; 4]));
-            let y_sum_sq_l = f32x4::from(*(cyss.add(off) as *const [f32; 4]));
-            let y_sum_r = f32x4::from(*(ys.add(off) as *const [f32; 4])) - y_sum_l;
-            let y_sum_sq_r = f32x4::from(*(yss.add(off) as *const [f32; 4])) - y_sum_sq_l;
-            let mean_l = y_sum_l * inv_nl_v;
-            let var_l = (y_sum_sq_l * inv_nl_v - mean_l * mean_l).max(zero_v);
-            let mean_r = y_sum_r * inv_nr_v;
-            let var_r = (y_sum_sq_r * inv_nr_v - mean_r * mean_r).max(zero_v);
-            acc += parent_v - wl_v * var_l - wr_v * var_r;
+    const { assert!(N.is_multiple_of(DEVIATION_LANES)) };
+    let mut acc = [0.0f32; DEVIATION_LANES];
+    for ((s, r), m) in sums
+        .as_chunks_mut::<DEVIATION_LANES>()
+        .0
+        .iter_mut()
+        .zip(row.as_chunks::<DEVIATION_LANES>().0)
+        .zip(means.as_chunks::<DEVIATION_LANES>().0)
+    {
+        for k in 0..DEVIATION_LANES {
+            s[k] += r[k];
+            let d = s[k] - n_side * m[k];
+            acc[k] += d * d;
         }
     }
-
-    let mut score = acc.reduce_add();
-    for k in (chunks * 4)..n_targets {
-        let y_sum_l = cum_y_sums[k];
-        let y_sum_sq_l = cum_y_sum_sqs[k];
-        let y_sum_r = y_sums_total[k] - y_sum_l;
-        let y_sum_sq_r = y_sum_sqs_total[k] - y_sum_sq_l;
-        let mean_l = y_sum_l * inv_nl;
-        let var_l = f32::max(0.0, y_sum_sq_l * inv_nl - mean_l * mean_l);
-        let mean_r = y_sum_r * inv_nr;
-        let var_r = f32::max(0.0, y_sum_sq_r * inv_nr - mean_r * mean_r);
-        score += parent_vars[k] - wl * var_l - wr * var_r;
-    }
-    score
+    acc.iter().sum()
 }
 
-/// Split score evaluation (256-bit: AVX2)
-///
-/// ### Params
-///
-/// * `parent_vars` - Per-target parent node variance.
-/// * `y_sums_total` - Per-target Y sums for the full node.
-/// * `y_sum_sqs_total` - Per-target Y squared sums for the full node.
-/// * `cum_y_sums` - Cumulative Y sums at the split threshold (already offset
-///   to h_base).
-/// * `cum_y_sum_sqs` - Cumulative Y squared sums at the split threshold.
-/// * `n_targets` - Number of active targets.
-/// * `inv_nl` - 1.0 / n_left.
-/// * `inv_nr` - 1.0 / n_right.
-/// * `wl` - n_left / n.
-/// * `wr` - n_right / n.
-///
-/// ### Returns
-///
-/// Sum of per-target weighted variance reductions.
+/// [`side_deviation_body`] compiled for AVX2
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn evaluate_split_score_f32_avx2(
-    parent_vars: &[f32],
-    y_sums_total: &[f32],
-    y_sum_sqs_total: &[f32],
-    cum_y_sums: &[f32],
-    cum_y_sum_sqs: &[f32],
-    n_targets: usize,
-    inv_nl: f32,
-    inv_nr: f32,
-    wl: f32,
-    wr: f32,
+#[target_feature(enable = "avx2")]
+unsafe fn side_deviation_avx2<const N: usize>(
+    sums: &mut [f32; N],
+    row: &[f32; N],
+    means: &[f32; N],
+    n_side: f32,
 ) -> f32 {
-    const W: usize = 8;
-
-    let mut score = unsafe {
-        let inv_nl_v = _mm256_set1_ps(inv_nl);
-        let inv_nr_v = _mm256_set1_ps(inv_nr);
-        let wl_v = _mm256_set1_ps(wl);
-        let wr_v = _mm256_set1_ps(wr);
-        let zero_v = _mm256_setzero_ps();
-        let chunks = n_targets / W;
-        let mut acc = _mm256_setzero_ps();
-
-        let pv = parent_vars.as_ptr();
-        let ys = y_sums_total.as_ptr();
-        let yss = y_sum_sqs_total.as_ptr();
-        let cys = cum_y_sums.as_ptr();
-        let cyss = cum_y_sum_sqs.as_ptr();
-
-        for i in 0..chunks {
-            let off = i * W;
-            let parent_v = _mm256_loadu_ps(pv.add(off));
-            let y_sum_l = _mm256_loadu_ps(cys.add(off));
-            let y_sum_sq_l = _mm256_loadu_ps(cyss.add(off));
-            let y_sum_r = _mm256_sub_ps(_mm256_loadu_ps(ys.add(off)), y_sum_l);
-            let y_sum_sq_r = _mm256_sub_ps(_mm256_loadu_ps(yss.add(off)), y_sum_sq_l);
-            let mean_l = _mm256_mul_ps(y_sum_l, inv_nl_v);
-            let var_l = _mm256_max_ps(
-                _mm256_sub_ps(
-                    _mm256_mul_ps(y_sum_sq_l, inv_nl_v),
-                    _mm256_mul_ps(mean_l, mean_l),
-                ),
-                zero_v,
-            );
-            let mean_r = _mm256_mul_ps(y_sum_r, inv_nr_v);
-            let var_r = _mm256_max_ps(
-                _mm256_sub_ps(
-                    _mm256_mul_ps(y_sum_sq_r, inv_nr_v),
-                    _mm256_mul_ps(mean_r, mean_r),
-                ),
-                zero_v,
-            );
-            let term = _mm256_sub_ps(
-                _mm256_sub_ps(parent_v, _mm256_mul_ps(wl_v, var_l)),
-                _mm256_mul_ps(wr_v, var_r),
-            );
-            acc = _mm256_add_ps(acc, term);
-        }
-
-        let mut tmp = [0.0f32; W];
-        _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
-        tmp.iter().sum::<f32>()
-    };
-
-    for k in (n_targets / W * W)..n_targets {
-        let y_sum_l = cum_y_sums[k];
-        let y_sum_sq_l = cum_y_sum_sqs[k];
-        let y_sum_r = y_sums_total[k] - y_sum_l;
-        let y_sum_sq_r = y_sum_sqs_total[k] - y_sum_sq_l;
-        let mean_l = y_sum_l * inv_nl;
-        let var_l = f32::max(0.0, y_sum_sq_l * inv_nl - mean_l * mean_l);
-        let mean_r = y_sum_r * inv_nr;
-        let var_r = f32::max(0.0, y_sum_sq_r * inv_nr - mean_r * mean_r);
-        score += parent_vars[k] - wl * var_l - wr * var_r;
-    }
-    score
+    side_deviation_body(sums, row, means, n_side)
 }
 
-/// Split score evaluation (512-bit: AVX-512F)
-///
-/// ### Params
-///
-/// * `parent_vars` - Per-target parent node variance.
-/// * `y_sums_total` - Per-target Y sums for the full node.
-/// * `y_sum_sqs_total` - Per-target Y squared sums for the full node.
-/// * `cum_y_sums` - Cumulative Y sums at the split threshold (already offset
-///   to h_base).
-/// * `cum_y_sum_sqs` - Cumulative Y squared sums at the split threshold.
-/// * `n_targets` - Number of active targets.
-/// * `inv_nl` - 1.0 / n_left.
-/// * `inv_nr` - 1.0 / n_right.
-/// * `wl` - n_left / n.
-/// * `wr` - n_right / n.
-///
-/// ### Returns
-///
-/// Sum of per-target weighted variance reductions.
+/// [`side_deviation_body`] compiled for AVX-512F
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn evaluate_split_score_f32_avx512(
-    parent_vars: &[f32],
-    y_sums_total: &[f32],
-    y_sum_sqs_total: &[f32],
-    cum_y_sums: &[f32],
-    cum_y_sum_sqs: &[f32],
-    n_targets: usize,
-    inv_nl: f32,
-    inv_nr: f32,
-    wl: f32,
-    wr: f32,
+unsafe fn side_deviation_avx512<const N: usize>(
+    sums: &mut [f32; N],
+    row: &[f32; N],
+    means: &[f32; N],
+    n_side: f32,
 ) -> f32 {
-    const W: usize = 16;
-
-    let mut score = unsafe {
-        let inv_nl_v = _mm512_set1_ps(inv_nl);
-        let inv_nr_v = _mm512_set1_ps(inv_nr);
-        let wl_v = _mm512_set1_ps(wl);
-        let wr_v = _mm512_set1_ps(wr);
-        let zero_v = _mm512_setzero_ps();
-        let chunks = n_targets / W;
-        let mut acc = _mm512_setzero_ps();
-
-        let pv = parent_vars.as_ptr();
-        let ys = y_sums_total.as_ptr();
-        let yss = y_sum_sqs_total.as_ptr();
-        let cys = cum_y_sums.as_ptr();
-        let cyss = cum_y_sum_sqs.as_ptr();
-
-        for i in 0..chunks {
-            let off = i * W;
-            let parent_v = _mm512_loadu_ps(pv.add(off));
-            let y_sum_l = _mm512_loadu_ps(cys.add(off));
-            let y_sum_sq_l = _mm512_loadu_ps(cyss.add(off));
-            let y_sum_r = _mm512_sub_ps(_mm512_loadu_ps(ys.add(off)), y_sum_l);
-            let y_sum_sq_r = _mm512_sub_ps(_mm512_loadu_ps(yss.add(off)), y_sum_sq_l);
-            let mean_l = _mm512_mul_ps(y_sum_l, inv_nl_v);
-            let var_l = _mm512_max_ps(
-                _mm512_sub_ps(
-                    _mm512_mul_ps(y_sum_sq_l, inv_nl_v),
-                    _mm512_mul_ps(mean_l, mean_l),
-                ),
-                zero_v,
-            );
-            let mean_r = _mm512_mul_ps(y_sum_r, inv_nr_v);
-            let var_r = _mm512_max_ps(
-                _mm512_sub_ps(
-                    _mm512_mul_ps(y_sum_sq_r, inv_nr_v),
-                    _mm512_mul_ps(mean_r, mean_r),
-                ),
-                zero_v,
-            );
-            let term = _mm512_sub_ps(
-                _mm512_sub_ps(parent_v, _mm512_mul_ps(wl_v, var_l)),
-                _mm512_mul_ps(wr_v, var_r),
-            );
-            acc = _mm512_add_ps(acc, term);
-        }
-
-        _mm512_reduce_add_ps(acc)
-    };
-
-    for k in (n_targets / W * W)..n_targets {
-        let y_sum_l = cum_y_sums[k];
-        let y_sum_sq_l = cum_y_sum_sqs[k];
-        let y_sum_r = y_sums_total[k] - y_sum_l;
-        let y_sum_sq_r = y_sum_sqs_total[k] - y_sum_sq_l;
-        let mean_l = y_sum_l * inv_nl;
-        let var_l = f32::max(0.0, y_sum_sq_l * inv_nl - mean_l * mean_l);
-        let mean_r = y_sum_r * inv_nr;
-        let var_r = f32::max(0.0, y_sum_sq_r * inv_nr - mean_r * mean_r);
-        score += parent_vars[k] - wl * var_l - wr * var_r;
-    }
-    score
+    side_deviation_body(sums, row, means, n_side)
 }
 
-/// Compute the total variance reduction score for a candidate split across
-/// all targets using f32 arithmetic and the widest available SIMD.
+/// Grow one side of a split by a histogram row and score it.
+///
+/// Divided by `n_left * n_right` the result is the variance reduction summed
+/// over targets.
 ///
 /// ### Params
 ///
-/// * `parent_vars` - Per-target parent node variance.
-/// * `y_sums_total` - Per-target Y sums for the full node.
-/// * `y_sum_sqs_total` - Per-target Y squared sums for the full node.
-/// * `cum_y_sums` - Cumulative Y sums at the split threshold (already offset
-///   to h_base).
-/// * `cum_y_sum_sqs` - Cumulative Y squared sums at the split threshold.
-/// * `n_targets` - Number of active targets.
-/// * `inv_nl` - 1.0 / n_left.
-/// * `inv_nr` - 1.0 / n_right.
-/// * `wl` - n_left / n.
-/// * `wr` - n_right / n.
+/// * `sums` - Per-target Y sums of the side, updated in place.
+/// * `row` - Per-target Y sums to add.
+/// * `means` - Per-target node means.
+/// * `n_side` - Samples on the side, `row` included.
 ///
 /// ### Returns
 ///
-/// Sum of per-target weighted variance reductions.
+/// `sum_k (sums[k] - n_side * means[k])^2` after the addition.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_split_score_f32_simd(
-    parent_vars: &[f32],
-    y_sums_total: &[f32],
-    y_sum_sqs_total: &[f32],
-    cum_y_sums: &[f32],
-    cum_y_sum_sqs: &[f32],
-    n_targets: usize,
-    inv_nl: f32,
-    inv_nr: f32,
-    wl: f32,
-    wr: f32,
+pub fn add_side_deviation_simd<const N: usize>(
+    sums: &mut [f32; N],
+    row: &[f32; N],
+    means: &[f32; N],
+    n_side: f32,
 ) -> f32 {
-    // Ten arguments threaded through four arms; the macro keeps the dispatch
-    // readable rather than repeating the list.
-    macro_rules! call {
-        ($f:ident) => {
-            $f(
-                parent_vars,
-                y_sums_total,
-                y_sum_sqs_total,
-                cum_y_sums,
-                cum_y_sum_sqs,
-                n_targets,
-                inv_nl,
-                inv_nr,
-                wl,
-                wr,
-            )
-        };
-    }
-
     #[cfg(target_arch = "x86_64")]
     // SAFETY: see `fused_mul_square_sum_simd`.
     unsafe {
         match detect_simd_level() {
-            SimdLevel::Avx512 => call!(evaluate_split_score_f32_avx512),
-            SimdLevel::Avx2 => call!(evaluate_split_score_f32_avx2),
-            SimdLevel::Sse => call!(evaluate_split_score_f32_sse),
-            SimdLevel::Scalar => call!(evaluate_split_score_f32_scalar),
+            SimdLevel::Avx512 => side_deviation_avx512(sums, row, means, n_side),
+            SimdLevel::Avx2 => side_deviation_avx2(sums, row, means, n_side),
+            _ => side_deviation_body(sums, row, means, n_side),
         }
     }
 
     #[cfg(not(target_arch = "x86_64"))]
-    match detect_simd_level() {
-        SimdLevel::Sse => call!(evaluate_split_score_f32_sse),
-        _ => call!(evaluate_split_score_f32_scalar),
-    }
+    side_deviation_body(sums, row, means, n_side)
 }
 
 ///////////////
@@ -1986,21 +1561,6 @@ mod tests {
             fused_mul_add_sse(&a, &b, &c, &mut fma_got);
             assert_eq!(fma_got, fma_want, "fused_mul_add sse at n {}", n);
 
-            let mut acc_want = c.clone();
-            accumulate_f32_scalar(&mut acc_want, &a, n);
-            let mut acc_got = c.clone();
-            accumulate_f32_sse(&mut acc_got, &a, n);
-            assert_eq!(acc_got, acc_want, "accumulate sse at n {}", n);
-
-            let score_ref =
-                evaluate_split_score_f32_scalar(&a, &b, &var, &c, &var, n, 0.25, 0.5, 0.4, 0.6);
-            assert_relative_eq!(
-                evaluate_split_score_f32_sse(&a, &b, &var, &c, &var, n, 0.25, 0.5, 0.4, 0.6),
-                score_ref,
-                epsilon = 1e-3,
-                max_relative = 1e-4
-            );
-
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 for (has_feature, is_512) in [
@@ -2049,28 +1609,25 @@ mod tests {
                     for (got, want) in fma_got.iter().zip(fma_want.iter()) {
                         assert_relative_eq!(got, want, epsilon = 1e-6, max_relative = 1e-6);
                     }
-
-                    let mut acc_got = c.clone();
-                    if is_512 {
-                        accumulate_f32_avx512(&mut acc_got, &a, n);
-                    } else {
-                        accumulate_f32_avx2(&mut acc_got, &a, n);
-                    }
-                    assert_eq!(acc_got, acc_want, "accumulate at n {}", n);
-
-                    let score = if is_512 {
-                        evaluate_split_score_f32_avx512(
-                            &a, &b, &var, &c, &var, n, 0.25, 0.5, 0.4, 0.6,
-                        )
-                    } else {
-                        evaluate_split_score_f32_avx2(
-                            &a, &b, &var, &c, &var, n, 0.25, 0.5, 0.4, 0.6,
-                        )
-                    };
-                    assert_relative_eq!(score, score_ref, epsilon = 1e-3, max_relative = 1e-4);
                 }
             }
         }
+    }
+
+    /// The dispatched kernel adds the row and matches the formula target by target.
+    #[test]
+    fn side_deviation_matches_the_scalar_formula() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut draw = || -> [f32; 64] { std::array::from_fn(|_| rng.random::<f32>() * 4.0) };
+        let (start, row, means) = (draw(), draw(), draw());
+        let mut sums = start;
+        let got = add_side_deviation_simd(&mut sums, &row, &means, 3.0);
+        let mut want = 0.0f32;
+        for k in 0..64 {
+            assert_eq!(sums[k], start[k] + row[k]);
+            want += (sums[k] - 3.0 * means[k]).powi(2);
+        }
+        assert_relative_eq!(got, want, max_relative = 1e-5);
     }
 
     /// A zero variance standardises to zero rather than `NaN`, on every dispatch

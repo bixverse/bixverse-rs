@@ -771,28 +771,34 @@ impl MtxSource {
     /// ### Params
     ///
     /// * `init` - Builds a worker's accumulator on its first block
-    /// * `f` - Folds one block into the worker's accumulator
+    /// * `f` - Folds one block into the worker's accumulator and returns its
+    ///   entry lines
     ///
     /// ### Returns
     ///
-    /// The accumulators of the workers that saw a block.
+    /// The accumulators of the workers that saw a block, or
+    /// [`ScDataErrors::MtxEntryCount`] when the entry lines `f` counted are not
+    /// the number the header declares.
     pub(crate) fn par_fold_blocks<A, I, F>(&self, init: I, f: F) -> Result<Vec<A>, ScDataErrors>
     where
         A: Send,
         I: Fn() -> A + Sync,
-        F: Fn(&mut A, usize, &[u8]) -> Result<(), ScDataErrors> + Sync,
+        F: Fn(&mut A, usize, &[u8]) -> Result<usize, ScDataErrors> + Sync,
     {
         // One slot per worker. A worker never runs rayon work inside `f`, so
         // it never waits on its own slot.
         let slots: Vec<Mutex<Option<A>>> = (0..rayon::current_num_threads())
             .map(|_| Mutex::new(None))
             .collect();
+        let found = AtomicUsize::new(0);
         let fold = |seq: usize, bytes: &[u8]| -> Result<(), ScDataErrors> {
             let k = rayon::current_thread_index().unwrap_or(0) % slots.len();
             let mut slot = slots[k]
                 .lock()
                 .expect("an accumulator lock is never held across a panic");
-            f(slot.get_or_insert_with(&init), seq, bytes)
+            let n = f(slot.get_or_insert_with(&init), seq, bytes)?;
+            found.fetch_add(n, Ordering::Relaxed);
+            Ok(())
         };
 
         if self.gz {
@@ -828,6 +834,14 @@ impl MtxSource {
                         fold(seq, buf)
                     },
                 )?;
+        }
+
+        let found = found.into_inner();
+        if found != self.shape[2] {
+            return Err(ScDataErrors::MtxEntryCount {
+                expected: self.shape[2],
+                found,
+            });
         }
 
         Ok(slots
@@ -932,18 +946,21 @@ fn parse_count(token: &[u8]) -> Result<u32, ScDataErrors> {
 /// ### Returns
 ///
 /// `Some((row, col, count))` with 1-based coordinates as stored, `None` for a
-/// line that is not an entry (blank, comment, too few fields), an error for a
-/// value that is not a raw count.
+/// blank or comment line, an error for any other line without the fields of an
+/// entry or with a value that is not a raw count.
 #[inline]
 fn parse_entry(line: &[u8], field: MtxField) -> Result<Option<(u32, u32, u32)>, ScDataErrors> {
     let mut i = 0;
-    let Some(row) = parse_index(line, &mut i) else {
-        return Ok(None);
-    };
     skip_blank(line, &mut i);
-    let Some(col) = parse_index(line, &mut i) else {
+    if i == line.len() || line[i] == b'%' {
         return Ok(None);
+    }
+    let invalid = || ScDataErrors::MtxEntryInvalid {
+        line: String::from_utf8_lossy(line).into_owned(),
     };
+    let row = parse_index(line, &mut i).ok_or_else(invalid)?;
+    skip_blank(line, &mut i);
+    let col = parse_index(line, &mut i).ok_or_else(invalid)?;
     if field == MtxField::Pattern {
         return Ok(Some((row, col, 1)));
     }
@@ -953,7 +970,7 @@ fn parse_entry(line: &[u8], field: MtxField) -> Result<Option<(u32, u32, u32)>, 
         i += 1;
     }
     if i == start {
-        return Ok(None);
+        return Err(invalid());
     }
     Ok(Some((row, col, parse_count(&line[start..i])?)))
 }
@@ -968,19 +985,21 @@ fn parse_entry(line: &[u8], field: MtxField) -> Result<Option<(u32, u32, u32)>, 
 ///
 /// ### Returns
 ///
-/// The first value error.
+/// The number of entry lines, or the first parse error.
 pub(crate) fn parse_block<F: FnMut(u32, u32, u32)>(
     bytes: &[u8],
     field: MtxField,
     mut f: F,
-) -> Result<(), ScDataErrors> {
+) -> Result<usize, ScDataErrors> {
+    let mut entries = 0;
     for line in bytes.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some((row, col, value)) = parse_entry(line, field)? {
+            entries += 1;
             f(row, col, value);
         }
     }
-    Ok(())
+    Ok(entries)
 }
 
 ///////////
@@ -1268,7 +1287,7 @@ impl MtxReader {
             |acc, seq, bytes| {
                 let mut order: Option<BlockOrder> = None;
                 let mut flush_err = Ok(());
-                parse_block(bytes, field, |row, col, value| {
+                let entries = parse_block(bytes, field, |row, col, value| {
                     let (cell, gene) = if cells_as_rows {
                         (row, col)
                     } else {
@@ -1325,7 +1344,7 @@ impl MtxReader {
                     }
                 }
                 acc.blocks.extend(order);
-                Ok(())
+                Ok(entries)
             },
         )?;
 
@@ -1704,7 +1723,31 @@ where
     T: Copy + Send + Sync + 'static,
     u32: AsPrimitive<T>,
 {
-    let source = MtxSource::open(path.as_ref(), cells_as_rows)?;
+    csr_from_source(
+        MtxSource::open(path.as_ref(), cells_as_rows)?,
+        cells_as_rows,
+    )
+}
+
+/// The body of [`read_mtx_csr`] on an opened source, so tests can shrink the
+/// block size and exercise the multi-block scatter on a small file.
+///
+/// ### Params
+///
+/// * `source` - The opened source
+/// * `cells_as_rows` - Orientation, as in [`read_mtx_csr`]
+///
+/// ### Returns
+///
+/// The CSR with cells as rows, counts converted to `T`.
+fn csr_from_source<T>(
+    source: MtxSource,
+    cells_as_rows: bool,
+) -> Result<CompressedSparseData2<T>, ScDataErrors>
+where
+    T: Copy + Send + Sync + 'static,
+    u32: AsPrimitive<T>,
+{
     let field = source.field;
     let [rows, cols, _] = source.shape;
     let (n_cells, n_genes) = if cells_as_rows {
@@ -1718,7 +1761,7 @@ where
         || (Vec::<BlockEntries>::new(), vec![0u32; n_cells]),
         |(blocks, cell_nnz), _, bytes| {
             let mut block = BlockEntries::default();
-            parse_block(bytes, field, |row, col, count| {
+            let entries = parse_block(bytes, field, |row, col, count| {
                 let (cell, gene) = if cells_as_rows {
                     (row, col)
                 } else {
@@ -1733,7 +1776,7 @@ where
                 block.counts.push(count);
             })?;
             blocks.push(block);
-            Ok(())
+            Ok(entries)
         },
     )?;
 
@@ -1943,9 +1986,13 @@ mod tests {
     #[test]
     fn test_parse_mtx_line_rejects_malformed_input() {
         assert_eq!(int(b""), None);
-        assert_eq!(int(b"abc"), None);
-        assert_eq!(int(b"1"), None);
-        assert_eq!(int(b"1 2"), None);
+        assert_eq!(int(b"% 1 2 3"), None);
+        for line in [&b"abc"[..], b"1", b"1 2"] {
+            assert!(matches!(
+                parse_entry(line, MtxField::Integer),
+                Err(ScDataErrors::MtxEntryInvalid { .. })
+            ));
+        }
     }
 
     ////////////
@@ -2514,7 +2561,10 @@ mod tests {
             parse_entry(b"3 4 9", MtxField::Pattern).unwrap(),
             Some((3, 4, 1))
         );
-        assert_eq!(parse_entry(b"3", MtxField::Pattern).unwrap(), None);
+        assert!(matches!(
+            parse_entry(b"3", MtxField::Pattern),
+            Err(ScDataErrors::MtxEntryInvalid { .. })
+        ));
     }
 
     /// The banner decides the field; complex, dense and symmetric files are
@@ -2726,5 +2776,115 @@ mod tests {
             .into_temp_path();
         std::fs::write(&gz, enc.finish().unwrap()).unwrap();
         assert_fixture_csr(&read_mtx_csr(&gz, false).expect("gzip"));
+    }
+
+    /////////////////
+    // Intact file //
+    /////////////////
+
+    #[test]
+    fn mtx_entry_count_must_match_the_header() {
+        // cut at a line boundary, and one line too many
+        for body in [
+            CELLS_AS_ROWS_MTX
+                .strip_suffix("3 4 9\n")
+                .unwrap()
+                .to_string(),
+            format!("{CELLS_AS_ROWS_MTX}3 2 1\n"),
+        ] {
+            let path = write_mtx(&body);
+            let err = read_mtx_csr::<_, u32>(&path, true).err();
+            assert!(
+                matches!(&err, Some(ScDataErrors::MtxEntryCount { expected: 5, .. })),
+                "{err:?}"
+            );
+            let err = MtxReader::new(&path, keep_all_qc(), true)
+                .unwrap()
+                .parse_mtx_quality(false)
+                .err();
+            assert!(
+                matches!(err, Some(ScDataErrors::MtxEntryCount { .. })),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mtx_junk_line_is_an_error() {
+        for junk in ["3 4", "x y z", "3\t", "1.5 2 3", "-1 2 3"] {
+            let path = write_mtx(&CELLS_AS_ROWS_MTX.replace("3 4 9", junk));
+            let err = read_mtx_csr::<_, u32>(&path, true).err();
+            assert!(
+                matches!(err, Some(ScDataErrors::MtxEntryInvalid { .. })),
+                "{junk:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mtx_blank_comment_crlf_and_indented_lines_still_load() {
+        let body = CELLS_AS_ROWS_MTX
+            .replace("2 2 3\n", "\n% note\n  2 2 3 \n \t\n")
+            .replace('\n', "\r\n");
+        let path = write_mtx(&body);
+        let csr = read_mtx_csr::<_, u32>(&path, true).unwrap();
+        assert_eq!(csr.data, vec![5, 7, 3, 2, 9]);
+    }
+
+    /// Blocks small enough that cells straddle them, plain and gzipped, in
+    /// every orientation and entry order, must give the same CSR as the
+    /// triplets. The fixtures above fit in one block.
+    #[test]
+    fn read_mtx_csr_matches_triplets_across_blocks() {
+        let (n_cells, n_genes) = (400, 1_500);
+        let entries = random_counts(n_cells, n_genes, 42);
+        let indptr: Vec<u64> = std::iter::once(0)
+            .chain((0..n_cells as u32).scan(0u64, |acc, c| {
+                *acc += entries.iter().filter(|e| e.0 == c).count() as u64;
+                Some(*acc)
+            }))
+            .collect();
+
+        for cells_as_rows in [true, false] {
+            for order in [
+                EntryOrder::CellMajor,
+                EntryOrder::GeneMajor,
+                EntryOrder::Shuffled,
+            ] {
+                let body = render_mtx(&entries, n_cells, n_genes, cells_as_rows, order);
+                for (gz, block_bytes) in [(false, MTX_BLOCK_BYTES), (false, 101), (true, 101)] {
+                    let mtx = if gz {
+                        write_gz(&body, 40)
+                    } else {
+                        write_mtx(&body)
+                    };
+                    let mut source = MtxSource::open(&mtx, cells_as_rows).expect("source opens");
+                    source.block_bytes = block_bytes;
+                    let csr = csr_from_source::<u32>(source, cells_as_rows).expect("csr");
+                    let name = format!("{cells_as_rows}_{order:?}_{gz}_{block_bytes}");
+                    assert_eq!(csr.shape, (n_cells, n_genes), "{name}: shape");
+                    assert_eq!(csr.indptr, indptr, "{name}: indptr");
+                    assert!(
+                        csr.indices.iter().copied().eq(entries.iter().map(|e| e.1)),
+                        "{name}: indices"
+                    );
+                    assert!(
+                        csr.data.iter().copied().eq(entries.iter().map(|e| e.2)),
+                        "{name}: data"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A value that is not a count fails the read instead of being rounded.
+    #[test]
+    fn read_mtx_csr_rejects_fractions_and_negatives() {
+        for value in ["5.5", "-5"] {
+            let mtx = write_mtx(&format!(
+                "%%MatrixMarket matrix coordinate real general\n3 4 1\n1 1 {value}\n"
+            ));
+            assert!(read_mtx_csr::<_, u32>(&mtx, true).is_err(), "{value}");
+        }
     }
 }

@@ -6,7 +6,7 @@ Every public entry point, grouped by module. Generated from each module's
 Grep this file to check whether a function exists before calling it, then
 `help(bv.<module>.<name>)` or `inspect.signature()` for how to call it.
 
-Version: 0.6.1.
+Version: 0.7.0.
 
 ## bv
 
@@ -67,6 +67,7 @@ Getting counts into an experiment directory, and back out.
 - `generate_dialogue_test_data`: Synthetic counts with a planted multicellular programme, for DIALOGUE.
 - `generate_single_cell_test_data`: Synthetic RNA counts with planted cell types.
 - `generate_single_cell_test_data_adt`: Synthetic ADT counts, cell for cell with `generate_single_cell_test_data`.
+- `get_array_dtype`: Element type on disk of an array in an h5ad file or anndata Zarr store.
 - `get_cell_ranger_params`: The mtx parameters for a Cell Ranger output directory.
 - `get_h5ad_dimensions`: Dimensions and storage layout of an h5ad file or anndata Zarr store.
 - `get_tenx_h5_metadata`: Detect the layout of a 10x h5 file and read its dimensions.
@@ -86,6 +87,7 @@ Getting counts into an experiment directory, and back out.
 - `prescan_mtx_dirs`: Prescan several CellRanger style mtx directories for a multi-file load.
 - `prescan_tenx_h5_files`: Prescan several 10x h5 files for a multi-file load.
 - `read_h5ad_metadata`: Read the obs and var tables and the layout of an h5ad file or Zarr store.
+- `read_mtx_csr`: Read a plain or gzipped mtx file into an in-memory cells x genes CSR.
 - `read_tenx_h5_metadata`: Read the barcode and feature tables and the layout of a 10x h5 file.
 - `save`: Write the map's index sets and the cache next to the stores.
 - `save_h5ad`: Write an experiment to a scanpy-ready h5ad file.
@@ -93,6 +95,7 @@ Getting counts into an experiment directory, and back out.
 - `stream_h5ad`: `load_h5ad` with `h5ad_streaming=True`.
 - `to_anndata`: Build a scanpy-ready `anndata.AnnData` from an experiment.
 - `upgrade_sc_store`: Convert a v3 or v4 store to the v5 format in place.
+- `verify`: Check every stored chunk of both count files against its checksum.
 - `write_cellranger_output`: Write counts as a CellRanger style trio.
 - `write_h5ad_sc`: Write in-memory counts to a sparse h5ad file.
 - `write_tenx_h5_sc`: Write in-memory counts to a 10x h5 file.
@@ -283,6 +286,7 @@ Gene set scores, HotSpot gene modules and SCENIC regulons.
 - `hotspot_gene_cor`: HotSpot gene-gene local correlations.
 - `identify_tf_to_genes`: TF to gene links from the importances.
 - `lm_activity`: ULM / MLM activity scores (decoupler style).
+- `lm_activity_matrix`: ULM / MLM activity scores of a matrix or a named statistic vector.
 - `module_scores`: Module activity scores.
 - `prep_lm_network`: A source-target network as weighted gene sets.
 - `run_cistarget`: CisTarget motif enrichment of gene sets.
@@ -315,19 +319,29 @@ Ligand-receptor analysis, two ways: CellPhoneDB on the expression in your
 Non-negative matrix factorisation of the counts into gene programmes.
 
 - `ConsensusNmfResult`: Consensus HALS NMF.
+- `MetaProgramsResult`: Gene programmes that recur across samples.
 - `NmfKSweepResult`: A consensus NMF k sweep.
 - `NmfResult`: A single HALS NMF run.
+- `ProgramMatchResult`: The programmes of two fits matched to each other.
+- `SpectraScoreResult`: Gene scores and TPM spectra of the programmes of one NMF fit.
 - `StabilisedNmfResult`: Randomly initialised HALS NMF restarts.
+- `UsageTestResult`: Programme usage compared between two groups of samples.
 - `consensus_nmf`: Consensus HALS NMF (cNMF).
 - `get_best_run`: The lowest loss run as an `NmfResult`.
 - `get_data`: The cell usages as an obs frame for `add_obs`: one
 - `get_h`: The cell usages: `(k, n_cells)`, one per run for
 - `get_params`: The parameters of the run.
+- `get_scores`: The gene scores or the TPM spectra, one column per programme.
 - `get_stability`: The consensus diagnostics.
+- `get_top_genes`: The top scoring genes of every programme, best first.
 - `get_w`: The gene loadings: `gene_id` and one column per
+- `match_programs`: Match the programmes of two NMF fits by their gene scores.
+- `meta_programs`: Build meta-programmes, the gene programmes that recur across samples.
 - `nmf`: One HALS NMF run.
 - `nmf_k_sweep`: Consensus NMF over a range of k.
+- `spectra_score`: Score every gene against the programmes of an NMF fit, as cNMF does.
 - `stabilised_nmf`: Randomly initialised HALS NMF restarts.
+- `usage_test`: Test each programme for a usage difference between two groups of samples.
 
 ## bv.dialogue
 

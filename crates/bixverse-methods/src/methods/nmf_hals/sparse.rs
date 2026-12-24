@@ -1,53 +1,37 @@
 //! Sparse backend for NMF. Holds the chosen layer of V as CSC and CSR with
-//! storage type `S`; widens to compute type `F` per element inside two
-//! hand-rolled spMM kernels.
+//! storage type `S`; widens to compute type `F` per element inside the
+//! spMM kernel behind both products.
 
-use faer::{Mat, MatRef};
+use faer::{ColRef, Mat, MatMut, MatRef};
 use num_traits::{Float, ToPrimitive};
 use rayon::prelude::*;
 
 use super::NmfInput;
 use crate::prelude::*;
 use bixverse_core::core::math::pca_svd::SvdResults;
-use bixverse_core::core::math::sparse::sparse_svd_lanczos;
+use bixverse_core::core::math::sparse::{RowBlock, accumulate_rows, sparse_svd_lanczos};
 use bixverse_core::core::math::vector_helpers::sum_sq_f64;
+
+////////////
+// Consts //
+////////////
+
+/// Rows of the dense factors copied to row-major at once. The tile stays in the
+/// L1 cache, so every column is read and every row written in one stretch
+const PACK_ROW_TILE: usize = 256;
+
+/// Lines of V per task. Their sums are staged row-major and written out column by
+/// column, one cache line of `f32` each
+const LINE_TILE: usize = 16;
+
+/// Columns of dense factors one pass over V serves, summed over the restarts that
+/// share it. More of them share the cost of reading V, but stretch the rows of W
+/// over more cache lines. The optimum is flat, so the value is not tuned finely
+const PASS_COLUMNS: usize = 24;
 
 /////////////
 // Helpers //
 /////////////
-
-/// Cast and validate a slice of values for NMF input.
-///
-/// Casts each element from `T` to `S`, then checks finiteness and
-/// non-negativity.
-///
-/// ### Params
-///
-/// * `src` - Source slice to cast and validate.
-///
-/// ### Returns
-///
-/// A validated `Vec<S>`, or [`MethodsErrors::NmfNonFinite`] if any cast
-/// value is non-finite, or [`MethodsErrors::NmfNonNegativeViolated`] if
-/// any cast value is negative.
-fn cast_and_validate<T, S>(src: &[T]) -> Result<Vec<S>, MethodsErrors>
-where
-    T: Copy + Into<S>,
-    S: Float,
-{
-    let mut out = Vec::with_capacity(src.len());
-    for &v in src {
-        let s: S = v.into();
-        if !s.is_finite() {
-            return Err(MethodsErrors::NmfNonFinite);
-        }
-        if s < S::zero() {
-            return Err(MethodsErrors::NmfNonNegativeViolated);
-        }
-        out.push(s);
-    }
-    Ok(out)
-}
 
 /// Squared Frobenius norm of a flat data buffer.
 ///
@@ -70,176 +54,64 @@ where
     F::from_f64(sum_sq_f64(data)).unwrap()
 }
 
-/// Build a matched (CSR, CSC) pair from a source matrix and its transpose.
+/// Sparse times several dense factors, parallel over the compressed axis of V.
 ///
-/// Branches on the source orientation so the returned tuple is always
-/// `(csr, csc)` regardless of which was passed as `source`.
+/// `out[(i, r)] = sum over the entries of line i of V of v * x[(minor, r)]`, for
+/// every pair of `xs` and `outs`. The CSC of V with `W` gives `(W^T V)^T`, the
+/// CSR of V with `H^T` gives `V H^T`. All factors share one pass over V, as
+/// reading an entry costs more than another vector of multiply-adds.
 ///
 /// ### Params
 ///
-/// * `source` - The primary sparse matrix.
-/// * `other` - Its transpose in the opposite format.
-/// * `source_cast` - Cast non-zero values for `source`.
-/// * `other_cast` - Cast non-zero values for `other`.
-/// * `shape` - Logical shape `(m, n)` of the matrix.
-///
-/// ### Returns
-///
-/// A `(csr, csc)` pair with indices and indptr borrowed from the inputs.
-fn build_pair<S, T, U>(
-    source: &CompressedSparseData2<T, U>,
-    other: CompressedSparseData2<T, U>,
-    source_cast: Vec<S>,
-    other_cast: Vec<S>,
-    shape: (usize, usize),
-) -> (CompressedSparseData2<S>, CompressedSparseData2<S>)
+/// * `v` - V compressed along the rows of `outs`.
+/// * `xs` - Dense factors, `n_minor x k` each.
+/// * `outs` - Outputs, `n_major x k` each. Overwritten on return.
+fn spmm<S, F>(v: &CompressedSparseData2<S>, xs: &[MatRef<F>], outs: Vec<MatMut<F>>)
 where
-    S: Clone,
-    T: Clone,
-    U: Clone,
+    S: BixverseNumeric + Into<F> + Sync,
+    F: BixverseFloat + Send + Sync,
 {
-    match source.cs_type {
-        CompressedSparseFormat::Csr => {
-            let csr = CompressedSparseData2 {
-                data: source_cast,
-                indices: source.indices.clone(),
-                indptr: source.indptr.clone(),
-                cs_type: CompressedSparseFormat::Csr,
-                data_2: None,
-                shape,
-            };
-            let csc = CompressedSparseData2 {
-                data: other_cast,
-                indices: other.indices,
-                indptr: other.indptr,
-                cs_type: CompressedSparseFormat::Csc,
-                data_2: None,
-                shape,
-            };
-            (csr, csc)
-        }
-        CompressedSparseFormat::Csc => {
-            let csc = CompressedSparseData2 {
-                data: source_cast,
-                indices: source.indices.clone(),
-                indptr: source.indptr.clone(),
-                cs_type: CompressedSparseFormat::Csc,
-                data_2: None,
-                shape,
-            };
-            let csr = CompressedSparseData2 {
-                data: other_cast,
-                indices: other.indices,
-                indptr: other.indptr,
-                cs_type: CompressedSparseFormat::Csr,
-                data_2: None,
-                shape,
-            };
-            (csr, csc)
-        }
+    // row-major, so the entries picked by a non-zero are contiguous
+    let columns: Vec<ColRef<F>> = xs.iter().flat_map(|x| x.col_iter()).collect();
+    let mut rows = RowBlock::<F>::zeros(xs[0].nrows(), columns.len());
+    let width = rows.width();
+    rows.as_mut_slice()
+        .par_chunks_mut(PACK_ROW_TILE * width)
+        .enumerate()
+        .for_each(|(t, tile)| {
+            let n_rows = tile.len() / width;
+            for (r, col) in columns.iter().enumerate() {
+                let col = col.subrows(t * PACK_ROW_TILE, n_rows);
+                for (row, &x) in tile.chunks_exact_mut(width).zip(col.iter()) {
+                    row[r] = x;
+                }
+            }
+        });
+
+    // the piece of every output that belongs to a tile of lines
+    let n_tiles = outs[0].nrows().div_ceil(LINE_TILE);
+    let mut pieces: Vec<Vec<MatMut<F>>> = (0..n_tiles).map(|_| Vec::new()).collect();
+    for out in outs {
+        pieces
+            .par_iter_mut()
+            .zip(out.par_row_chunks_mut(LINE_TILE))
+            .for_each(|(tile, piece)| tile.push(piece));
     }
-}
 
-/// Sparse W^T V via CSC.
-///
-/// Computes `out = W^T V` using the CSC layout of V, parallelising over output
-/// columns.
-///
-/// ### Params
-///
-/// * `csc` - CSC representation of V, shape `m x n`.
-/// * `w` - Left factor, shape `m x k`.
-/// * `out` - Output buffer `k x n`. Overwritten on return.
-fn spmm_csc_wt_v<S, F>(csc: &CompressedSparseData2<S>, w: MatRef<F>, out: &mut Mat<F>)
-where
-    S: BixverseNumeric + Into<F> + Sync,
-    F: BixverseFloat + Send + Sync,
-{
-    let n = csc.shape.1;
-    let k = w.ncols();
-
-    // W^T, so the k entries of row i of W are contiguous per non-zero
-    let mut wt = Mat::<F>::zeros(k, w.nrows());
-    wt.par_col_iter_mut().enumerate().for_each(|(i, mut col)| {
-        for r in 0..k {
-            col[r] = w[(i, r)];
-        }
-    });
-
-    let out_ptr = out.as_ptr_mut() as usize;
-    let out_row_stride = out.row_stride();
-    let out_col_stride = out.col_stride();
-
-    (0..n).into_par_iter().for_each_init(
-        || vec![F::zero(); k],
-        |acc, j| {
-            acc.fill(F::zero());
-
-            let start = csc.indptr[j] as usize;
-            let end = csc.indptr[j + 1] as usize;
-            for idx in start..end {
-                let i = csc.indices[idx] as usize;
-                let val_f: F = csc.data[idx].into();
-                for (a, &w_ir) in acc.iter_mut().zip(wt.col_as_slice(i)) {
-                    *a += val_f * w_ir;
-                }
+    pieces.into_par_iter().enumerate().for_each_init(
+        || vec![F::zero(); LINE_TILE * width],
+        |sums, (t, tile)| {
+            let n_lines = tile[0].nrows();
+            for (line, acc) in sums.chunks_exact_mut(width).take(n_lines).enumerate() {
+                let i = t * LINE_TILE + line;
+                let start = v.indptr[i] as usize;
+                let end = v.indptr[i + 1] as usize;
+                accumulate_rows(&v.indices[start..end], &v.data[start..end], &rows, acc);
             }
-
-            let base = out_ptr as *mut F;
-            for r in 0..k {
-                unsafe {
-                    let ptr =
-                        base.offset(r as isize * out_row_stride + j as isize * out_col_stride);
-                    *ptr = acc[r];
-                }
-            }
-        },
-    );
-}
-
-/// Sparse V H^T via CSR.
-///
-/// Computes `out = V H^T` using the CSR layout of V, parallelising over output
-/// rows.
-///
-/// ### Params
-///
-/// * `csr` - CSR representation of V, shape `m x n`.
-/// * `h` - Right factor, shape `k x n`.
-/// * `out` - Output buffer `m x k`. Overwritten on return.
-fn spmm_csr_v_ht<S, F>(csr: &CompressedSparseData2<S>, h: MatRef<F>, out: &mut Mat<F>)
-where
-    S: BixverseNumeric + Into<F> + Sync,
-    F: BixverseFloat + Send + Sync,
-{
-    let m = csr.shape.0;
-    let k = h.nrows();
-
-    let out_ptr = out.as_ptr_mut() as usize;
-    let out_row_stride = out.row_stride();
-    let out_col_stride = out.col_stride();
-
-    (0..m).into_par_iter().for_each_init(
-        || vec![F::zero(); k],
-        |acc, i| {
-            acc.fill(F::zero());
-
-            let start = csr.indptr[i] as usize;
-            let end = csr.indptr[i + 1] as usize;
-            for idx in start..end {
-                let j = csr.indices[idx] as usize;
-                let val_f: F = csr.data[idx].into();
-                for r in 0..k {
-                    acc[r] += val_f * h[(r, j)];
-                }
-            }
-
-            let base = out_ptr as *mut F;
-            for r in 0..k {
-                unsafe {
-                    let ptr =
-                        base.offset(i as isize * out_row_stride + r as isize * out_col_stride);
-                    *ptr = acc[r];
+            let columns = tile.into_iter().flat_map(|piece| piece.col_iter_mut());
+            for (r, col) in columns.enumerate() {
+                for (slot, acc) in col.iter_mut().zip(sums.chunks_exact(width)) {
+                    *slot = acc[r];
                 }
             }
         },
@@ -277,8 +149,8 @@ where
 {
     /// Construct a [`SparseInput`] from the primary data layer of `matrix`.
     ///
-    /// Casts and validates `data`, derives the transpose, and builds the
-    /// matched (CSR, CSC) pair.
+    /// Casts and validates a copy of `data`, derives the transpose, and builds
+    /// the matched (CSR, CSC) pair.
     ///
     /// ### Params
     ///
@@ -293,21 +165,13 @@ where
         T: BixverseNumeric + Into<S>,
         U: BixverseNumeric,
     {
-        let shape = matrix.shape;
-        let other = matrix.transform_single_layer(false)?;
-
-        let primary: Vec<S> = cast_and_validate::<T, S>(&matrix.data)?;
-        let secondary: Vec<S> = other.data.iter().map(|&v| v.into()).collect();
-
-        let (csr, csc) = build_pair(matrix, other, primary, secondary, shape);
-        let sq_frob = compute_sq_frob::<S, F>(&csr.data);
-
-        Ok(Self {
-            csr,
-            csc,
-            sq_frob,
-            shape,
-        })
+        Self::from_values(
+            matrix.data.iter().map(|&v| v.into()).collect(),
+            matrix.indices.clone(),
+            matrix.indptr.clone(),
+            matrix.cs_type,
+            matrix.shape,
+        )
     }
 
     /// Construct a [`SparseInput`] from the secondary data layer of `matrix`.
@@ -330,19 +194,95 @@ where
         T: BixverseNumeric,
         U: BixverseNumeric + Into<S>,
     {
-        let shape = matrix.shape;
-        let other = matrix.transform_single_layer(true)?;
-
-        let m_data2 = matrix
+        let values = matrix
             .data_2
             .as_ref()
             .ok_or(CoreErrors::Data2NotAvailable)?;
-        let o_data2 = other.data_2.as_ref().ok_or(CoreErrors::Data2NotAvailable)?;
+        Self::from_values(
+            values.iter().map(|&v| v.into()).collect(),
+            matrix.indices.clone(),
+            matrix.indptr.clone(),
+            matrix.cs_type,
+            matrix.shape,
+        )
+    }
 
-        let primary: Vec<S> = cast_and_validate::<U, S>(m_data2)?;
-        let secondary: Vec<S> = o_data2.iter().map(|&v| v.into()).collect();
+    /// Construct a [`SparseInput`] from a matrix nobody else needs.
+    ///
+    /// Keeps the buffers as one of the two layouts, so the peak is the matched
+    /// pair itself.
+    ///
+    /// ### Params
+    ///
+    /// * `matrix` - Source sparse matrix, either layout. Consumed.
+    /// * `use_second_layer` - Factorise `data_2` rather than `data`.
+    ///
+    /// ### Returns
+    ///
+    /// The [`SparseInput`], or the errors of [`Self::from_primary`] and
+    /// [`Self::from_secondary`].
+    pub fn from_owned(
+        matrix: CompressedSparseData2<S>,
+        use_second_layer: bool,
+    ) -> Result<Self, MethodsErrors> {
+        let values = if use_second_layer {
+            matrix.data_2.ok_or(CoreErrors::Data2NotAvailable)?
+        } else {
+            matrix.data
+        };
+        Self::from_values(
+            values,
+            matrix.indices,
+            matrix.indptr,
+            matrix.cs_type,
+            matrix.shape,
+        )
+    }
 
-        let (csr, csc) = build_pair(matrix, other, primary, secondary, shape);
+    /// Validate the values, derive the transpose and cache the norm.
+    ///
+    /// ### Params
+    ///
+    /// * `data` - Non-zero values.
+    /// * `indices` - Minor index of every value.
+    /// * `indptr` - Offsets of the major axis.
+    /// * `cs_type` - Layout of the three.
+    /// * `shape` - Logical shape `(m, n)` of V.
+    ///
+    /// ### Returns
+    ///
+    /// A [`SparseInput`], or [`MethodsErrors::NmfNonFinite`] /
+    /// [`MethodsErrors::NmfNonNegativeViolated`] if validation fails.
+    fn from_values(
+        data: Vec<S>,
+        indices: Vec<u32>,
+        indptr: Vec<u64>,
+        cs_type: CompressedSparseFormat,
+        shape: (usize, usize),
+    ) -> Result<Self, MethodsErrors> {
+        for v in &data {
+            if !v.is_finite() {
+                return Err(MethodsErrors::NmfNonFinite);
+            }
+            if *v < S::zero() {
+                return Err(MethodsErrors::NmfNonNegativeViolated);
+            }
+        }
+
+        let source = CompressedSparseData2 {
+            data,
+            indices,
+            indptr,
+            cs_type,
+            data_2: None,
+            shape,
+        };
+        let other = source.transform_single_layer(false)?;
+        let (csr, csc) = if source.cs_type.is_csr() {
+            (source, other)
+        } else {
+            (other, source)
+        };
         let sq_frob = compute_sq_frob::<S, F>(&csr.data);
 
         Ok(Self {
@@ -392,11 +332,29 @@ where
     }
 
     fn wt_v(&self, w: MatRef<F>, out: &mut Mat<F>) {
-        spmm_csc_wt_v::<S, F>(&self.csc, w, out);
+        self.wt_v_many(&[w], &mut [out]);
     }
 
     fn v_ht(&self, h: MatRef<F>, out: &mut Mat<F>) {
-        spmm_csr_v_ht::<S, F>(&self.csr, h, out);
+        self.v_ht_many(&[h], &mut [out]);
+    }
+
+    fn runs_per_pass(&self, k: usize) -> usize {
+        (PASS_COLUMNS / k).max(1)
+    }
+
+    fn wt_v_many(&self, ws: &[MatRef<F>], outs: &mut [&mut Mat<F>]) {
+        let outs = outs.iter_mut().map(|o| o.as_mut().transpose_mut());
+        spmm::<S, F>(&self.csc, ws, outs.collect());
+    }
+
+    fn v_ht_many(&self, hs: &[MatRef<F>], outs: &mut [&mut Mat<F>]) {
+        let hs: Vec<MatRef<F>> = hs.iter().map(|h| h.transpose()).collect();
+        spmm::<S, F>(
+            &self.csr,
+            &hs,
+            outs.iter_mut().map(|o| o.as_mut()).collect(),
+        );
     }
 
     fn top_k_svd(&self, k: usize) -> Result<SvdResults<F>, MethodsErrors> {
@@ -499,7 +457,7 @@ mod tests {
         assert!(matches!(err, MethodsErrors::NmfNonFinite));
     }
 
-    /// The hand-rolled CSC `W^T V` kernel agrees with the dense faer matmul.
+    /// The CSC `W^T V` product agrees with the dense faer matmul.
     #[test]
     fn wt_v_matches_dense() {
         let (csr, dense) = fixture_csr();
@@ -518,7 +476,7 @@ mod tests {
         }
     }
 
-    /// The hand-rolled CSR `V H^T` kernel agrees with the dense faer matmul.
+    /// The CSR `V H^T` product agrees with the dense faer matmul.
     #[test]
     fn v_ht_matches_dense() {
         let (csr, dense) = fixture_csr();
@@ -537,7 +495,7 @@ mod tests {
         }
     }
 
-    /// A CSC source takes the other arm of `build_pair`, and must still yield the same products.
+    /// A CSC source yields the same products as a CSR one.
     #[test]
     fn csc_input_produces_same_products() {
         // Same logical matrix but constructed as CSC.
@@ -572,6 +530,68 @@ mod tests {
         }
     }
 
+    /// Both products against the plain loop, bit for bit, over factor widths on
+    /// either side of the lane sizes and with an empty column and row in V.
+    fn check_products_against_plain_loop<F>()
+    where
+        F: BixverseFloat + BixverseSimd + std::iter::Sum,
+    {
+        let (m, n) = (41usize, 13usize);
+        let float = |x: f64| F::from_f64(x).unwrap();
+        let (mut data, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0u64]);
+        for i in 0..m {
+            for j in 0..n {
+                if i != 7 && j != 5 && (i * 7 + j * 3) % 4 < 2 {
+                    data.push(float(1.0 / (1.0 + i as f64 + 0.3 * j as f64)));
+                    indices.push(j as u32);
+                }
+            }
+            indptr.push(data.len() as u64);
+        }
+        let csr = CompressedSparseData2::<F, F>::new_csr(&data, &indices, &indptr, None, (m, n));
+        let csc = csr.transform_single_layer(false).unwrap();
+        let input: SparseInput<F, F> = SparseInput::from_primary(&csr).unwrap();
+        let entry = |a: usize, b: usize| float(((a * 31 + b * 17) % 97) as f64 / 7.0);
+        let entries = |x: &CompressedSparseData2<F, F>, major: usize| {
+            x.indptr[major] as usize..x.indptr[major + 1] as usize
+        };
+
+        for k in [1usize, 4, 7, 9, 13, 17, 21, 25, 32, 33, 50] {
+            let w = Mat::from_fn(m, k, entry);
+            let mut wtv = Mat::from_fn(k, n, |_, _| float(-1.0));
+            input.wt_v(w.as_ref(), &mut wtv);
+            for j in 0..n {
+                for r in 0..k {
+                    let mut acc = F::zero();
+                    for p in entries(&csc, j) {
+                        acc += csc.data[p] * w[(csc.indices[p] as usize, r)];
+                    }
+                    assert_eq!(wtv[(r, j)], acc, "wt_v k={k} r={r} j={j}");
+                }
+            }
+
+            let h = Mat::from_fn(k, n, entry);
+            let mut vht = Mat::from_fn(m, k, |_, _| float(-1.0));
+            input.v_ht(h.as_ref(), &mut vht);
+            for i in 0..m {
+                for r in 0..k {
+                    let mut acc = F::zero();
+                    for p in entries(&csr, i) {
+                        acc += csr.data[p] * h[(r, csr.indices[p] as usize)];
+                    }
+                    assert_eq!(vht[(i, r)], acc, "v_ht k={k} i={i} r={r}");
+                }
+            }
+        }
+    }
+
+    /// The padded fixed-width kernel adds in the same order as the plain loop.
+    #[test]
+    fn products_are_bit_identical_to_plain_loop() {
+        check_products_against_plain_loop::<f32>();
+        check_products_against_plain_loop::<f64>();
+    }
+
     /// `from_secondary` reads the `data_2` layer, so the cached norm comes from it, not `data`.
     #[test]
     fn from_secondary_uses_data_2() {
@@ -591,6 +611,37 @@ mod tests {
         // sq_frob is from data_2, not data
         let expected: f64 = data_2.iter().map(|v| v * v).sum();
         assert!((sparse_in.sq_frob() - expected).abs() < 1e-12);
+    }
+
+    /// An owned matrix gives the layers and norm of the borrowed constructors,
+    /// from either layout and either layer.
+    #[test]
+    fn from_owned_matches_the_borrowed_constructors() {
+        let (csr, _) = fixture_csr();
+        let csr = CompressedSparseData2 {
+            data_2: Some(csr.data.iter().map(|v| v * 0.1).collect()),
+            ..csr
+        };
+        for matrix in [csr.transform(), csr] {
+            for second in [false, true] {
+                let want: SparseInput<f64, f64> = if second {
+                    SparseInput::from_secondary(&matrix).unwrap()
+                } else {
+                    SparseInput::from_primary(&matrix).unwrap()
+                };
+                let got: SparseInput<f64, f64> =
+                    SparseInput::from_owned(matrix.clone(), second).unwrap();
+                assert_eq!(got.sq_frob, want.sq_frob);
+                assert_eq!(got.csr.data, want.csr.data);
+                assert_eq!(got.csr.indices, want.csr.indices);
+                assert_eq!(got.csc.data, want.csc.data);
+                assert_eq!(got.csc.indices, want.csc.indices);
+                assert_eq!(got.csc.indptr, want.csc.indptr);
+            }
+        }
+
+        let (single, _) = fixture_csr();
+        assert!(SparseInput::<f64, f64>::from_owned(single, true).is_err());
     }
 
     /// The Lanczos SVD returns k triplets of the right shape, in descending singular value order.

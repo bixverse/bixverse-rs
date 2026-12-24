@@ -168,6 +168,30 @@ where
     (mean, (ss / (n - 1) as f64).sqrt())
 }
 
+/// Indices of the `n` largest values, best first.
+///
+/// ### Params
+///
+/// * `values` - Scores.
+/// * `n` - How many to keep, clamped to the length.
+///
+/// ### Returns
+///
+/// Indices into `values`; ties break towards the lower index.
+pub fn top_n(values: &[f64], n: usize) -> Vec<usize> {
+    let n = n.min(values.len());
+    // adding 0.0 turns -0.0 into 0.0, so the two tie
+    let key = |i: usize| values[i] + 0.0;
+    let by_value = |a: &usize, b: &usize| key(*b).total_cmp(&key(*a)).then(a.cmp(b));
+    let mut idx: Vec<usize> = (0..values.len()).collect();
+    if n > 0 && n < idx.len() {
+        idx.select_nth_unstable_by(n - 1, by_value);
+    }
+    idx.truncate(n);
+    idx.sort_by(by_value);
+    idx
+}
+
 /// Sum of squares of a slice, accumulated in `f64`.
 ///
 /// Accumulating in the storage type is the wrong default for anything this is
@@ -544,6 +568,16 @@ mod tests {
 
         let empty: Vec<f64> = vec![];
         assert_eq!(rank_vector(&empty), Vec::<f64>::new());
+    }
+
+    /// The largest values come best first, and a tie goes to the lower index.
+    #[test]
+    fn test_top_n() {
+        assert_eq!(top_n(&[1.0, 5.0, 3.0, 2.0, 4.0], 3), vec![1, 4, 2]);
+        assert_eq!(top_n(&[1.0, 5.0, 5.0, 5.0], 2), vec![1, 2]);
+        assert_eq!(top_n(&[-0.0, 0.0, -0.0], 2), vec![0, 1]);
+        assert_eq!(top_n(&[1.0, 2.0], 5), vec![1, 0]);
+        assert!(top_n(&[1.0, 2.0], 0).is_empty());
     }
 
     /// Odd lengths take the middle value, even ones the midpoint, and an empty input gives `None`.

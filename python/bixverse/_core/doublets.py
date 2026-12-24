@@ -34,7 +34,7 @@ from beartype import beartype
 from bixverse import _bixverse
 from bixverse._core import db
 from bixverse._core.factor import format_labels, label_codes, split_by_label
-from bixverse._core.ingest import _prepare
+from bixverse._core.ingest import _staging
 from bixverse._core.qc import _auto_streaming
 from bixverse._core.repr import compact_repr
 from bixverse._core.single_cells import (
@@ -1171,57 +1171,61 @@ def cellsweep(
             int(is_empty.sum()),
         )
 
-    path = _prepare(target)
-    res = _bixverse.cellsweep(
-        str(sc.cells_path),
-        str(path / CELLS_BIN),
-        samples,
-        to_rust(params),
-        qc.target_size,
-        verbose,
-    )
-    if verbose:
-        logger.info("Generating gene-based binary.")
-    _bixverse.generate_gene_based_data(
-        path / CELLS_BIN, path / GENES_BIN, csc_mem_gb, verbose
-    )
-
-    fits = res["fits"]
-    diagnostics = pl.concat(
-        [
-            pl.DataFrame(
-                {
-                    "cellsweep_alpha": fit["alpha"],
-                    "cellsweep_z": [levels[k] for k in fit["z_hat"].tolist()],
-                    "cellsweep_beta": np.full(len(fit["alpha"]), fit["beta"]),
-                    "cellsweep_ll": np.full(len(fit["alpha"]), fit["log_likelihood"]),
-                    "cellsweep_converged": np.full(len(fit["alpha"]), fit["converged"]),
-                },
-                schema_overrides={"cellsweep_z": pl.String},
-            )
-            for fit in fits
-        ]
-    )
-    diagnostics = diagnostics.with_columns(
-        lib_size=pl.Series(res["lib_size"], dtype=pl.Int32),
-        nnz=pl.Series(res["nnz"], dtype=pl.Int32),
-    )
-    ambient = np.mean(np.stack([fit["ambient"] for fit in fits]), axis=0)
-    with db.connect(db.db_path(path)) as con:
-        db.obs_from_duckdb_subset(con, sc.db_path, res["cell_order"])
-        db.var_from_duckdb_reordered(con, sc.db_path, sc.gene_ids().tolist())
-        db.add_data(con, "obs", diagnostics)
-        db.add_data(
-            con,
-            "var",
-            pl.DataFrame(
-                {
-                    "no_cells_exp": _bixverse.gene_nnz(path / GENES_BIN).astype(
-                        np.int32
-                    ),
-                    "cellsweep_ambient": ambient,
-                }
-            ),
+    with _staging(target) as stage:
+        res = _bixverse.cellsweep(
+            str(sc.cells_path),
+            str(stage / CELLS_BIN),
+            samples,
+            to_rust(params),
+            qc.target_size,
+            verbose,
         )
-        db.set_to_keep_column(con)
-    return SingleCells(path)
+        if verbose:
+            logger.info("Generating gene-based binary.")
+        _bixverse.generate_gene_based_data(
+            stage / CELLS_BIN, stage / GENES_BIN, csc_mem_gb, verbose
+        )
+
+        fits = res["fits"]
+        diagnostics = pl.concat(
+            [
+                pl.DataFrame(
+                    {
+                        "cellsweep_alpha": fit["alpha"],
+                        "cellsweep_z": [levels[k] for k in fit["z_hat"].tolist()],
+                        "cellsweep_beta": np.full(len(fit["alpha"]), fit["beta"]),
+                        "cellsweep_ll": np.full(
+                            len(fit["alpha"]), fit["log_likelihood"]
+                        ),
+                        "cellsweep_converged": np.full(
+                            len(fit["alpha"]), fit["converged"]
+                        ),
+                    },
+                    schema_overrides={"cellsweep_z": pl.String},
+                )
+                for fit in fits
+            ]
+        )
+        diagnostics = diagnostics.with_columns(
+            lib_size=pl.Series(res["lib_size"], dtype=pl.Int32),
+            nnz=pl.Series(res["nnz"], dtype=pl.Int32),
+        )
+        ambient = np.mean(np.stack([fit["ambient"] for fit in fits]), axis=0)
+        with db.connect(db.db_path(stage)) as con:
+            db.obs_from_duckdb_subset(con, sc.db_path, res["cell_order"])
+            db.var_from_duckdb_reordered(con, sc.db_path, sc.gene_ids().tolist())
+            db.add_data(con, "obs", diagnostics)
+            db.add_data(
+                con,
+                "var",
+                pl.DataFrame(
+                    {
+                        "no_cells_exp": _bixverse.gene_nnz(stage / GENES_BIN).astype(
+                            np.int32
+                        ),
+                        "cellsweep_ambient": ambient,
+                    }
+                ),
+            )
+            db.set_to_keep_column(con)
+    return SingleCells(target)

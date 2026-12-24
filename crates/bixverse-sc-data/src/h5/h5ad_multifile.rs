@@ -536,7 +536,8 @@ fn write_h5_csc_cells(
             for idx in gene_start..gene_end {
                 let old_cell = chunk_indices[idx] as usize;
                 if let Some(new_cell) = remap(&cell_map, old_cell) {
-                    cell_data[new_cell as usize].push((final_gene as u32, chunk_data[idx] as u32));
+                    cell_data[new_cell as usize]
+                        .push((final_gene as u32, raw_count(chunk_data[idx])?));
                 }
             }
         }
@@ -616,7 +617,7 @@ fn write_h5_dense_row_cells(
                     if val != 0.0
                         && let Some(final_gene) = remap(&gene_map, gene_idx)
                     {
-                        buf.push((final_gene, val as u32));
+                        buf.push((final_gene, raw_count(val)?));
                     }
                 }
                 compress_cell_row(buf, first + k, target_size, writer.format())
@@ -728,7 +729,12 @@ pub fn multi_h5ad_to_file<P: AsRef<Path>>(
     let total_start = Instant::now();
 
     for task in tasks {
-        check_ann_filters(Path::new(&task.h5_path), &task.raw_slot, &task.cs_type)?;
+        check_ann_filters(
+            Path::new(&task.h5_path),
+            &task.raw_slot,
+            &task.cs_type,
+            task.no_genes,
+        )?;
     }
 
     if verbose {

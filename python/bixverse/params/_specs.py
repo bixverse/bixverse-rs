@@ -262,12 +262,18 @@ class ScenicExtraTreesDefaults:
     """Default parameters for the SCENIC ExtraTrees regression learner
 
     Attributes:
-        n_trees: TODO
-        min_samples_leaf: TODO
-        n_features_split: TODO
-        n_thresholds: TODO
-        max_depth: TODO
-        subsample_frac: TODO
+        n_trees: Number of trees to build. Each tree is shared by a batch of
+            target genes.
+        min_samples_leaf: Minimum number of cells in each child of a split. A node
+            with fewer than twice this many cells is not split.
+        n_features_split: Number of candidate regulators (TF columns) tried at each
+            split. `0` takes `sqrt(n_features)`.
+        n_thresholds: Random thresholds tested per candidate regulator at each
+            node. The best one across all candidates is kept.
+        max_depth: Maximum tree depth. The root is depth 0, so a tree has at most
+            this many levels of splits.
+        subsample_frac: Fraction of cells, in `(0, 1]`, drawn without replacement
+            for each tree. `None` uses all cells for every tree.
     """
 
     n_trees: int = 500
@@ -287,13 +293,22 @@ class ScenicGradientBoostingDefaults:
     """Default parameters for the SCENIC GradientBoosting (GRNBoost2) regression learner
 
     Attributes:
-        n_trees_max: TODO
-        learning_rate: TODO
-        max_depth: TODO
-        min_samples_leaf: TODO
-        early_stop_window: TODO
-        subsample_rate: TODO
-        n_features_split: TODO
+        n_trees_max: Upper limit on the boosting rounds per target gene. Early
+            stopping usually ends the ensemble well before it.
+        learning_rate: Shrinkage applied to each tree's predictions, in `(0, 1]`.
+        max_depth: Maximum tree depth. The root is depth 0. Shallow trees work
+            best for boosting.
+        min_samples_leaf: Minimum number of training cells in each child of a
+            split. A node with fewer than twice this many cells is not split.
+        early_stop_window: Number of recent out-of-bag improvements averaged for
+            early stopping. The ensemble stops once that mean is zero or
+            below. The check starts after this many trees.
+        subsample_rate: Fraction of cells, in `(0, 1]`, used to train each tree,
+            drawn without replacement. The remaining cells are the out-of-bag set
+            that early stopping is scored on, so `1.0` leaves none and trains
+            all `n_trees_max` trees.
+        n_features_split: Number of candidate regulators tried at each split. `0`
+            takes a tenth of the regulators, as arboreto does.
     """
 
     n_trees_max: int = 1000
@@ -314,13 +329,20 @@ class ScenicRandomForestDefaults:
     """Default parameters for the SCENIC RandomForest regression learner
 
     Attributes:
-        n_trees: TODO
-        min_samples_leaf: TODO
-        n_features_split: TODO
-        subsample_rate: TODO
-        bootstrap: TODO
-        max_depth: TODO
-        subsample_frac: TODO
+        n_trees: Number of trees to build. Each tree is shared by a batch of
+            target genes.
+        min_samples_leaf: Minimum number of cells in each child of a split. A node
+            with fewer than twice this many cells is not split.
+        n_features_split: Number of candidate regulators (TF columns) tried at each
+            split. `0` takes `sqrt(n_features)`.
+        subsample_rate: Fraction of cells, in `(0, 1]`, drawn for each tree.
+            Ignored when `subsample_frac` is set.
+        bootstrap: Whether the per-tree cells are drawn with replacement. Has no
+            effect when the draw would cover all cells.
+        max_depth: Maximum tree depth. The root is depth 0, so a tree has at most
+            this many levels of splits.
+        subsample_frac: Fraction of cells, in `(0, 1]`, drawn for each tree.
+            Overrides `subsample_rate` when set. `None` defers to `subsample_rate`.
     """
 
     n_trees: int = 250

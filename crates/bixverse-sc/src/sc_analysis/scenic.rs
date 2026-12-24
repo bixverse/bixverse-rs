@@ -8,7 +8,7 @@
 //! - **Gene batching strategies**: random assignment or SVD + k-means on
 //!   gene loadings to group similar genes together.
 //! - **GRNBoost2-style GBM** (Moerman et al., Bioinformatics, 2019) with
-//!   histogram-based splits, parent-child subtraction, and OOB early
+//!   histogram-based splits over each TF's non-zero cells and OOB early
 //!   stopping. Parallelism is exploited across targets rather than batching.
 
 use ann_search_rs::prelude::*;
@@ -34,13 +34,12 @@ use bixverse_core::ml::clustering::k_means::*;
 pub const SCENIC_GENE_CHUNK_SIZE: usize = 1024;
 
 /// How many target genes to batch into a single multi-output tree ensemble.
-/// 64 targets * 256 bins * 16 bytes ≈ 256KB per feature histogram, fits L2
+/// 64 targets * 256 bins * 4 bytes = 64KB per feature histogram, fits L2
 /// comfortably.
 pub const MULTI_OUTPUT_BATCH: usize = 64;
 
-/// Threshold above which full-feature histogram subtraction outperforms
-/// per-node feature sampling for single-target GBM.
-const GBM_SUBTRACTION_CELL_THRESHOLD: usize = 10_000;
+/// Share of the TFs a GRNBoost2 split looks at by default, as in arboreto.
+const GBM_FEATURE_FRACTION: f32 = 0.1;
 
 ///////////
 // Enums //
@@ -65,6 +64,21 @@ impl Default for RegressionLearner {
     /// The defaults.
     fn default() -> Self {
         RegressionLearner::GradientBoosting(GradientBoostingConfig::default())
+    }
+}
+
+impl RegressionLearner {
+    /// Minimum samples per leaf of the chosen learner.
+    ///
+    /// ### Returns
+    ///
+    /// The `min_samples_leaf` of its config.
+    pub fn min_samples_leaf(&self) -> usize {
+        match self {
+            Self::ExtraTrees(c) => c.min_samples_leaf,
+            Self::RandomForest(c) => c.min_samples_leaf,
+            Self::GradientBoosting(c) => c.min_samples_leaf,
+        }
     }
 }
 
@@ -324,10 +338,11 @@ pub struct GradientBoostingConfig {
     /// criterion. Stops when the rolling average drops to zero or below.
     pub early_stop_window: usize,
     /// Fraction of samples used for training each tree. The complement
-    /// forms the OOB set used for early stopping evaluation.
+    /// forms the OOB set used for early stopping evaluation; at 1.0 there is
+    /// none and all `n_trees_max` trees are trained.
     pub subsample_rate: f32,
-    /// Features to evaluate per split; `0` means all features (recommended
-    /// with histogram subtraction).
+    /// Features to evaluate per split; `0` means a tenth of them, as in
+    /// arboreto.
     pub n_features_split: usize,
 }
 
@@ -441,339 +456,276 @@ impl SparseYBatch {
         let e = self.offsets[cell + 1] as usize;
         (&self.target_indices[s..e], &self.values[s..e])
     }
-}
 
-/////////////////////
-// Dense Y builder //
-/////////////////////
-
-/// Build an interleaved dense Y matrix from multiple sparse target columns
-///
-/// ### Params
-///
-/// * `targets` - Sparse target gene expression columns.
-/// * `n_samples` - Total number of cells.
-///
-/// ### Returns
-///
-/// Dense vector of length `n_samples * n_targets` with layout
-/// `y[sample * n_targets + target_idx]`. Absent entries default to `0.0`.
-#[allow(dead_code)]
-fn build_y_dense_multi(
-    targets: &[SparseAxis<u32, f32>],
-    n_samples: usize,
-) -> Result<Vec<f32>, ScErrors> {
-    let n_targets = targets.len();
-    let mut y_dense = vec![0.0f32; n_samples * n_targets];
-    for (k, target) in targets.iter().enumerate() {
-        let (y_indices, y_data) = target.get_indices_data_2()?;
-        for (i, &idx) in y_indices.iter().enumerate() {
-            y_dense[idx * n_targets + k] = y_data[i];
+    /// Add a cell's values to a row of per-target sums.
+    ///
+    /// ### Params
+    ///
+    /// * `cell` - Cell index
+    /// * `sums` - Per-target sums, updated in place
+    ///
+    /// ### Returns
+    ///
+    /// The sum of squares of the cell's values.
+    #[inline(always)]
+    fn add_cell(&self, cell: usize, sums: &mut TargetRow) -> f32 {
+        let (targets, values) = self.cell_entries(cell);
+        let mut sum_sq = 0.0f32;
+        for (&k, &y) in targets.iter().zip(values) {
+            // The remainder is a no-op that spares the bounds check
+            sums[k as usize % MULTI_OUTPUT_BATCH] += y;
+            sum_sq += y * y;
         }
+        sum_sq
     }
-
-    Ok(y_dense)
 }
 
 ///////////////////////////////
-// Multi-output tree buffers //
+// Multi-output tree scratch //
 ///////////////////////////////
 
-/// Reusable scratch buffers for building multi-output trees
+/// One value per target of a batch. Unused trailing targets stay at zero.
+type TargetRow = [f32; MULTI_OUTPUT_BATCH];
+
+/// Reusable scratch buffers for building multi-output trees.
 ///
-/// All allocations are done once at construction and reused across trees and
-/// nodes to avoid repeated heap allocation in the hot path.
-#[allow(dead_code)]
-struct TreeBuffers {
+/// Allocated once per batch and reused across trees and nodes.
+struct MultiScratch {
     /// Feature index permutation buffer for partial Fisher-Yates shuffle.
     feat_buf: Vec<usize>,
-    /// Temporary sample indices for the left child during partitioning.
-    left_buf: Vec<u32>,
-    /// Temporary sample indices for the right child during partitioning.
-    right_buf: Vec<u32>,
-    /// Temporary interleaved Y values for the left child; layout
-    /// `[sample * n_targets + target]`.
-    left_y_buf: Vec<f32>,
-    /// Temporary interleaved Y values for the right child; same layout as
-    /// `left_y_buf`.
-    right_y_buf: Vec<f32>,
-    /// Per-bin sample counts; layout `counts[bin]`.
+    /// Scratch for partitioning samples.
+    partitions: PartitionBuffers,
+    /// Bin of each node sample on the current feature.
+    bins: Vec<u8>,
+    /// Node positions whose Y entries are being accumulated.
+    kept: Vec<u32>,
+    /// Per-bin Y sums of the current feature; all zero between features.
+    hist: Vec<TargetRow>,
+    /// Per-bin sample counts of the current feature.
     counts: [u32; 256],
-    /// Per-bin, per-target Y sums; layout
-    y_sums: Vec<f32>,
-    /// Per-bin, per-target Y sum-of-squares; same layout as `y_sums`.
-    y_sum_sqs: Vec<f32>,
-    /// Prefix-sum of `counts` over bins.
-    cum_counts: [u32; 256],
-    /// Prefix-sum of `y_sums` over bins; same layout as `y_sums`.
-    cum_y_sums: Vec<f32>,
-    /// Prefix-sum of `y_sum_sqs` over bins; same layout as `y_sums`.
-    cum_y_sum_sqs: Vec<f32>,
-    /// Left-child Y sums captured at the best split.
-    best_y_sums_l: Vec<f32>,
-    /// Left-child Y sum-of-squares captured at the best split.
-    best_y_sum_sqs_l: Vec<f32>,
-    /// Per-target parent variance scratch space.
-    parent_vars: Vec<f32>,
+    /// Per-target mean of Y in the node.
+    means: TargetRow,
+    /// Y sums on one side of the best split so far.
+    best_sums: TargetRow,
 }
 
-impl TreeBuffers {
-    /// Allocate all scratch buffers for the given problem dimensions
-    ///
-    /// ### Params
-    ///
-    /// * `n_features` - Total number of features (TFs).
-    /// * `n_samples` - Maximum number of samples per tree.
-    /// * `n_targets` - Number of target genes in the current batch.
-    #[allow(dead_code)]
-    fn new(n_features: usize, n_samples: usize, n_targets: usize) -> Self {
-        Self {
-            feat_buf: (0..n_features).collect(),
-            left_buf: vec![0; n_samples],
-            right_buf: vec![0; n_samples],
-            left_y_buf: vec![0.0; n_samples * n_targets],
-            right_y_buf: vec![0.0; n_samples * n_targets],
-            counts: [0; 256],
-            y_sums: vec![0_f32; 256 * n_targets],
-            y_sum_sqs: vec![0_f32; 256 * n_targets],
-            cum_counts: [0; 256],
-            cum_y_sums: vec![0_f32; 256 * n_targets],
-            cum_y_sum_sqs: vec![0_f32; 256 * n_targets],
-            best_y_sums_l: vec![0_f32; n_targets],
-            best_y_sum_sqs_l: vec![0_f32; n_targets],
-            parent_vars: vec![0_f32; n_targets],
-        }
-    }
+/// Best split found so far in a multi-output node.
+struct MultiSplit {
+    /// Sum over targets of `(side_sum - n_side * mean)^2 / (n_left * n_right)`,
+    /// the summed variance reduction.
+    score: f32,
+    /// Feature of the split, `usize::MAX` for none.
+    feature: usize,
+    /// Samples with a bin at or below this go left.
+    threshold: u8,
+    /// Samples on the side `MultiScratch::best_sums` describes.
+    n_side: usize,
+}
 
-    /// Generate a tree buffer for SparseYBatch
+impl MultiScratch {
+    /// Allocate the buffers.
     ///
     /// ### Params
     ///
-    /// * `n_features` - Number of features
-    /// * `n_samples` - Number of samples
-    /// * `n_targets` - Number of target variables (do not go over 64 here!)
+    /// * `n_features` - Number of features.
+    /// * `n_samples` - Maximum number of samples per tree.
     ///
     /// ### Returns
     ///
     /// Initialised self
-    fn new_sparse(n_features: usize, n_samples: usize, n_targets: usize) -> Self {
+    fn new(n_features: usize, n_samples: usize) -> Self {
         Self {
             feat_buf: (0..n_features).collect(),
-            left_buf: vec![0; n_samples],
-            right_buf: vec![0; n_samples],
-            left_y_buf: Vec::new(),
-            right_y_buf: Vec::new(),
+            partitions: PartitionBuffers::new(n_samples),
+            bins: vec![0; n_samples],
+            kept: vec![0; n_samples],
+            hist: vec![[0.0; MULTI_OUTPUT_BATCH]; 256],
             counts: [0; 256],
-            y_sums: vec![0_f32; 256 * n_targets],
-            y_sum_sqs: vec![0_f32; 256 * n_targets],
-            cum_counts: [0; 256],
-            cum_y_sums: vec![0_f32; 256 * n_targets],
-            cum_y_sum_sqs: vec![0_f32; 256 * n_targets],
-            best_y_sums_l: vec![0_f32; n_targets],
-            best_y_sum_sqs_l: vec![0_f32; n_targets],
-            parent_vars: vec![0_f32; n_targets],
+            means: [0.0; MULTI_OUTPUT_BATCH],
+            best_sums: [0.0; MULTI_OUTPUT_BATCH],
         }
     }
 
-    /// Build bin histograms and their prefix-sum (cumulative) counterparts
+    /// Set the target means of a node.
     ///
     /// ### Params
     ///
-    /// * `tf_col` - Quantised feature column for all cells.
-    /// * `sample_slice` - Indices of the active samples in this node.
-    /// * `y_slice` - Interleaved target values; layout
-    ///   `[sample * n_targets + target]`.
-    /// * `n_targets` - Number of targets in the current batch.
+    /// * `sparse_y` - Targets of the batch.
+    /// * `samples` - Samples of the node.
     ///
-    /// ### Implementation details
+    /// ### Returns
     ///
-    /// Iterates over `sample_slice` and accumulates each sample into its bin
-    /// (`tf_col[sample_idx]`). After the pass, a single forward scan builds the
-    /// cumulative counts, sums, and sum-of-squares needed to evaluate any split
-    /// threshold in O(1) during the split search.
-    #[inline]
-    #[allow(dead_code)]
-    fn build_histograms(
-        &mut self,
-        tf_col: &[u8],
-        sample_slice: &[u32],
-        y_slice: &[f32],
-        n_targets: usize,
-    ) -> (usize, usize) {
-        if sample_slice.is_empty() {
-            return (0, 0);
+    /// The variance of the node, summed over targets.
+    fn set_means(&mut self, sparse_y: &SparseYBatch, samples: &[u32]) -> f32 {
+        let mut sums = [0.0f32; MULTI_OUTPUT_BATCH];
+        let mut sum_sq = 0.0f64;
+        for &s in samples {
+            sum_sq += sparse_y.add_cell(s as usize, &mut sums) as f64;
         }
-
-        let mut min_bin = 255u8;
-        let mut max_bin = 0u8;
-        for &s in sample_slice {
-            let bin = tf_col[s as usize];
-            if bin < min_bin {
-                min_bin = bin;
-            }
-            if bin > max_bin {
-                max_bin = bin;
-            }
-        }
-
-        let min_b = min_bin as usize;
-        let max_b = max_bin as usize;
-
-        self.counts[min_b..=max_b].fill(0);
-        let start_idx = min_b * n_targets;
-        let end_idx = (max_b + 1) * n_targets;
-        self.y_sums[start_idx..end_idx].fill(0.0);
-        self.y_sum_sqs[start_idx..end_idx].fill(0.0);
-
-        for i in 0..sample_slice.len() {
-            let bin = tf_col[sample_slice[i] as usize] as usize;
-            self.counts[bin] += 1;
-            let y_base = i * n_targets;
-            let h_base = bin * n_targets;
-            for k in 0..n_targets {
-                let y = y_slice[y_base + k];
-                self.y_sums[h_base + k] += y;
-                self.y_sum_sqs[h_base + k] += y * y;
-            }
-        }
-
-        self.cum_counts[min_b] = self.counts[min_b];
-        let start_h = min_b * n_targets;
-        let next_h = (min_b + 1) * n_targets;
-        self.cum_y_sums[start_h..next_h].copy_from_slice(&self.y_sums[start_h..next_h]);
-        self.cum_y_sum_sqs[start_h..next_h].copy_from_slice(&self.y_sum_sqs[start_h..next_h]);
-
-        for b in (min_b + 1)..=max_b {
-            self.cum_counts[b] = self.cum_counts[b - 1] + self.counts[b];
-            let prev = (b - 1) * n_targets;
-            let curr = b * n_targets;
-            for k in 0..n_targets {
-                self.cum_y_sums[curr + k] = self.cum_y_sums[prev + k] + self.y_sums[curr + k];
-                self.cum_y_sum_sqs[curr + k] =
-                    self.cum_y_sum_sqs[prev + k] + self.y_sum_sqs[curr + k];
-            }
-        }
-
-        (min_b, max_b)
+        let inv_n = 1.0 / samples.len() as f32;
+        self.means = sums.map(|s| s * inv_n);
+        let mean_sq: f64 = self.means.iter().map(|&m| (m * m) as f64).sum();
+        (sum_sq / samples.len() as f64 - mean_sq) as f32
     }
 
-    /// Build histograms from sparse Y -- only touches non-zero target entries.
+    /// Look up the bins of the node's samples.
     ///
-    /// Counts are accumulated for all samples (target-independent). Y sums and
-    /// sum-of-squares are accumulated only for non-zero entries; zero targets
-    /// contribute nothing and are skipped.
+    /// ### Params
     ///
-    /// * `tf_col` - Quantised feature column for all cells.
-    /// * `sample_slice` - Indices of the active samples in this node.
-    /// * `sparse_y` - Sparse representation of the targets
-    /// * `n_targets` - Number of targets in the current batch.
+    /// * `col` - Quantised feature column for all cells.
+    /// * `samples` - Samples of the node.
+    ///
+    /// ### Returns
+    ///
+    /// Lowest and highest bin.
     #[inline]
-    fn build_histograms_sparse(
+    fn gather_bins(&mut self, col: &[u8], samples: &[u32]) -> (u8, u8) {
+        let bins = &mut self.bins[..samples.len()];
+        for (b, &s) in bins.iter_mut().zip(samples) {
+            *b = col[s as usize];
+        }
+        bins.iter()
+            .fold((u8::MAX, 0), |(lo, hi), &b| (lo.min(b), hi.max(b)))
+    }
+
+    /// Collect the positions of the samples on one side of a threshold.
+    ///
+    /// ### Params
+    ///
+    /// * `n` - Samples in the node.
+    /// * `threshold` - Bin to compare with.
+    /// * `right` - Collect bins above the threshold rather than at or below.
+    ///
+    /// ### Returns
+    ///
+    /// Number of positions written to `kept`.
+    #[inline]
+    fn keep_side(&mut self, n: usize, threshold: u8, right: bool) -> usize {
+        let kept = &mut self.kept[..n];
+        let mut m = 0usize;
+        // Always write, advance only past a hit: no branch to mispredict
+        for (i, &b) in self.bins[..n].iter().enumerate() {
+            kept[m] = i as u32;
+            m += ((b > threshold) == right) as usize;
+        }
+        m
+    }
+
+    /// Score a drawn threshold from the smaller of its two sides.
+    ///
+    /// The two sides deviate from the node mean by opposite amounts, so either
+    /// gives the score.
+    ///
+    /// ### Params
+    ///
+    /// * `sparse_y` - Targets of the batch.
+    /// * `samples` - Samples of the node.
+    /// * `feature` - Feature being evaluated.
+    /// * `threshold` - Drawn threshold.
+    /// * `min_samples_leaf` - Minimum samples per child.
+    /// * `best` - Best split so far, updated in place.
+    fn score_threshold(
         &mut self,
-        tf_col: &[u8],
-        sample_slice: &[u32],
         sparse_y: &SparseYBatch,
-        n_targets: usize,
-    ) -> (usize, usize) {
-        if sample_slice.is_empty() {
-            return (0, 0);
+        samples: &[u32],
+        feature: usize,
+        threshold: u8,
+        min_samples_leaf: usize,
+        best: &mut MultiSplit,
+    ) {
+        let n = samples.len();
+        let n_right = self.bins[..n]
+            .iter()
+            .map(|&b| (b > threshold) as u32)
+            .sum::<u32>() as usize;
+        let n_side = n_right.min(n - n_right);
+        if n_side < min_samples_leaf {
+            return;
         }
+        let m = self.keep_side(n, threshold, n_right == n_side);
 
-        // 1. Blazingly fast O(N) pre-pass to find the active bin range
-        let mut min_bin = 255u8;
-        let mut max_bin = 0u8;
-        for &s in sample_slice {
-            let bin = tf_col[s as usize];
-            if bin < min_bin {
-                min_bin = bin;
-            }
-            if bin > max_bin {
-                max_bin = bin;
-            }
+        let mut sums = [0.0f32; MULTI_OUTPUT_BATCH];
+        for &i in &self.kept[..m] {
+            sparse_y.add_cell(samples[i as usize] as usize, &mut sums);
         }
+        let mut side = [0.0f32; MULTI_OUTPUT_BATCH];
+        let dev = add_side_deviation_simd(&mut side, &sums, &self.means, n_side as f32);
+        let score = dev / (n_side as f32 * (n - n_side) as f32);
+        if score > best.score {
+            *best = MultiSplit {
+                score,
+                feature,
+                threshold,
+                n_side,
+            };
+            self.best_sums = side;
+        }
+    }
 
-        let min_b = min_bin as usize;
-        let max_b = max_bin as usize;
-
-        // 2. Only zero out the dirtied slice (The Bandwidth Fix)
-        self.counts[min_b..=max_b].fill(0);
-        let start_idx = min_b * n_targets;
-        let end_idx = (max_b + 1) * n_targets;
-        self.y_sums[start_idx..end_idx].fill(0.0);
-        self.y_sum_sqs[start_idx..end_idx].fill(0.0);
-
-        // 3. Accumulate only within the active bounds
-        for &s in sample_slice {
-            let bin = tf_col[s as usize] as usize;
+    /// Score every threshold of a feature.
+    ///
+    /// Walks the occupied bins from the top, growing the right side. The lowest
+    /// bin is never on the right of a split, so its samples, usually the cells
+    /// without the TF, are not accumulated at all.
+    ///
+    /// ### Params
+    ///
+    /// * `sparse_y` - Targets of the batch.
+    /// * `samples` - Samples of the node.
+    /// * `feature` - Feature being evaluated.
+    /// * `bin_range` - Lowest and highest bin of the feature in the node.
+    /// * `min_samples_leaf` - Minimum samples per child.
+    /// * `best` - Best split so far, updated in place.
+    fn score_all_thresholds(
+        &mut self,
+        sparse_y: &SparseYBatch,
+        samples: &[u32],
+        feature: usize,
+        bin_range: (u8, u8),
+        min_samples_leaf: usize,
+        best: &mut MultiSplit,
+    ) {
+        let n = samples.len();
+        let m = self.keep_side(n, bin_range.0, true);
+        if m < min_samples_leaf {
+            return;
+        }
+        for &i in &self.kept[..m] {
+            let bin = self.bins[i as usize] as usize;
             self.counts[bin] += 1;
-
-            let (tgt_indices, tgt_values) = sparse_y.cell_entries(s as usize);
-            let h_base = bin * n_targets;
-            for (&k, &y) in tgt_indices.iter().zip(tgt_values.iter()) {
-                let k = k as usize;
-                self.y_sums[h_base + k] += y;
-                self.y_sum_sqs[h_base + k] += y * y;
-            }
+            sparse_y.add_cell(samples[i as usize] as usize, &mut self.hist[bin]);
         }
 
-        // 4. Prefix sums strictly over the active range
-        self.cum_counts[min_b] = self.counts[min_b];
-        let start_h = min_b * n_targets;
-        let next_h = (min_b + 1) * n_targets;
-        self.cum_y_sums[start_h..next_h].copy_from_slice(&self.y_sums[start_h..next_h]);
-        self.cum_y_sum_sqs[start_h..next_h].copy_from_slice(&self.y_sum_sqs[start_h..next_h]);
-
-        for b in (min_b + 1)..=max_b {
-            self.cum_counts[b] = self.cum_counts[b - 1] + self.counts[b];
-            let prev = (b - 1) * n_targets;
-            let curr = b * n_targets;
-
-            let (head, tail) = self.cum_y_sums.split_at_mut(curr);
-            for ((c, p), y) in tail[..n_targets]
-                .iter_mut()
-                .zip(&head[prev..prev + n_targets])
-                .zip(&self.y_sums[curr..curr + n_targets])
-            {
-                *c = y + p;
+        let mut right = [0.0f32; MULTI_OUTPUT_BATCH];
+        let mut n_right = 0usize;
+        for bin in (bin_range.0 as usize + 1..=bin_range.1 as usize).rev() {
+            if self.counts[bin] == 0 {
+                continue;
             }
-            let (head, tail) = self.cum_y_sum_sqs.split_at_mut(curr);
-            for ((c, p), y) in tail[..n_targets]
-                .iter_mut()
-                .zip(&head[prev..prev + n_targets])
-                .zip(&self.y_sum_sqs[curr..curr + n_targets])
-            {
-                *c = y + p;
+            n_right += self.counts[bin] as usize;
+            self.counts[bin] = 0;
+            let row = std::mem::replace(&mut self.hist[bin], [0.0; MULTI_OUTPUT_BATCH]);
+            let dev = add_side_deviation_simd(&mut right, &row, &self.means, n_right as f32);
+            if n_right < min_samples_leaf || n - n_right < min_samples_leaf {
+                continue;
+            }
+            let score = dev / (n_right as f32 * (n - n_right) as f32);
+            if score > best.score {
+                *best = MultiSplit {
+                    score,
+                    feature,
+                    threshold: bin as u8 - 1,
+                    n_side: n_right,
+                };
+                self.best_sums = right;
             }
         }
-
-        (min_b, max_b)
     }
 }
 
 //////////////////
 // Tree helpers //
 //////////////////
-
-/// Compute the variance of a node from sufficient statistics
-///
-/// ### Params
-///
-/// * `sum` - Sum of values in the node.
-/// * `sum_sq` - Sum of squared values in the node.
-/// * `n` - Number of samples in the node.
-///
-/// ### Returns
-///
-/// The variance, clamped to `0.0`. Returns `0.0` for nodes with fewer than 2
-/// samples.
-#[inline]
-fn node_variance_f32(sum: f32, sum_sq: f32, n: usize) -> f32 {
-    if n < 2 {
-        return 0.0;
-    }
-    let nf = n as f32;
-    f32::max(0.0, sum_sq / nf - (sum / nf) * (sum / nf))
-}
 
 /// Extract per-target importance vectors from the interleaved
 /// accumulator and normalise each to sum to 1.0.
@@ -807,565 +759,124 @@ fn extract_and_normalise_multi_importances(
     result
 }
 
-/// Evaluate one candidate split threshold across all targets and update the
-/// best-split state
-///
-/// ### Params
-///
-/// * `threshold` - Bin index to split at (samples with bin ≤ threshold go left).
-/// * `feat` - Feature index being evaluated.
-/// * `parent_vars` - Per-target parent variance.
-/// * `n` - Total samples in this node.
-/// * `y_sums_total` - Per-target sum of Y in this node.
-/// * `y_sum_sqs_total` - Per-target sum of Y² in this node.
-/// * `cum_counts` - Cumulative bin sample counts.
-/// * `cum_y_sums` - Cumulative per-target Y sums over bins.
-/// * `cum_y_sum_sqs` - Cumulative per-target Y² sums over bins.
-/// * `n_targets` - Number of targets in the current batch.
-/// * `min_samples_leaf` - Minimum samples required per child.
-/// * `best_score` - Current best aggregate variance reduction (updated in
-///   place).
-/// * `best_feature` - Feature index of the current best split (updated in
-///   place).
-/// * `best_threshold_u8` - Threshold of the current best split (updated in
-///   place).
-/// * `best_n_left` - Left child size at the current best split (updated in
-///   place).
-/// * `best_y_sums_l` - Left-child Y sums at the current best split (updated in
-///   place).
-/// * `best_y_sum_sqs_l` - Left-child Y² sums at the current best split (updated
-///   in place).
-///
-/// ### Implementation details
-///
-/// The split score is the sum of variance reductions across all targets,
-/// weighted by node size relative to the root. Splits that would produce a
-/// child smaller than `min_samples_leaf` are rejected immediately. The
-/// left-child sufficient statistics are read directly from the cumulative
-/// histograms; right-child statistics are derived by subtraction.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn evaluate_split_multi(
-    threshold: usize,
-    feat: usize,
-    parent_vars: &[f32],
-    n: usize,
-    y_sums_total: &[f32],
-    y_sum_sqs_total: &[f32],
-    cum_counts: &[u32; 256],
-    cum_y_sums: &[f32],
-    cum_y_sum_sqs: &[f32],
-    n_targets: usize,
-    min_samples_leaf: u32,
-    best_score: &mut f32,
-    best_feature: &mut usize,
-    best_threshold_u8: &mut u8,
-    best_n_left: &mut u32,
-    best_y_sums_l: &mut [f32],
-    best_y_sum_sqs_l: &mut [f32],
-) {
-    let n_left = cum_counts[threshold];
-    let n_right = n as u32 - n_left;
-
-    if n_left < min_samples_leaf || n_right < min_samples_leaf {
-        return;
-    }
-
-    let nl = n_left as f32;
-    let nr = n_right as f32;
-    let nf = n as f32;
-    let h_base = threshold * n_targets;
-
-    let score = evaluate_split_score_f32_simd(
-        parent_vars,
-        y_sums_total,
-        y_sum_sqs_total,
-        &cum_y_sums[h_base..h_base + n_targets],
-        &cum_y_sum_sqs[h_base..h_base + n_targets],
-        n_targets,
-        1.0 / nl,
-        1.0 / nr,
-        nl / nf,
-        nr / nf,
-    );
-
-    if score > *best_score {
-        *best_score = score;
-        *best_feature = feat;
-        *best_threshold_u8 = threshold as u8;
-        *best_n_left = n_left;
-        best_y_sums_l.copy_from_slice(&cum_y_sums[h_base..h_base + n_targets]);
-        best_y_sum_sqs_l.copy_from_slice(&cum_y_sum_sqs[h_base..h_base + n_targets]);
-    }
-}
-
 ///////////////////
 // Tree building //
 ///////////////////
 
-/// Recursively build a single tree node using sparse Y.
+/// Recursively build one node of a multi-output tree.
 ///
-/// Only sample_slice is partitioned in place. Y lookups go through the static
-/// SparseYBatch. Histograms are built once per candidate feature; both the
-/// ExtraTrees (random threshold) and RF (exhaustive) paths evaluate splits via
-/// the cumulative histogram in O(1) per threshold.
+/// Only the importances are kept, not the tree. The split score is the variance
+/// reduction summed over targets. For a side with `m` of the `n` samples and
+/// Y sum `s`, a target's variance reduction is
+/// `(s - m * mean)^2 / (m * (n - m))`, so neither sums of squares nor the other
+/// side are needed.
 ///
 /// ### Params
 ///
-/// * `sparse_y` - SparseYBatch structure
+/// * `sparse_y` - Targets of the batch.
 /// * `x` - Quantised feature store.
-/// * `sample_slice` - Indices of the active samples; partitioned in place
-///   around the best split.
-/// * `y_sums` - Per-target Y sums for this node.
-/// * `y_sum_sqs` - Per-target Y squared sums for this node.
-/// * `n_total` - Total samples at the tree root (used to weight importance
-///   contributions).
-/// * `n_targets` - Number of targets in the current batch.
+/// * `samples` - Samples of the node, ascending; partitioned in place around
+///   the best split.
+/// * `n_total` - Samples at the tree root, weights the importances.
+/// * `n_targets` - Number of targets in the batch.
 /// * `n_features_split` - Number of features to sample at each split.
 /// * `config` - Learner configuration.
-/// * `depth` - Current depth in the tree.
-/// * `importances` - Accumulated importance array; layout
+/// * `depth` - Depth of the node.
+/// * `importances` - Accumulated importances; layout
 ///   `[feature * n_targets + target]`.
-/// * `bufs` - Reusable scratch buffers.
+/// * `scratch` - Reusable scratch buffers.
 /// * `rng` - Per-tree RNG.
 #[allow(clippy::too_many_arguments)]
-fn build_node_multi_sparse(
+fn build_node_multi(
     sparse_y: &SparseYBatch,
     x: &QuantisedStore,
-    sample_slice: &mut [u32],
-    y_sums: &[f32],
-    y_sum_sqs: &[f32],
+    samples: &mut [u32],
     n_total: usize,
     n_targets: usize,
     n_features_split: usize,
     config: &dyn TreeRegressorConfig,
     depth: usize,
     importances: &mut [f32],
-    bufs: &mut TreeBuffers,
+    scratch: &mut MultiScratch,
     rng: &mut SmallRng,
 ) {
-    let n = sample_slice.len();
-
-    let mut total_parent_var = 0.0f32;
-    for k in 0..n_targets {
-        let v = node_variance_f32(y_sums[k], y_sum_sqs[k], n);
-        bufs.parent_vars[k] = v;
-        total_parent_var += v;
+    let n = samples.len();
+    let min_samples_leaf = config.min_samples_leaf().max(1);
+    if n < 2 * min_samples_leaf || config.max_depth().is_some_and(|d| depth >= d) {
+        return;
     }
-
-    let max_depth_reached = config.max_depth().is_some_and(|d| depth >= d);
-    if n < 2 * config.min_samples_leaf()
-        || (total_parent_var) < config.min_variance()
-        || max_depth_reached
-    {
+    if scratch.set_means(sparse_y, samples) < config.min_variance() {
         return;
     }
 
-    let n_features = x.n_features;
-    let k_feats = n_features_split.min(n_features);
-
+    let k_feats = sample_features(&mut scratch.feat_buf, x.n_features, n_features_split, rng);
+    let mut best = MultiSplit {
+        score: 0.0,
+        feature: usize::MAX,
+        threshold: 0,
+        n_side: 0,
+    };
     for i in 0..k_feats {
-        let j = rng.random_range(i..n_features);
-        bufs.feat_buf.swap(i, j);
-    }
-
-    let mut best_score = 0.0f32;
-    let mut best_feature = usize::MAX;
-    let mut best_threshold_u8 = 0u8;
-    let mut best_n_left = 0u32;
-
-    for fi_idx in 0..k_feats {
-        let feat = bufs.feat_buf[fi_idx];
-        let tf_col = x.get_col(feat);
-
-        let (min_bin, max_bin) =
-            bufs.build_histograms_sparse(tf_col, sample_slice, sparse_y, n_targets);
-
-        if min_bin == max_bin {
+        let feature = scratch.feat_buf[i];
+        let bin_range = scratch.gather_bins(x.get_col(feature), samples);
+        if bin_range.0 == bin_range.1 {
             continue;
         }
-
         if config.random_threshold() {
             for _ in 0..config.n_thresholds() {
-                let threshold = rng.random_range(min_bin..max_bin);
-                evaluate_split_multi(
+                let threshold = rng.random_range(bin_range.0..bin_range.1);
+                scratch.score_threshold(
+                    sparse_y,
+                    samples,
+                    feature,
                     threshold,
-                    feat,
-                    &bufs.parent_vars,
-                    n,
-                    y_sums,
-                    y_sum_sqs,
-                    &bufs.cum_counts,
-                    &bufs.cum_y_sums,
-                    &bufs.cum_y_sum_sqs,
-                    n_targets,
-                    config.min_samples_leaf() as u32,
-                    &mut best_score,
-                    &mut best_feature,
-                    &mut best_threshold_u8,
-                    &mut best_n_left,
-                    &mut bufs.best_y_sums_l,
-                    &mut bufs.best_y_sum_sqs_l,
+                    min_samples_leaf,
+                    &mut best,
                 );
             }
         } else {
-            for threshold in min_bin..max_bin {
-                evaluate_split_multi(
-                    threshold,
-                    feat,
-                    &bufs.parent_vars,
-                    n,
-                    y_sums,
-                    y_sum_sqs,
-                    &bufs.cum_counts,
-                    &bufs.cum_y_sums,
-                    &bufs.cum_y_sum_sqs,
-                    n_targets,
-                    config.min_samples_leaf() as u32,
-                    &mut best_score,
-                    &mut best_feature,
-                    &mut best_threshold_u8,
-                    &mut best_n_left,
-                    &mut bufs.best_y_sums_l,
-                    &mut bufs.best_y_sum_sqs_l,
-                );
-            }
+            scratch.score_all_thresholds(
+                sparse_y,
+                samples,
+                feature,
+                bin_range,
+                min_samples_leaf,
+                &mut best,
+            );
         }
     }
-
-    if best_feature == usize::MAX {
+    if best.feature == usize::MAX {
         return;
     }
 
-    // Accumulate importance
-    let nl = best_n_left as f32;
-    let nr = (n as u32 - best_n_left) as f32;
-    let nf = n as f32;
-    let weight = nf / n_total as f32;
-    let imp_base = best_feature * n_targets;
-
-    for k in 0..n_targets {
-        let y_sum_l = bufs.best_y_sums_l[k];
-        let y_sum_sq_l = bufs.best_y_sum_sqs_l[k];
-        let y_sum_r = y_sums[k] - y_sum_l;
-        let y_sum_sq_r = y_sum_sqs[k] - y_sum_sq_l;
-        let mean_l = y_sum_l / nl;
-        let var_l = f32::max(0.0, y_sum_sq_l / nl - mean_l * mean_l);
-        let mean_r = y_sum_r / nr;
-        let var_r = f32::max(0.0, y_sum_sq_r / nr - mean_r * mean_r);
-        let reduction = bufs.parent_vars[k] - (nl / nf) * var_l - (nr / nf) * var_r;
-        importances[imp_base + k] += weight * f32::max(0.0, reduction);
+    let n_side = best.n_side as f32;
+    let weight = n as f32 / n_total as f32 / (n_side * (n - best.n_side) as f32);
+    let row = &mut importances[best.feature * n_targets..(best.feature + 1) * n_targets];
+    for ((imp, &s), &mean) in row.iter_mut().zip(&scratch.best_sums).zip(&scratch.means) {
+        let dev = s - n_side * mean;
+        *imp += weight * dev * dev;
     }
 
-    // Partition
-    let mut left_y_sums = [0.0f32; MULTI_OUTPUT_BATCH];
-    let mut left_y_sum_sqs = [0.0f32; MULTI_OUTPUT_BATCH];
-    left_y_sums[..n_targets].copy_from_slice(&bufs.best_y_sums_l[..n_targets]);
-    left_y_sum_sqs[..n_targets].copy_from_slice(&bufs.best_y_sum_sqs_l[..n_targets]);
-
-    let mut right_y_sums = [0.0f32; MULTI_OUTPUT_BATCH];
-    let mut right_y_sum_sqs = [0.0f32; MULTI_OUTPUT_BATCH];
-    for k in 0..n_targets {
-        right_y_sums[k] = y_sums[k] - left_y_sums[k];
-        right_y_sum_sqs[k] = y_sum_sqs[k] - left_y_sum_sqs[k];
+    let n_left =
+        scratch
+            .partitions
+            .partition_train(samples, x.get_col(best.feature), best.threshold);
+    let (left, right) = samples.split_at_mut(n_left);
+    for child in [left, right] {
+        build_node_multi(
+            sparse_y,
+            x,
+            child,
+            n_total,
+            n_targets,
+            n_features_split,
+            config,
+            depth + 1,
+            importances,
+            scratch,
+            rng,
+        );
     }
-
-    let tf_col = x.get_col(best_feature);
-    let mut l_idx = 0usize;
-    let mut r_idx = 0usize;
-
-    for i in 0..n {
-        let s = sample_slice[i];
-        if tf_col[s as usize] <= best_threshold_u8 {
-            bufs.left_buf[l_idx] = s;
-            l_idx += 1;
-        } else {
-            bufs.right_buf[r_idx] = s;
-            r_idx += 1;
-        }
-    }
-
-    sample_slice[..l_idx].copy_from_slice(&bufs.left_buf[..l_idx]);
-    sample_slice[l_idx..].copy_from_slice(&bufs.right_buf[..r_idx]);
-
-    let (left_samples, right_samples) = sample_slice.split_at_mut(l_idx);
-
-    build_node_multi_sparse(
-        sparse_y,
-        x,
-        left_samples,
-        &left_y_sums[..n_targets],
-        &left_y_sum_sqs[..n_targets],
-        n_total,
-        n_targets,
-        n_features_split,
-        config,
-        depth + 1,
-        importances,
-        bufs,
-        rng,
-    );
-    build_node_multi_sparse(
-        sparse_y,
-        x,
-        right_samples,
-        &right_y_sums[..n_targets],
-        &right_y_sum_sqs[..n_targets],
-        n_total,
-        n_targets,
-        n_features_split,
-        config,
-        depth + 1,
-        importances,
-        bufs,
-        rng,
-    );
-}
-
-/// Recursively build a single tree node, accumulating feature importance in
-/// place
-///
-/// No tree structure is stored -- importance is the sole output.
-///
-/// ### Params
-///
-/// * `y_slice` - Interleaved target values for the active samples; layout
-///   `[sample * n_targets + target]`.
-/// * `x` - Quantised feature store.
-/// * `sample_slice` - Indices of the active samples; partitioned in place
-///   around the best split.
-/// * `y_sums` - Per-target Y sums for this node.
-/// * `y_sum_sqs` - Per-target Y² sums for this node.
-/// * `n_total` - Total samples at the tree root (used to weight importance
-///   contributions).
-/// * `n_targets` - Number of targets in the current batch.
-/// * `n_features_split` - Number of features to sample at each split.
-/// * `config` - Learner configuration.
-/// * `depth` - Current depth in the tree.
-/// * `importances` - Accumulated importance array; layout
-///   `[feature * n_targets + target]`.
-/// * `bufs` - Reusable scratch buffers.
-/// * `rng` - Per-tree RNG.
-///
-/// ### Implementation details
-///
-/// Stopping criteria are checked first (min samples, min variance, max depth).
-/// Features are selected via a partial Fisher-Yates shuffle of `bufs.feat_buf`.
-/// For each selected feature, bin histograms are built once and then all
-/// candidate thresholds are evaluated in a single pass over the 256 bins. For
-/// ExtraTrees, only `n_thresholds` random thresholds are tested per feature
-/// instead of all bins.
-///
-/// After the best split is found, its variance reduction is accumulated into
-/// `importances` weighted by `n / n_total`. Samples and `y_slice` are
-/// partitioned in place using `bufs.left_buf` / `bufs.right_buf` as temporary
-/// storage, and the function recurses into both children.
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-fn build_node_multi(
-    y_slice: &mut [f32],
-    x: &QuantisedStore,
-    sample_slice: &mut [u32],
-    y_sums: &[f32],
-    y_sum_sqs: &[f32],
-    n_total: usize,
-    n_targets: usize,
-    n_features_split: usize,
-    config: &dyn TreeRegressorConfig,
-    depth: usize,
-    importances: &mut [f32],
-    bufs: &mut TreeBuffers,
-    rng: &mut SmallRng,
-) {
-    let n = sample_slice.len();
-
-    let mut total_parent_var = 0.0f32;
-    for k in 0..n_targets {
-        let v = node_variance_f32(y_sums[k], y_sum_sqs[k], n);
-        bufs.parent_vars[k] = v;
-        total_parent_var += v;
-    }
-
-    let max_depth_reached = config.max_depth().is_some_and(|d| depth >= d);
-
-    if n < 2 * config.min_samples_leaf()
-        || total_parent_var < config.min_variance()
-        || max_depth_reached
-    {
-        return;
-    }
-
-    let n_features = x.n_features;
-    let k_feats = n_features_split.min(n_features);
-
-    for i in 0..k_feats {
-        let j = rng.random_range(i..n_features);
-        bufs.feat_buf.swap(i, j);
-    }
-
-    let mut best_score = 0.0f32;
-    let mut best_feature = usize::MAX;
-    let mut best_threshold_u8 = 0u8;
-    let mut best_n_left = 0u32;
-
-    for fi_idx in 0..k_feats {
-        let feat = bufs.feat_buf[fi_idx];
-        let tf_col = x.get_col(feat);
-
-        let (min_bin, max_bin) = bufs.build_histograms(tf_col, sample_slice, y_slice, n_targets);
-
-        if min_bin == max_bin {
-            continue;
-        }
-
-        if config.random_threshold() {
-            for _ in 0..config.n_thresholds() {
-                let threshold = rng.random_range(min_bin..max_bin);
-                evaluate_split_multi(
-                    threshold,
-                    feat,
-                    &bufs.parent_vars,
-                    n,
-                    y_sums,
-                    y_sum_sqs,
-                    &bufs.cum_counts,
-                    &bufs.cum_y_sums,
-                    &bufs.cum_y_sum_sqs,
-                    n_targets,
-                    config.min_samples_leaf() as u32,
-                    &mut best_score,
-                    &mut best_feature,
-                    &mut best_threshold_u8,
-                    &mut best_n_left,
-                    &mut bufs.best_y_sums_l,
-                    &mut bufs.best_y_sum_sqs_l,
-                );
-            }
-        } else {
-            for threshold in min_bin..max_bin {
-                evaluate_split_multi(
-                    threshold,
-                    feat,
-                    &bufs.parent_vars,
-                    n,
-                    y_sums,
-                    y_sum_sqs,
-                    &bufs.cum_counts,
-                    &bufs.cum_y_sums,
-                    &bufs.cum_y_sum_sqs,
-                    n_targets,
-                    config.min_samples_leaf() as u32,
-                    &mut best_score,
-                    &mut best_feature,
-                    &mut best_threshold_u8,
-                    &mut best_n_left,
-                    &mut bufs.best_y_sums_l,
-                    &mut bufs.best_y_sum_sqs_l,
-                );
-            }
-        }
-    }
-
-    if best_feature == usize::MAX {
-        return;
-    }
-
-    let nl = best_n_left as f32;
-    let nr = (n as u32 - best_n_left) as f32;
-    let nf = n as f32;
-    let weight = nf / n_total as f32;
-    let imp_base = best_feature * n_targets;
-
-    for k in 0..n_targets {
-        let y_sum_l = bufs.best_y_sums_l[k];
-        let y_sum_sq_l = bufs.best_y_sum_sqs_l[k];
-        let y_sum_r = y_sums[k] - y_sum_l;
-        let y_sum_sq_r = y_sum_sqs[k] - y_sum_sq_l;
-        let mean_l = y_sum_l / nl;
-        let var_l = f32::max(0.0, y_sum_sq_l / nl - mean_l * mean_l);
-        let mean_r = y_sum_r / nr;
-        let var_r = f32::max(0.0, y_sum_sq_r / nr - mean_r * mean_r);
-        let reduction = bufs.parent_vars[k] - (nl / nf) * var_l - (nr / nf) * var_r;
-        importances[imp_base + k] += weight * f32::max(0.0, reduction);
-    }
-
-    let mut left_y_sums = [0.0f32; MULTI_OUTPUT_BATCH];
-    let mut left_y_sum_sqs = [0.0f32; MULTI_OUTPUT_BATCH];
-    let mut right_y_sums = [0.0f32; MULTI_OUTPUT_BATCH];
-    let mut right_y_sum_sqs = [0.0f32; MULTI_OUTPUT_BATCH];
-
-    left_y_sums[..n_targets].copy_from_slice(&bufs.best_y_sums_l[..n_targets]);
-    left_y_sum_sqs[..n_targets].copy_from_slice(&bufs.best_y_sum_sqs_l[..n_targets]);
-    for k in 0..n_targets {
-        right_y_sums[k] = y_sums[k] - left_y_sums[k];
-        right_y_sum_sqs[k] = y_sum_sqs[k] - left_y_sum_sqs[k];
-    }
-
-    let tf_col = x.get_col(best_feature);
-    let mut l_idx = 0usize;
-    let mut r_idx = 0usize;
-
-    for i in 0..n {
-        let s = sample_slice[i];
-        let val = tf_col[s as usize];
-        let src_base = i * n_targets;
-
-        if val <= best_threshold_u8 {
-            bufs.left_buf[l_idx] = s;
-            let dst = l_idx * n_targets;
-            bufs.left_y_buf[dst..dst + n_targets]
-                .copy_from_slice(&y_slice[src_base..src_base + n_targets]);
-            l_idx += 1;
-        } else {
-            bufs.right_buf[r_idx] = s;
-            let dst = r_idx * n_targets;
-            bufs.right_y_buf[dst..dst + n_targets]
-                .copy_from_slice(&y_slice[src_base..src_base + n_targets]);
-            r_idx += 1;
-        }
-    }
-
-    sample_slice[..l_idx].copy_from_slice(&bufs.left_buf[..l_idx]);
-    sample_slice[l_idx..].copy_from_slice(&bufs.right_buf[..r_idx]);
-
-    let y_left_len = l_idx * n_targets;
-    let y_right_len = r_idx * n_targets;
-    y_slice[..y_left_len].copy_from_slice(&bufs.left_y_buf[..y_left_len]);
-    y_slice[y_left_len..y_left_len + y_right_len].copy_from_slice(&bufs.right_y_buf[..y_right_len]);
-
-    let (left_samples, right_samples) = sample_slice.split_at_mut(l_idx);
-    let (left_y, right_y) = y_slice.split_at_mut(y_left_len);
-
-    build_node_multi(
-        left_y,
-        x,
-        left_samples,
-        &left_y_sums[..n_targets],
-        &left_y_sum_sqs[..n_targets],
-        n_total,
-        n_targets,
-        n_features_split,
-        config,
-        depth + 1,
-        importances,
-        bufs,
-        rng,
-    );
-    build_node_multi(
-        right_y,
-        x,
-        right_samples,
-        &right_y_sums[..n_targets],
-        &right_y_sum_sqs[..n_targets],
-        n_total,
-        n_targets,
-        n_features_split,
-        config,
-        depth + 1,
-        importances,
-        bufs,
-        rng,
-    );
 }
 
 //////////////////
@@ -1376,116 +887,8 @@ fn build_node_multi(
 ///
 /// ### Params
 ///
-/// * `targets` - Sparse target gene expression columns for this batch.
-/// * `feature_matrix` - Quantised TF feature store shared across all targets.
-/// * `n_samples` - Number of cells.
-/// * `config` - Learner configuration.
-/// * `seed` - Base seed for reproducibility; each tree gets a derived seed.
-///
-/// ### Returns
-///
-/// One importance vector per target: `result[target_idx][feature_idx]`.
-/// Importance values are normalised to sum to 1.0 per target.
-#[allow(dead_code)]
-fn fit_multi_trees(
-    targets: &[SparseAxis<u32, f32>],
-    feature_matrix: &QuantisedStore,
-    n_samples: usize,
-    config: &dyn TreeRegressorConfig,
-    seed: usize,
-) -> Result<Vec<Vec<f32>>, ScErrors> {
-    let n_features = feature_matrix.n_features;
-    let n_targets = targets.len();
-    let n_features_split = resolve_n_features_split(config.n_features_split(), n_features);
-
-    let n_sub = if let Some(frac) = config.subsample_frac() {
-        ((n_samples as f32 * frac).round() as usize).max(2 * config.min_samples_leaf())
-    } else if config.subsample_rate() >= 1.0 {
-        n_samples
-    } else {
-        ((n_samples as f32 * config.subsample_rate()).round() as usize)
-            .max(2 * config.min_samples_leaf())
-    };
-
-    let y_dense = build_y_dense_multi(targets, n_samples)?;
-
-    let mut sample_indices: Vec<u32> = vec![0; n_samples];
-    let mut root_y_buf: Vec<f32> = vec![0.0; n_samples * n_targets];
-    let mut bufs = TreeBuffers::new(n_features, n_samples, n_targets);
-    let mut importances = vec![0.0f32; n_features * n_targets];
-    let mut y_sums_root = vec![0.0f32; n_targets];
-    let mut y_sum_sqs_root = vec![0.0f32; n_targets];
-
-    for tree_idx in 0..config.n_trees() {
-        let mut rng = SmallRng::seed_from_u64(tree_seed(seed, tree_idx));
-
-        let active_len = if n_sub < n_samples {
-            if config.bootstrap() {
-                for i in 0..n_sub {
-                    sample_indices[i] = rng.random_range(0..n_samples as u32);
-                }
-                n_sub
-            } else {
-                init_and_split(&mut sample_indices, n_samples, n_sub, &mut rng);
-                n_sub
-            }
-        } else {
-            sample_indices
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, v)| *v = i as u32);
-            n_samples
-        };
-
-        let active = &mut sample_indices[..active_len];
-        let root_y = &mut root_y_buf[..active_len * n_targets];
-
-        y_sums_root.fill(0.0);
-        y_sum_sqs_root.fill(0.0);
-
-        for i in 0..active_len {
-            let s = active[i] as usize;
-            let src_base = s * n_targets;
-            let dst_base = i * n_targets;
-            root_y[dst_base..dst_base + n_targets]
-                .copy_from_slice(&y_dense[src_base..src_base + n_targets]);
-            for k in 0..n_targets {
-                let y = root_y[dst_base + k];
-                y_sums_root[k] += y;
-                y_sum_sqs_root[k] += y * y;
-            }
-        }
-
-        build_node_multi(
-            root_y,
-            feature_matrix,
-            active,
-            &y_sums_root,
-            &y_sum_sqs_root,
-            active_len,
-            n_targets,
-            n_features_split,
-            config,
-            0,
-            &mut importances,
-            &mut bufs,
-            &mut rng,
-        );
-    }
-
-    Ok(extract_and_normalise_multi_importances(
-        &importances,
-        n_features,
-        n_targets,
-    ))
-}
-
-/// Fit a tree ensemble for a batch of target genes simultaneously
-/// (sparse Y variant).
-///
-/// ### Params
-///
-/// * `targets` - Sparse target gene expression columns for this batch.
+/// * `targets` - Sparse target gene expression columns for this batch, at most
+///   [`MULTI_OUTPUT_BATCH`].
 /// * `feature_matrix` - Quantised TF feature store shared across all targets.
 /// * `n_samples` - Number of cells.
 /// * `config` - Learner configuration.
@@ -1504,6 +907,12 @@ pub fn fit_multi_trees_sparse(
 ) -> Result<Vec<Vec<f32>>, ScErrors> {
     let n_features = feature_matrix.n_features;
     let n_targets = targets.len();
+    if n_targets > MULTI_OUTPUT_BATCH {
+        return Err(CoreErrors::InvalidArgument(format!(
+            "a batch holds at most {MULTI_OUTPUT_BATCH} targets, got {n_targets}"
+        ))
+        .into());
+    }
     let n_features_split = resolve_n_features_split(config.n_features_split(), n_features);
 
     let n_sub = if let Some(frac) = config.subsample_frac() {
@@ -1517,59 +926,29 @@ pub fn fit_multi_trees_sparse(
 
     let sparse_y = SparseYBatch::from_targets(targets, n_samples)?;
 
-    let mut sample_indices: Vec<u32> = vec![0; n_samples];
-    let mut bufs = TreeBuffers::new_sparse(n_features, n_samples, n_targets);
+    let mut sampler = SampleSplitter::new(n_samples);
+    let mut scratch = MultiScratch::new(n_features, n_samples);
     let mut importances = vec![0.0f32; n_features * n_targets];
-    let mut y_sums_root = vec![0.0f32; n_targets];
-    let mut y_sum_sqs_root = vec![0.0f32; n_targets];
 
     for tree_idx in 0..config.n_trees() {
         let mut rng = SmallRng::seed_from_u64(tree_seed(seed, tree_idx));
-
-        let active_len = if n_sub < n_samples {
-            if config.bootstrap() {
-                for i in 0..n_sub {
-                    sample_indices[i] = rng.random_range(0..n_samples as u32);
-                }
-                n_sub
-            } else {
-                init_and_split(&mut sample_indices, n_samples, n_sub, &mut rng);
-                n_sub
-            }
+        if config.bootstrap() && n_sub < n_samples {
+            sampler.bootstrap(n_sub, &mut rng);
         } else {
-            sample_indices
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, v)| *v = i as u32);
-            n_samples
-        };
-
-        let active = &mut sample_indices[..active_len];
-
-        y_sums_root.fill(0.0);
-        y_sum_sqs_root.fill(0.0);
-        for &s in active.iter() {
-            let (tgt_idx, tgt_val) = sparse_y.cell_entries(s as usize);
-            for (&k, &y) in tgt_idx.iter().zip(tgt_val.iter()) {
-                let k = k as usize;
-                y_sums_root[k] += y;
-                y_sum_sqs_root[k] += y * y;
-            }
+            sampler.split(n_sub, &mut rng);
         }
-
-        build_node_multi_sparse(
+        let n_active = sampler.train.len();
+        build_node_multi(
             &sparse_y,
             feature_matrix,
-            active,
-            &y_sums_root,
-            &y_sum_sqs_root,
-            active_len,
+            &mut sampler.train,
+            n_active,
             n_targets,
             n_features_split,
             config,
             0,
             &mut importances,
-            &mut bufs,
+            &mut scratch,
             &mut rng,
         );
     }
@@ -1585,1120 +964,312 @@ pub fn fit_multi_trees_sparse(
 // GBM //
 /////////
 
-//////////////////////
-// GBM Split Result //
-//////////////////////
-
-/// Information about a split found in a node's histograms.
-#[derive(Clone, Debug)]
-pub struct GbmSplitInfo {
-    /// Feature index of the best split.
-    pub feature: usize,
-    /// Bin threshold; samples with bin <= threshold go left.
-    pub threshold: u8,
-    /// Weighted variance reduction score.
-    pub score: f32,
-    /// Number of training samples in the left child.
-    pub n_left: u32,
-    /// Sum of residuals in the left child.
-    pub y_sum_left: f32,
-    /// Sum of squared residuals in the left child.
-    pub y_sum_sq_left: f32,
+/// Residual sum and sample count of one histogram bin, or of one cell.
+#[derive(Clone, Copy, Default)]
+struct BinStat {
+    /// Sum of residuals.
+    sum: f32,
+    /// Number of training samples.
+    n: u32,
 }
 
-/////////////////////
-// Node Histograms //
-/////////////////////
-
-/// Full-feature bin histograms for a single GBM tree node (single target).
-///
-/// Stores per-bin sample counts, residual sums, and residual sum-of-squares
-/// for every feature simultaneously. This enables the histogram subtraction
-/// trick: build the smaller child's histogram from scratch, derive the larger
-/// child as `parent - smaller` in O(n_features * 256) rather than scanning
-/// the larger child's samples.
-///
-/// All arrays use layout `[feature * 256 + bin]`.
-pub struct NodeHistograms {
-    /// Bin counts.
-    pub counts: Vec<u32>,
-    /// Residual sums per bin.
-    pub y_sums: Vec<f32>,
-    /// Residual sum-of-squares per bin.
-    pub y_sum_sqs: Vec<f32>,
-    /// Number of features.
-    pub n_features: usize,
+/// Best split found so far in a GBM node.
+struct GbmSplit {
+    /// Variance reduction.
+    score: f32,
+    /// Feature of the split, `usize::MAX` for none.
+    feature: usize,
+    /// Samples with a bin at or below this go left.
+    threshold: u8,
+    /// Sum of residuals in the right child.
+    sum_right: f32,
 }
 
-impl NodeHistograms {
-    /// Allocate zeroed histograms for the given number of features.
-    ///
-    /// ### Params
-    ///
-    /// * `n_features` - Number of features
-    ///
-    /// ### Returns
-    ///
-    /// Initialised self
-    pub fn new(n_features: usize) -> Self {
-        let n = n_features * 256;
-        Self {
-            counts: vec![0u32; n],
-            y_sums: vec![0.0f32; n],
-            y_sum_sqs: vec![0.0f32; n],
-            n_features,
-        }
-    }
-
-    /// Zero all bins.
-    pub fn reset(&mut self) {
-        let n = self.n_features * 256;
-        self.counts[..n].fill(0);
-        self.y_sums[..n].fill(0.0);
-        self.y_sum_sqs[..n].fill(0.0);
-    }
-
-    /// Build histograms from a set of sample indices.
-    ///
-    /// Iterates feature-major for cache-friendly access to the quantised
-    /// feature columns. The histogram accumulation region (256 bins * 12
-    /// bytes) fits comfortably in L1.
-    ///
-    /// ### Params
-    ///
-    /// * `x` - Quantised feature store.
-    /// * `samples` - Indices of the samples to include.
-    /// * `residuals` - Dense residual array indexed by cell id.
-    pub fn build_from_samples(&mut self, x: &QuantisedStore, samples: &[u32], residuals: &[f32]) {
-        let n = self.n_features * 256;
-        self.counts[..n].fill(0);
-        self.y_sums[..n].fill(0.0);
-        self.y_sum_sqs[..n].fill(0.0);
-
-        // Gather the residuals once; every feature then reads them contiguously
-        let gathered: Vec<f32> = samples.iter().map(|&s| residuals[s as usize]).collect();
-
-        for f in 0..self.n_features {
-            let col = x.get_col(f);
-            let base = f * 256;
-            for (&s, &r) in samples.iter().zip(gathered.iter()) {
-                let bin = col[s as usize] as usize;
-                let idx = base + bin;
-                self.counts[idx] += 1;
-                self.y_sums[idx] += r;
-                self.y_sum_sqs[idx] += r * r;
-            }
-        }
-    }
-
-    /// Find the best split across all (or a random subset of) features.
-    ///
-    /// For each candidate feature, computes prefix sums over the 256 bins
-    /// and evaluates every valid threshold. Returns `None` if no improving
-    /// split exists.
-    ///
-    /// ### Params
-    ///
-    /// * `total_sum` - Sum of residuals in this node.
-    /// * `total_sum_sq` - Sum of squared residuals in this node.
-    /// * `n_samples` - Number of training samples in this node.
-    /// * `min_samples_leaf` - Minimum samples per child.
-    /// * `n_features_split` - Features to evaluate; `0` means all.
-    /// * `feat_buf` - Scratch buffer for feature permutation (length >=
-    ///   n_features).
-    /// * `rng` - RNG for feature subsampling.
-    ///
-    /// ### Returns
-    ///
-    /// Option of the GbmSplitInfo
-    #[allow(clippy::too_many_arguments)]
-    pub fn find_best_split(
-        &self,
-        total_sum: f32,
-        total_sum_sq: f32,
-        n_samples: u32,
-        min_samples_leaf: u32,
-        n_features_split: usize,
-        feat_buf: &mut [usize],
-        rng: &mut SmallRng,
-    ) -> Option<GbmSplitInfo> {
-        let n_features = self.n_features;
-        let k_feats = if n_features_split == 0 || n_features_split >= n_features {
-            n_features
-        } else {
-            n_features_split
-        };
-
-        // partial Fisher-Yates to select k_feats features
-        for i in 0..k_feats {
-            let j = rng.random_range(i..n_features);
-            feat_buf.swap(i, j);
-        }
-
-        let parent_var = node_variance_f32(total_sum, total_sum_sq, n_samples as usize);
-        if parent_var < 1e-10 {
-            return None;
-        }
-
-        let nf = n_samples as f32;
-        let mut best = GbmSplitInfo {
-            feature: usize::MAX,
-            threshold: 0,
-            score: 0.0,
-            n_left: 0,
-            y_sum_left: 0.0,
-            y_sum_sq_left: 0.0,
-        };
-
-        for fi in 0..k_feats {
-            let feat = feat_buf[fi];
-            let base = feat * 256;
-
-            let mut cum_count = 0u32;
-            let mut cum_sum = 0.0f32;
-            let mut cum_sum_sq = 0.0f32;
-
-            // scan bins 0..254; threshold = bin means val <= bin goes left
-            for bin in 0..255usize {
-                cum_count += self.counts[base + bin];
-                cum_sum += self.y_sums[base + bin];
-                cum_sum_sq += self.y_sum_sqs[base + bin];
-
-                let nl = cum_count;
-                let nr = n_samples - nl;
-                if nl < min_samples_leaf || nr < min_samples_leaf {
-                    continue;
-                }
-
-                let nlf = nl as f32;
-                let nrf = nr as f32;
-                let mean_l = cum_sum / nlf;
-                let var_l = f32::max(0.0, cum_sum_sq / nlf - mean_l * mean_l);
-                let sum_r = total_sum - cum_sum;
-                let sum_sq_r = total_sum_sq - cum_sum_sq;
-                let mean_r = sum_r / nrf;
-                let var_r = f32::max(0.0, sum_sq_r / nrf - mean_r * mean_r);
-
-                let score = parent_var - (nlf / nf) * var_l - (nrf / nf) * var_r;
-                if score > best.score {
-                    best.score = score;
-                    best.feature = feat;
-                    best.threshold = bin as u8;
-                    best.n_left = nl;
-                    best.y_sum_left = cum_sum;
-                    best.y_sum_sq_left = cum_sum_sq;
-                }
-            }
-        }
-
-        if best.feature == usize::MAX {
-            None
-        } else {
-            Some(best)
-        }
-    }
-}
-
-/////////////////////
-// Histogram Pool  //
-/////////////////////
-
-/// Pre-allocated pool of `NodeHistograms` with acquire/release semantics.
-///
-/// Avoids repeated heap allocation during tree building. The pool is sized
-/// for the maximum recursion depth at construction time.
-pub struct HistogramPool {
-    /// Vector of NodeHistograms
-    pub histograms: Vec<NodeHistograms>,
-    /// Free pools
-    free: Vec<usize>,
-}
-
-impl HistogramPool {
-    /// Create a pool with `capacity` histograms, each sized for number of
-    /// features
-    ///
-    /// ### Params
-    ///
-    /// * `capacity` - The capacity of the histogram pool
-    /// * `n_features` - Number of features
-    ///
-    /// ### Returns
-    ///
-    /// Initialised self
-    pub fn new(capacity: usize, n_features: usize) -> Self {
-        let histograms = (0..capacity)
-            .map(|_| NodeHistograms::new(n_features))
-            .collect();
-        let free = (0..capacity).rev().collect();
-        Self { histograms, free }
-    }
-
-    /// Acquire a histogram index from the pool. Panics if the pool is exhausted.
-    ///
-    /// ### Returns
-    ///
-    /// Index into `self.histograms` for the acquired histogram.
-    pub fn acquire(&mut self) -> usize {
-        self.free.pop().expect("histogram pool exhausted")
-    }
-
-    /// Return a histogram to the pool.
-    ///
-    /// ### Params
-    ///
-    /// * `idx` - Releases the pool
-    fn release(&mut self, idx: usize) {
-        self.free.push(idx);
-    }
-
-    /// Compute `out = parent - child` element-wise for all bins.
-    ///
-    /// All three indices must be distinct.
-    ///
-    /// ### Params
-    ///
-    /// * `parent` - Index of the parent node histogram.
-    /// * `child` - Index of the smaller child histogram (built from scratch).
-    /// * `out` - Index of the histogram to write the result into.
-    fn subtract(&mut self, parent: usize, child: usize, out: usize) {
-        debug_assert_ne!(parent, out);
-        debug_assert_ne!(child, out);
-        let n = self.histograms[0].n_features * 256;
-
-        // Detach the output buffers so the inputs borrow disjointly
-        let mut out_counts = std::mem::take(&mut self.histograms[out].counts);
-        let mut out_y = std::mem::take(&mut self.histograms[out].y_sums);
-        let mut out_ys = std::mem::take(&mut self.histograms[out].y_sum_sqs);
-
-        let p = &self.histograms[parent];
-        let c = &self.histograms[child];
-        for (o, (a, b)) in out_counts[..n]
-            .iter_mut()
-            .zip(p.counts[..n].iter().zip(&c.counts[..n]))
-        {
-            *o = a - b;
-        }
-        for (o, (a, b)) in out_y[..n]
-            .iter_mut()
-            .zip(p.y_sums[..n].iter().zip(&c.y_sums[..n]))
-        {
-            *o = a - b;
-        }
-        for (o, (a, b)) in out_ys[..n]
-            .iter_mut()
-            .zip(p.y_sum_sqs[..n].iter().zip(&c.y_sum_sqs[..n]))
-        {
-            *o = a - b;
-        }
-
-        self.histograms[out].counts = out_counts;
-        self.histograms[out].y_sums = out_y;
-        self.histograms[out].y_sum_sqs = out_ys;
-    }
-}
-
-////////////////
-// GBM buffer //
-////////////////
-
-/// Reusable scratch buffers for the sampled (per-feature) GBM path.
-///
-/// Combines partition buffers, feature permutation, and single-feature
-/// histogram arrays (256 bins on the stack). Used by
-/// `build_gbm_node_sampled` where histograms are built one feature at
-/// a time rather than all features simultaneously.
-struct SampledGbmScratch {
-    /// Feature permutation buffer for partial Fisher-Yates.
+/// Scratch buffers for the single-target GBM, reused across all trees and
+/// nodes.
+struct GbmBuffers {
+    /// Candidate feature columns, permuted in place.
     feat_buf: Vec<usize>,
-    /// Partition buffers for train and OOB sample sets.
+    /// Partition buffers for the training and out-of-bag samples.
     partitions: PartitionBuffers,
-    /// Per-bin sample counts (single feature).
-    counts: [u32; 256],
-    /// Per-bin residual sums (single feature).
-    y_sums: [f32; 256],
-    /// Per-bin residual sum-of-squares (single feature).
-    y_sum_sqs: [f32; 256],
-    /// Residuals gathered once per node, aligned with the node's samples.
-    r_buf: Vec<f32>,
+    /// Histogram of the current feature.
+    hist: [BinStat; 256],
+    /// Residual and count 1 of every training cell of the current node, zero
+    /// everywhere else. Lets a scan over a feature's non-zero cells add cells
+    /// outside the node as nothing instead of branching on membership.
+    in_node: Vec<BinStat>,
+    /// Residuals of the current node's training samples, in sample order.
+    residuals: Vec<f32>,
 }
 
-impl SampledGbmScratch {
-    /// Allocate scratch buffers for the given problem size.
+impl GbmBuffers {
+    /// Allocate the buffers.
     ///
     /// ### Params
     ///
     /// * `n_features` - Number of features.
-    /// * `n_samples` - Maximum number of samples.
+    /// * `n_samples` - Number of cells.
     ///
     /// ### Returns
     ///
-    /// Initialised `SampledGbmScratch`.
+    /// Initialised self
     fn new(n_features: usize, n_samples: usize) -> Self {
         Self {
             feat_buf: (0..n_features).collect(),
             partitions: PartitionBuffers::new(n_samples),
-            counts: [0u32; 256],
-            y_sums: [0.0f32; 256],
-            y_sum_sqs: [0.0f32; 256],
-            r_buf: Vec::with_capacity(n_samples),
+            hist: [BinStat::default(); 256],
+            in_node: vec![BinStat::default(); n_samples],
+            residuals: Vec::with_capacity(n_samples),
         }
     }
 
-    /// Build a single-feature histogram over the given samples.
+    /// Fill the histogram of one feature for the current node.
     ///
-    /// Only the active bin range is zeroed and accumulated, avoiding
-    /// a full 256-bin clear on every call.
+    /// Scans whichever is shorter, the feature's non-zero cells or the node's
+    /// samples. Bin 0 is only right in the second case; the split scan never
+    /// reads it.
     ///
     /// ### Params
     ///
-    /// * `tf_col` - Quantised feature column for all cells.
-    /// * `samples` - Active sample indices.
-    /// * `residuals` - Residuals gathered in the order of `samples`.
-    ///
-    /// ### Returns
-    ///
-    /// `(min_bin, max_bin)` of the active range.
+    /// * `x` - Quantised feature store.
+    /// * `feature` - Feature to bin.
+    /// * `samples` - Training samples of the node.
     #[inline]
-    fn build_histogram(
-        &mut self,
-        tf_col: &[u8],
-        samples: &[u32],
-        residuals: &[f32],
-    ) -> (usize, usize) {
-        if samples.is_empty() {
-            return (0, 0);
-        }
-
-        let mut min_bin = 255u8;
-        let mut max_bin = 0u8;
-        for &s in samples {
-            let bin = tf_col[s as usize];
-            if bin < min_bin {
-                min_bin = bin;
+    fn fill_histogram(&mut self, x: &QuantisedStore, feature: usize, samples: &[u32]) {
+        self.hist = [BinStat::default(); 256];
+        let (cells, bins) = x.non_zero(feature);
+        if cells.len() <= samples.len() {
+            for (&c, &b) in cells.iter().zip(bins) {
+                let cell = self.in_node[c as usize];
+                let bin = &mut self.hist[b as usize];
+                bin.sum += cell.sum;
+                bin.n += cell.n;
             }
-            if bin > max_bin {
-                max_bin = bin;
+        } else {
+            let col = x.get_col(feature);
+            for (&s, &r) in samples.iter().zip(&self.residuals) {
+                let bin = &mut self.hist[col[s as usize] as usize];
+                bin.sum += r;
+                bin.n += 1;
             }
         }
-
-        let min_b = min_bin as usize;
-        let max_b = max_bin as usize;
-
-        self.counts[min_b..=max_b].fill(0);
-        self.y_sums[min_b..=max_b].fill(0.0);
-        self.y_sum_sqs[min_b..=max_b].fill(0.0);
-
-        for (&s, &r) in samples.iter().zip(residuals.iter()) {
-            let bin = tf_col[s as usize] as usize;
-            self.counts[bin] += 1;
-            self.y_sums[bin] += r;
-            self.y_sum_sqs[bin] += r * r;
-        }
-
-        (min_b, max_b)
     }
 
-    /// Scan prefix sums over the active bin range and return the
-    /// best split threshold.
+    /// Score every threshold of the binned feature.
+    ///
+    /// Walks the bins from the top, growing the right side. With `d` the right
+    /// sum minus its expectation under the node mean, the variance reduction is
+    /// `d^2 / (n_left * n_right)`.
     ///
     /// ### Params
     ///
-    /// * `min_b` - Minimum active bin.
-    /// * `max_b` - Maximum active bin.
-    /// * `total_sum` - Sum of residuals in this node.
-    /// * `total_sum_sq` - Sum of squared residuals in this node.
-    /// * `n_samples` - Number of training samples in this node.
+    /// * `feature` - Feature the histogram belongs to.
+    /// * `n` - Training samples in the node.
+    /// * `mean` - Mean residual of the node.
     /// * `min_samples_leaf` - Minimum samples per child.
-    /// * `parent_var` - Pre-computed parent variance.
-    ///
-    /// ### Returns
-    ///
-    /// `Some((threshold, score, n_left, y_sum_left, y_sum_sq_left))`
-    /// if an improving split was found, `None` otherwise.
-    #[allow(clippy::too_many_arguments)]
-    fn find_best_threshold(
+    /// * `best` - Best split so far, updated in place.
+    #[inline]
+    fn score_thresholds(
         &self,
-        min_b: usize,
-        max_b: usize,
-        total_sum: f32,
-        total_sum_sq: f32,
-        n_samples: u32,
+        feature: usize,
+        n: u32,
+        mean: f32,
         min_samples_leaf: u32,
-        parent_var: f32,
-    ) -> Option<(u8, f32, u32, f32, f32)> {
-        if min_b == max_b {
-            return None;
-        }
-
-        let nf = n_samples as f32;
-        let mut best_score = 0.0f32;
-        let mut best_threshold = 0u8;
-        let mut best_n_left = 0u32;
-        let mut best_sum_l = 0.0f32;
-        let mut best_sum_sq_l = 0.0f32;
-
-        let mut cum_count = 0u32;
-        let mut cum_sum = 0.0f32;
-        let mut cum_sum_sq = 0.0f32;
-
-        for bin in min_b..max_b {
-            cum_count += self.counts[bin];
-            cum_sum += self.y_sums[bin];
-            cum_sum_sq += self.y_sum_sqs[bin];
-
-            let nl = cum_count;
-            let nr = n_samples - nl;
-            if nl < min_samples_leaf || nr < min_samples_leaf {
+        best: &mut GbmSplit,
+    ) {
+        let mut sum_right = 0.0f32;
+        let mut n_right = 0u32;
+        for bin in (1..256).rev() {
+            let stat = self.hist[bin];
+            if stat.n == 0 {
                 continue;
             }
-
-            let nlf = nl as f32;
-            let nrf = nr as f32;
-            let mean_l = cum_sum / nlf;
-            let var_l = f32::max(0.0, cum_sum_sq / nlf - mean_l * mean_l);
-            let sum_r = total_sum - cum_sum;
-            let sum_sq_r = total_sum_sq - cum_sum_sq;
-            let mean_r = sum_r / nrf;
-            let var_r = f32::max(0.0, sum_sq_r / nrf - mean_r * mean_r);
-
-            let score = parent_var - (nlf / nf) * var_l - (nrf / nf) * var_r;
-            if score > best_score {
-                best_score = score;
-                best_threshold = bin as u8;
-                best_n_left = nl;
-                best_sum_l = cum_sum;
-                best_sum_sq_l = cum_sum_sq;
+            sum_right += stat.sum;
+            n_right += stat.n;
+            if n_right < min_samples_leaf {
+                continue;
+            }
+            let n_left = n - n_right;
+            if n_left < min_samples_leaf {
+                return;
+            }
+            let d = sum_right - n_right as f32 * mean;
+            let scale = n_left as f32 * n_right as f32;
+            // Compared as a product: most candidates lose and skip the division
+            if d * d > best.score * scale {
+                *best = GbmSplit {
+                    score: d * d / scale,
+                    feature,
+                    threshold: bin as u8 - 1,
+                    sum_right,
+                };
             }
         }
-
-        if best_score > 0.0 {
-            Some((
-                best_threshold,
-                best_score,
-                best_n_left,
-                best_sum_l,
-                best_sum_sq_l,
-            ))
-        } else {
-            None
-        }
     }
 }
 
-////////////////////
-// GBM Node Build //
-////////////////////
-
-///////////////
-// Full hist //
-///////////////
-
-/// Recursively build a single GBM tree node using histogram
-/// subtraction.
+/// Recursively build one node of a GRNBoost2 tree.
 ///
-/// At each internal node: find the best split from the precomputed
-/// histogram, partition both training and OOB samples, build the
-/// smaller child's histogram from scratch, derive the larger via
-/// subtraction, and recurse. At leaves: compute the mean residual
-/// as the leaf prediction, accumulate OOB improvement, then update
-/// residuals for all samples.
-///
-/// ### Params
-///
-/// * `pool` - Histogram pool for allocation and subtraction.
-/// * `node_hist_idx` - Index of this node's histogram in the pool.
-/// * `x` - Quantised feature store.
-/// * `residuals` - Dense residual array (updated in place at leaves).
-/// * `train_samples` - Training sample indices for this node
-///   (partitioned in place).
-/// * `oob_samples` - OOB sample indices for this node (partitioned
-///   in place).
-/// * `y_sum` - Sum of training residuals in this node.
-/// * `y_sum_sq` - Sum of squared training residuals in this node.
-/// * `n_total_train` - Total training samples at the tree root (for
-///   importance weighting).
-/// * `config` - GBM configuration.
-/// * `depth` - Current tree depth.
-/// * `learning_rate` - Shrinkage factor applied to leaf predictions.
-/// * `importances` - Per-feature importance accumulator.
-/// * `oob_improvement` - Accumulated OOB squared-error improvement.
-/// * `scratch` - Reusable non-histogram buffers.
-/// * `rng` - Per-tree RNG.
-#[allow(clippy::too_many_arguments)]
-pub fn build_gbm_node(
-    pool: &mut HistogramPool,
-    node_hist_idx: usize,
-    x: &QuantisedStore,
-    residuals: &mut [f32],
-    train_samples: &mut [u32],
-    oob_samples: &mut [u32],
-    y_sum: f32,
-    y_sum_sq: f32,
-    n_total_train: usize,
-    config: &GradientBoostingConfig,
-    depth: usize,
-    learning_rate: f32,
-    importances: &mut [f32],
-    oob_improvement: &mut f32,
-    scratch: &mut GbmScratch,
-    rng: &mut SmallRng,
-) {
-    let n_train = train_samples.len();
-
-    if n_train < 2 * config.min_samples_leaf || depth >= config.max_depth {
-        apply_regression_leaf(
-            residuals,
-            train_samples,
-            oob_samples,
-            y_sum,
-            n_train,
-            learning_rate,
-            oob_improvement,
-        );
-        pool.release(node_hist_idx);
-        return;
-    }
-
-    let parent_var = node_variance(y_sum, y_sum_sq, n_train);
-    if parent_var < 1e-10 {
-        apply_regression_leaf(
-            residuals,
-            train_samples,
-            oob_samples,
-            y_sum,
-            n_train,
-            learning_rate,
-            oob_improvement,
-        );
-        pool.release(node_hist_idx);
-        return;
-    }
-
-    let split = {
-        let hist = &pool.histograms[node_hist_idx];
-        hist.find_best_split(
-            y_sum,
-            y_sum_sq,
-            n_train as u32,
-            config.min_samples_leaf as u32,
-            config.n_features_split,
-            &mut scratch.feat_buf,
-            rng,
-        )
-    };
-
-    let split = match split {
-        Some(s) => s,
-        None => {
-            apply_regression_leaf(
-                residuals,
-                train_samples,
-                oob_samples,
-                y_sum,
-                n_train,
-                learning_rate,
-                oob_improvement,
-            );
-            pool.release(node_hist_idx);
-            return;
-        }
-    };
-
-    // Accumulate importance
-    let nl = split.n_left as f32;
-    let nr = (n_train as u32 - split.n_left) as f32;
-    let nf = n_train as f32;
-    let weight = nf / n_total_train as f32;
-
-    let mean_l = split.y_sum_left / nl;
-    let var_l = f32::max(0.0, split.y_sum_sq_left / nl - mean_l * mean_l);
-    let y_sum_right = y_sum - split.y_sum_left;
-    let y_sum_sq_right = y_sum_sq - split.y_sum_sq_left;
-    let mean_r = y_sum_right / nr;
-    let var_r = f32::max(0.0, y_sum_sq_right / nr - mean_r * mean_r);
-    let reduction = parent_var - (nl / nf) * var_l - (nr / nf) * var_r;
-    importances[split.feature] += weight * f32::max(0.0, reduction);
-
-    // Partition
-    let tf_col = x.get_col(split.feature);
-    let tl = scratch
-        .partitions
-        .partition_train(train_samples, tf_col, split.threshold);
-    let ol = scratch
-        .partitions
-        .partition_oob(oob_samples, tf_col, split.threshold);
-
-    let (left_train, right_train) = train_samples.split_at_mut(tl);
-    let (left_oob, right_oob) = oob_samples.split_at_mut(ol);
-
-    // Histogram subtraction: build smaller child, derive larger
-    let left_is_smaller = tl <= (n_train - tl);
-
-    // Children that are certain to be leaves never read their histogram
-    let min_leaf = 2 * config.min_samples_leaf;
-    let both_leaves = depth + 1 >= config.max_depth || (tl < min_leaf && n_train - tl < min_leaf);
-    if both_leaves {
-        pool.release(node_hist_idx);
-        for (train, oob, y) in [
-            (left_train, left_oob, split.y_sum_left),
-            (right_train, right_oob, y_sum - split.y_sum_left),
-        ] {
-            let n = train.len();
-            apply_regression_leaf(residuals, train, oob, y, n, learning_rate, oob_improvement);
-        }
-        return;
-    }
-
-    let smaller_idx = pool.acquire();
-    let larger_idx = pool.acquire();
-
-    if left_is_smaller {
-        pool.histograms[smaller_idx].build_from_samples(x, left_train, residuals);
-        pool.subtract(node_hist_idx, smaller_idx, larger_idx);
-    } else {
-        pool.histograms[smaller_idx].build_from_samples(x, right_train, residuals);
-        pool.subtract(node_hist_idx, smaller_idx, larger_idx);
-    }
-
-    pool.release(node_hist_idx);
-
-    let (left_hist_idx, right_hist_idx) = if left_is_smaller {
-        (smaller_idx, larger_idx)
-    } else {
-        (larger_idx, smaller_idx)
-    };
-
-    build_gbm_node(
-        pool,
-        left_hist_idx,
-        x,
-        residuals,
-        left_train,
-        left_oob,
-        split.y_sum_left,
-        split.y_sum_sq_left,
-        n_total_train,
-        config,
-        depth + 1,
-        learning_rate,
-        importances,
-        oob_improvement,
-        scratch,
-        rng,
-    );
-    build_gbm_node(
-        pool,
-        right_hist_idx,
-        x,
-        residuals,
-        right_train,
-        right_oob,
-        y_sum_right,
-        y_sum_sq_right,
-        n_total_train,
-        config,
-        depth + 1,
-        learning_rate,
-        importances,
-        oob_improvement,
-        scratch,
-        rng,
-    );
-}
-
-/////////////
-// Sampled //
-/////////////
-
-/// Recursively build a single GBM tree node (single target,
-/// per-feature histogram scanning).
-///
-/// Uses per-node feature-sampled histograms built one feature at a
-/// time (stack-sized arrays), with in-place residual updates at
-/// leaves. No tree structure is stored; importance and OOB
-/// improvement are the sole outputs.
+/// Leaves update the residuals and the out-of-bag improvement in place; splits
+/// add their weighted variance reduction to the importances.
 ///
 /// ### Params
 ///
 /// * `x` - Quantised feature store.
-/// * `residuals` - Dense residual array (updated in place at leaves).
-/// * `train_samples` - Training sample indices for this node
-///   (partitioned in place).
-/// * `oob_samples` - OOB sample indices for this node (partitioned
-///   in place).
-/// * `y_sum` - Sum of training residuals in this node.
-/// * `y_sum_sq` - Sum of squared training residuals in this node.
-/// * `n_total_train` - Total training samples at the tree root (for
-///   importance weighting).
-/// * `n_features_split` - Number of features to sample per node.
+/// * `residuals` - Residual per cell, updated in place at the leaves.
+/// * `train` - Training samples of the node, ascending; partitioned in place.
+/// * `oob` - Out-of-bag samples of the node; partitioned in place.
+/// * `n_total` - Training samples at the root, weights the importances.
+/// * `n_features_split` - Features to evaluate per node.
 /// * `config` - GBM configuration.
-/// * `depth` - Current tree depth.
-/// * `learning_rate` - Shrinkage factor.
-/// * `importances` - Per-feature importance accumulator.
-/// * `oob_improvement` - Accumulated OOB improvement (updated at
-///   leaves).
+/// * `depth` - Depth of the node.
+/// * `importances` - Accumulated feature importances.
+/// * `oob_improvement` - Accumulated out-of-bag improvement.
 /// * `bufs` - Reusable scratch buffers.
-/// * `rng` - Per-tree RNG.
+/// * `rng` - RNG for feature subsampling.
 #[allow(clippy::too_many_arguments)]
-fn build_gbm_node_sampled(
+fn build_gbm_node(
     x: &QuantisedStore,
     residuals: &mut [f32],
-    train_samples: &mut [u32],
-    oob_samples: &mut [u32],
-    y_sum: f32,
-    y_sum_sq: f32,
-    n_total_train: usize,
+    train: &mut [u32],
+    oob: &mut [u32],
+    n_total: usize,
     n_features_split: usize,
     config: &GradientBoostingConfig,
     depth: usize,
-    learning_rate: f32,
     importances: &mut [f32],
     oob_improvement: &mut f32,
-    bufs: &mut SampledGbmScratch,
+    bufs: &mut GbmBuffers,
     rng: &mut SmallRng,
 ) {
-    let n_train = train_samples.len();
-    let parent_var = node_variance(y_sum, y_sum_sq, n_train);
+    let n = train.len();
+    let min_samples_leaf = config.min_samples_leaf.max(1);
 
-    if n_train < 2 * config.min_samples_leaf || parent_var < 1e-10 || depth >= config.max_depth {
-        apply_regression_leaf(
-            residuals,
-            train_samples,
-            oob_samples,
-            y_sum,
-            n_train,
-            learning_rate,
-            oob_improvement,
-        );
-        return;
-    }
+    bufs.residuals.clear();
+    bufs.residuals
+        .extend(train.iter().map(|&s| residuals[s as usize]));
+    let (sum, sum_sq) = sum_and_squares(&bufs.residuals);
 
-    let n_features = x.n_features;
-    let k_feats = sample_features(&mut bufs.feat_buf, n_features, n_features_split, rng);
-
-    let mut best_score = 0.0f32;
-    let mut best_feature = usize::MAX;
-    let mut best_threshold = 0u8;
-    let mut best_n_left = 0u32;
-    let mut best_sum_l = 0.0f32;
-    let mut best_sum_sq_l = 0.0f32;
-
-    let mut gathered = std::mem::take(&mut bufs.r_buf);
-    gathered.clear();
-    gathered.extend(train_samples.iter().map(|&s| residuals[s as usize]));
-
-    for fi in 0..k_feats {
-        let feat = bufs.feat_buf[fi];
-        let tf_col = x.get_col(feat);
-
-        let (min_b, max_b) = bufs.build_histogram(tf_col, train_samples, &gathered);
-
-        if let Some((threshold, score, n_left, sum_l, sum_sq_l)) = bufs.find_best_threshold(
-            min_b,
-            max_b,
-            y_sum,
-            y_sum_sq,
-            n_train as u32,
-            config.min_samples_leaf as u32,
-            parent_var,
-        ) && score > best_score
-        {
-            best_score = score;
-            best_feature = feat;
-            best_threshold = threshold;
-            best_n_left = n_left;
-            best_sum_l = sum_l;
-            best_sum_sq_l = sum_sq_l;
+    let mut best = GbmSplit {
+        score: 0.0,
+        feature: usize::MAX,
+        threshold: 0,
+        sum_right: 0.0,
+    };
+    if depth < config.max_depth
+        && n >= 2 * min_samples_leaf
+        && node_variance(sum, sum_sq, n) >= 1e-10
+    {
+        for (&s, &r) in train.iter().zip(&bufs.residuals) {
+            bufs.in_node[s as usize] = BinStat { sum: r, n: 1 };
+        }
+        let n_candidates = bufs.feat_buf.len();
+        let k_feats = sample_features(&mut bufs.feat_buf, n_candidates, n_features_split, rng);
+        let mean = sum / n as f32;
+        for i in 0..k_feats {
+            let feature = bufs.feat_buf[i];
+            // The right child only ever holds non-zero cells
+            if x.non_zero(feature).0.len() < min_samples_leaf {
+                continue;
+            }
+            bufs.fill_histogram(x, feature, train);
+            bufs.score_thresholds(feature, n as u32, mean, min_samples_leaf as u32, &mut best);
+        }
+        for &s in train.iter() {
+            bufs.in_node[s as usize] = BinStat::default();
         }
     }
-    bufs.r_buf = gathered;
 
-    if best_feature == usize::MAX {
+    if best.feature == usize::MAX {
         apply_regression_leaf(
             residuals,
-            train_samples,
-            oob_samples,
-            y_sum,
-            n_train,
-            learning_rate,
+            train,
+            oob,
+            sum,
+            n,
+            config.learning_rate,
             oob_improvement,
         );
         return;
     }
+    importances[best.feature] += best.score * n as f32 / n_total as f32;
 
-    // Accumulate importance
-    let nl = best_n_left as f32;
-    let nr = (n_train as u32 - best_n_left) as f32;
-    let nf = n_train as f32;
-    let weight = nf / n_total_train as f32;
+    let col = x.get_col(best.feature);
+    let n_left = bufs.partitions.partition_train(train, col, best.threshold);
+    let n_oob_left = bufs.partitions.partition_oob(oob, col, best.threshold);
+    let (left_train, right_train) = train.split_at_mut(n_left);
+    let (left_oob, right_oob) = oob.split_at_mut(n_oob_left);
+    let children = [
+        (left_train, left_oob, sum - best.sum_right),
+        (right_train, right_oob, best.sum_right),
+    ];
 
-    let mean_l = best_sum_l / nl;
-    let var_l = f32::max(0.0, best_sum_sq_l / nl - mean_l * mean_l);
-    let sum_r = y_sum - best_sum_l;
-    let sum_sq_r = y_sum_sq - best_sum_sq_l;
-    let mean_r = sum_r / nr;
-    let var_r = f32::max(0.0, sum_sq_r / nr - mean_r * mean_r);
-    let reduction = parent_var - (nl / nf) * var_l - (nr / nf) * var_r;
-    importances[best_feature] += weight * f32::max(0.0, reduction);
-
-    // Partition
-    let tf_col = x.get_col(best_feature);
-    let tl = bufs
-        .partitions
-        .partition_train(train_samples, tf_col, best_threshold);
-    let ol = bufs
-        .partitions
-        .partition_oob(oob_samples, tf_col, best_threshold);
-
-    let (left_train, right_train) = train_samples.split_at_mut(tl);
-    let (left_oob, right_oob) = oob_samples.split_at_mut(ol);
-
-    let right_sum = y_sum - best_sum_l;
-    let right_sum_sq = y_sum_sq - best_sum_sq_l;
-
-    build_gbm_node_sampled(
-        x,
-        residuals,
-        left_train,
-        left_oob,
-        best_sum_l,
-        best_sum_sq_l,
-        n_total_train,
-        n_features_split,
-        config,
-        depth + 1,
-        learning_rate,
-        importances,
-        oob_improvement,
-        bufs,
-        rng,
-    );
-    build_gbm_node_sampled(
-        x,
-        residuals,
-        right_train,
-        right_oob,
-        right_sum,
-        right_sum_sq,
-        n_total_train,
-        n_features_split,
-        config,
-        depth + 1,
-        learning_rate,
-        importances,
-        oob_improvement,
-        bufs,
-        rng,
-    );
+    for (train, oob, child_sum) in children {
+        if depth + 1 >= config.max_depth {
+            let n_child = train.len();
+            apply_regression_leaf(
+                residuals,
+                train,
+                oob,
+                child_sum,
+                n_child,
+                config.learning_rate,
+                oob_improvement,
+            );
+        } else {
+            build_gbm_node(
+                x,
+                residuals,
+                train,
+                oob,
+                n_total,
+                n_features_split,
+                config,
+                depth + 1,
+                importances,
+                oob_improvement,
+                bufs,
+                rng,
+            );
+        }
+    }
 }
 
 //////////////////
 // Core fitting //
 //////////////////
 
-/// Fit a GRNBoost2-style gradient boosted ensemble for a single
-/// target gene using full-feature histogram subtraction.
+/// Residuals before the first boosting round: the target minus its mean.
 ///
-/// Builds trees sequentially, each fitting the current residuals.
-/// Each tree uses a random train/OOB split controlled by
-/// `config.subsample_rate`. Early stopping triggers when the
-/// rolling average of OOB improvements over the last
-/// `config.early_stop_window` trees drops to zero or below.
+/// The mean is the starting prediction, as in arboreto. A constant offset never
+/// moves a split, but its slow shrinkage counts as out-of-bag improvement and
+/// delays early stopping.
 ///
 /// ### Params
 ///
 /// * `target` - Sparse target gene expression column.
-/// * `feature_matrix` - Quantised TF feature store.
 /// * `n_samples` - Number of cells.
-/// * `config` - GBM configuration.
-/// * `seed` - Base seed for reproducibility.
 ///
 /// ### Returns
 ///
-/// Normalised importance vector of length `n_features`, summing
-/// to 1.0.
-pub fn fit_grnboost2_full_hist(
-    target: &SparseAxis<u32, f32>,
-    feature_matrix: &QuantisedStore,
-    n_samples: usize,
-    config: &GradientBoostingConfig,
-    seed: usize,
-) -> Result<Vec<f32>, ScErrors> {
-    let n_features = feature_matrix.n_features;
-    let pool_capacity = 2 * config.max_depth + 3;
-
-    let mut residuals = vec![0.0f32; n_samples];
+/// One residual per cell.
+fn centred_target(target: &SparseAxis<u32, f32>, n_samples: usize) -> Result<Vec<f32>, ScErrors> {
     let (indices, values) = target.get_indices_data_2()?;
-    for (i, &idx) in indices.iter().enumerate() {
-        residuals[idx] = values[i];
+    let sum: f64 = values.iter().map(|&v| v as f64).sum();
+    let mean = (sum / n_samples as f64) as f32;
+    let mut residuals = vec![-mean; n_samples];
+    for (&idx, &v) in indices.iter().zip(values) {
+        residuals[idx] = v - mean;
     }
-
-    let n_train = ((n_samples as f32 * config.subsample_rate).round() as usize)
-        .max(2 * config.min_samples_leaf);
-    let n_oob = n_samples - n_train;
-
-    let mut sample_indices: Vec<u32> = (0..n_samples as u32).collect();
-    let mut importances = vec![0.0f32; n_features];
-    let mut early_stop = EarlyStopMonitor::new(config.early_stop_window);
-    let mut scratch = GbmScratch::new(n_features, n_samples);
-    let mut pool = HistogramPool::new(pool_capacity, n_features);
-
-    for tree_idx in 0..config.n_trees_max {
-        let mut rng = SmallRng::seed_from_u64(tree_seed(seed, tree_idx));
-
-        init_and_split(&mut sample_indices, n_samples, n_train, &mut rng);
-        let (train, oob) = sample_indices.split_at_mut(n_train);
-
-        let root_idx = pool.acquire();
-        pool.histograms[root_idx].build_from_samples(feature_matrix, train, &residuals);
-
-        let mut y_sum = 0.0f32;
-        let mut y_sum_sq = 0.0f32;
-        for &s in train.iter() {
-            let r = residuals[s as usize];
-            y_sum += r;
-            y_sum_sq += r * r;
-        }
-
-        let mut oob_improvement = 0.0f32;
-
-        build_gbm_node(
-            &mut pool,
-            root_idx,
-            feature_matrix,
-            &mut residuals,
-            train,
-            oob,
-            y_sum,
-            y_sum_sq,
-            n_train,
-            config,
-            0,
-            config.learning_rate,
-            &mut importances,
-            &mut oob_improvement,
-            &mut scratch,
-            &mut rng,
-        );
-
-        let oob_mse = if n_oob > 0 {
-            oob_improvement / n_oob as f32
-        } else {
-            0.0
-        };
-
-        if early_stop.push(oob_mse) {
-            break;
-        }
-    }
-
-    normalise_importances(&mut importances);
-
-    Ok(importances)
+    Ok(residuals)
 }
 
-/// Fit a GRNBoost2-style gradient boosted ensemble for a single
-/// target gene using per-node feature-sampled histograms.
+/// Fit a GRNBoost2-style GBM for a single target gene.
 ///
-/// Per-node histogram construction uses `sqrt(n_features)` sampled
-/// features (or `config.n_features_split` if explicitly set). No
-/// full-feature histograms or subtraction tricks are used.
-///
-/// ### Params
-///
-/// * `target` - Sparse target gene expression column.
-/// * `feature_matrix` - Quantised TF feature store.
-/// * `n_samples` - Number of cells.
-/// * `config` - GBM configuration.
-/// * `seed` - Base seed for reproducibility.
-///
-/// ### Returns
-///
-/// Normalised importance vector of length `n_features`, summing
-/// to 1.0.
-pub fn fit_grnboost2_sampled(
-    target: &SparseAxis<u32, f32>,
-    feature_matrix: &QuantisedStore,
-    n_samples: usize,
-    config: &GradientBoostingConfig,
-    seed: usize,
-) -> Result<Vec<f32>, ScErrors> {
-    let n_features = feature_matrix.n_features;
-    let n_features_split = resolve_n_features_split(config.n_features_split, n_features);
-
-    let mut residuals = vec![0.0f32; n_samples];
-    let (indices, values) = target.get_indices_data_2()?;
-    for (i, &idx) in indices.iter().enumerate() {
-        residuals[idx] = values[i];
-    }
-
-    let n_train = ((n_samples as f32 * config.subsample_rate).round() as usize)
-        .max(2 * config.min_samples_leaf);
-    let n_oob = n_samples - n_train;
-
-    let mut sample_indices: Vec<u32> = (0..n_samples as u32).collect();
-    let mut importances = vec![0.0f32; n_features];
-    let mut early_stop = EarlyStopMonitor::new(config.early_stop_window);
-    let mut bufs = SampledGbmScratch::new(n_features, n_samples);
-
-    for tree_idx in 0..config.n_trees_max {
-        let mut rng = SmallRng::seed_from_u64(tree_seed(seed, tree_idx));
-
-        init_and_split(&mut sample_indices, n_samples, n_train, &mut rng);
-        let (train, oob) = sample_indices.split_at_mut(n_train);
-
-        let mut y_sum = 0.0f32;
-        let mut y_sum_sq = 0.0f32;
-        for &s in train.iter() {
-            let r = residuals[s as usize];
-            y_sum += r;
-            y_sum_sq += r * r;
-        }
-
-        let mut oob_improvement = 0.0f32;
-
-        build_gbm_node_sampled(
-            feature_matrix,
-            &mut residuals,
-            train,
-            oob,
-            y_sum,
-            y_sum_sq,
-            n_train,
-            n_features_split,
-            config,
-            0,
-            config.learning_rate,
-            &mut importances,
-            &mut oob_improvement,
-            &mut bufs,
-            &mut rng,
-        );
-
-        let oob_mse = if n_oob > 0 {
-            oob_improvement / n_oob as f32
-        } else {
-            0.0
-        };
-
-        if early_stop.push(oob_mse) {
-            break;
-        }
-    }
-
-    normalise_importances(&mut importances);
-
-    Ok(importances)
-}
-
-/// Fit a GRNBoost2-style gradient boosted ensemble for a single
-/// target gene.
-///
-/// Dispatches to `fit_grnboost2_sampled` for small cell counts and
-/// `fit_grnboost2_full_hist` for large cell counts where histogram
-/// subtraction amortises the cost of evaluating all features at
-/// every node.
+/// Trees are built sequentially, each fitting the residuals of the prior
+/// ensemble on a random share of the cells. The rest are used for early
+/// stopping. A tree looks only at the cells in which a TF is detected, so the
+/// cost of a feature follows its number of non-zero cells.
 ///
 /// ### Params
 ///
@@ -2710,8 +1281,7 @@ pub fn fit_grnboost2_sampled(
 ///
 /// ### Returns
 ///
-/// Normalised importance vector of length `n_features`, summing
-/// to 1.0.
+/// Normalised importance vector (sums to 1.0) over all features.
 pub fn fit_grnboost2_sparse(
     target: &SparseAxis<u32, f32>,
     feature_matrix: &QuantisedStore,
@@ -2719,11 +1289,77 @@ pub fn fit_grnboost2_sparse(
     config: &GradientBoostingConfig,
     seed: usize,
 ) -> Result<Vec<f32>, ScErrors> {
-    if n_samples >= GBM_SUBTRACTION_CELL_THRESHOLD {
-        fit_grnboost2_full_hist(target, feature_matrix, n_samples, config, seed)
-    } else {
-        fit_grnboost2_sampled(target, feature_matrix, n_samples, config, seed)
+    fit_gbm(target, feature_matrix, n_samples, config, None, seed)
+}
+
+/// [`fit_grnboost2_sparse`] without `self_feature` among the predictors, for a
+/// target that is itself one of the TFs.
+///
+/// ### Params
+///
+/// * `target` - Sparse target gene expression column.
+/// * `feature_matrix` - Quantised TF feature store.
+/// * `n_samples` - Number of cells.
+/// * `config` - GBM configuration.
+/// * `self_feature` - Column of the target itself, if it is a TF.
+/// * `seed` - Base seed for reproducibility.
+///
+/// ### Returns
+///
+/// Normalised importance vector over all feature columns; `self_feature` is 0.
+fn fit_gbm(
+    target: &SparseAxis<u32, f32>,
+    feature_matrix: &QuantisedStore,
+    n_samples: usize,
+    config: &GradientBoostingConfig,
+    self_feature: Option<usize>,
+    seed: usize,
+) -> Result<Vec<f32>, ScErrors> {
+    let n_features = feature_matrix.n_features;
+    let mut residuals = centred_target(target, n_samples)?;
+    let mut importances = vec![0.0f32; n_features];
+    let mut early_stop = EarlyStopMonitor::new(config.early_stop_window);
+    let mut sampler = SampleSplitter::new(n_samples);
+    let mut bufs = GbmBuffers::new(n_features, n_samples);
+    bufs.feat_buf.retain(|&f| Some(f) != self_feature);
+
+    let n_features_split = match config.n_features_split {
+        0 => ((bufs.feat_buf.len() as f32 * GBM_FEATURE_FRACTION) as usize).max(1),
+        k => k,
+    };
+    let n_train = ((n_samples as f32 * config.subsample_rate).round() as usize)
+        .max(2 * config.min_samples_leaf)
+        .min(n_samples);
+    let n_oob = n_samples - n_train;
+
+    for tree_idx in 0..config.n_trees_max {
+        let mut rng = SmallRng::seed_from_u64(tree_seed(seed, tree_idx));
+        sampler.split(n_train, &mut rng);
+
+        let mut oob_improvement = 0.0f32;
+        build_gbm_node(
+            feature_matrix,
+            &mut residuals,
+            &mut sampler.train,
+            &mut sampler.oob,
+            n_train,
+            n_features_split,
+            config,
+            0,
+            &mut importances,
+            &mut oob_improvement,
+            &mut bufs,
+            &mut rng,
+        );
+
+        // Without out-of-bag cells there is nothing to stop on
+        if n_oob > 0 && early_stop.push(oob_improvement / n_oob as f32) {
+            break;
+        }
     }
+
+    normalise_importances(&mut importances);
+    Ok(importances)
 }
 
 ///////////////////
@@ -3059,6 +1695,38 @@ pub fn batch_genes<S: SingleCellReading>(
     }
 }
 
+/// Remove each TF's importance for itself and rescale its row to the old sum.
+///
+/// A batch of targets shares its trees, so a tree ensemble cannot leave one
+/// target's own column out at fit. A gene's expression predicts itself, so its
+/// score is dropped afterwards instead.
+///
+/// ### Params
+///
+/// * `importance` - `(n_genes, n_tfs)` importance matrix, changed in place.
+/// * `gene_indices` - Gene of each row.
+/// * `tf_columns` - Column of each TF gene.
+pub fn drop_self_importance(
+    importance: &mut Mat<f32>,
+    gene_indices: &[usize],
+    tf_columns: &FxHashMap<usize, usize>,
+) {
+    for (row, gene) in gene_indices.iter().enumerate() {
+        let Some(&col) = tf_columns.get(gene) else {
+            continue;
+        };
+        let own = importance[(row, col)];
+        importance[(row, col)] = 0.0;
+        let rest: f32 = (0..importance.ncols()).map(|c| importance[(row, c)]).sum();
+        if own > 0.0 && rest > 0.0 {
+            let scale = (own + rest) / rest;
+            for c in 0..importance.ncols() {
+                importance[(row, c)] *= scale;
+            }
+        }
+    }
+}
+
 /////////////////////
 // Fit type choice //
 /////////////////////
@@ -3307,6 +1975,7 @@ fn run_scenic_multi_output<S: SingleCellReading>(
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
 /// * `start_total` - Timer from the top-level call for elapsed reporting.
+/// * `tf_columns` - Feature column of each TF gene.
 ///
 /// ### Returns
 ///
@@ -3320,6 +1989,7 @@ fn run_scenic_gbm<S: SingleCellReading>(
     tf_data: &QuantisedStore,
     n_cells: usize,
     n_tfs: usize,
+    tf_columns: &FxHashMap<usize, usize>,
     n_genes: usize,
     config: &GradientBoostingConfig,
     seed: usize,
@@ -3376,7 +2046,8 @@ fn run_scenic_gbm<S: SingleCellReading>(
         .enumerate()
         .map(|(gene_idx, target)| {
             let gene_seed = seed.wrapping_add(gene_idx.wrapping_mul(2654435761));
-            let imp = fit_grnboost2_sparse(target, tf_data, n_cells, config, gene_seed)?;
+            let self_feature = tf_columns.get(&gene_indices[gene_idx]).copied();
+            let imp = fit_gbm(target, tf_data, n_cells, config, self_feature, gene_seed)?;
 
             if verbosity.normal_verbosity() {
                 let done = genes_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3617,6 +2288,7 @@ fn run_scenic_multi_output_streaming<S: SingleCellReading>(
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
 ///   verbosity.
 /// * `start_total` - Timer from the top-level call for elapsed reporting.
+/// * `tf_columns` - Feature column of each TF gene.
 ///
 /// ### Returns
 ///
@@ -3630,6 +2302,7 @@ fn run_scenic_gbm_streaming<S: SingleCellReading>(
     tf_data: &QuantisedStore,
     n_cells: usize,
     n_tfs: usize,
+    tf_columns: &FxHashMap<usize, usize>,
     n_genes: usize,
     config: &GradientBoostingConfig,
     seed: usize,
@@ -3681,7 +2354,8 @@ fn run_scenic_gbm_streaming<S: SingleCellReading>(
             .map(|(local_idx, target)| {
                 let gene_seed =
                     seed.wrapping_add((global_gene_offset + local_idx).wrapping_mul(2654435761));
-                let imp = fit_grnboost2_sparse(target, tf_data, n_cells, config, gene_seed)?;
+                let self_feature = tf_columns.get(&io_chunk[local_idx]).copied();
+                let imp = fit_gbm(target, tf_data, n_cells, config, self_feature, gene_seed)?;
 
                 if verbosity.detailed_verbosity() && n_genes_this_chunk >= 4 {
                     let done = genes_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4046,6 +2720,7 @@ pub fn importance_threshold_links(
 /// * `tf_data` - Quantised TF feature store (`u8` columns, column-major).
 /// * `n_cells` - Number of active cells.
 /// * `n_tfs` - Number of TFs (features).
+/// * `tf_columns` - Column of each TF gene in `tf_data`.
 /// * `start_total` - Wall-clock timer started at the top of the call.
 pub struct ScenicSetup<'a, S: SingleCellReading> {
     /// Open reader over the sparse expression file.
@@ -4058,6 +2733,8 @@ pub struct ScenicSetup<'a, S: SingleCellReading> {
     pub n_cells: usize,
     /// Number of TFs (features).
     pub n_tfs: usize,
+    /// Column of each TF gene in `tf_data`, so a target can leave itself out.
+    pub tf_columns: FxHashMap<usize, usize>,
     /// Wall-clock timer started at the top of the call.
     pub start_total: Instant,
 }
@@ -4070,16 +2747,19 @@ pub struct ScenicSetup<'a, S: SingleCellReading> {
 ///
 /// * `reader` - Reader over the sparse gene expression store.
 /// * `cell_indices` - Indices of the active cells.
-/// * `tf_indices` - Transcription-factor gene indices.
+/// * `tf_indices` - Transcription-factor gene indices, without duplicates.
+/// * `scenic_params` - The SCENIC parameters.
 /// * `verbose` - `0` -> silent, `1` -> normal, `2` -> detailed.
 ///
 /// ### Returns
 ///
-/// A populated [`ScenicSetup`] on success.
+/// A populated [`ScenicSetup`], or [`ScErrors::ScenicTooFewCells`] when no
+/// tree could split.
 pub fn scenic_common_setup<'a, S: SingleCellReading>(
     reader: &'a S,
     cell_indices: &[usize],
     tf_indices: &[usize],
+    scenic_params: &ScenicParams,
     verbose: usize,
 ) -> Result<ScenicSetup<'a, S>, ScErrors> {
     let verbosity = parse_verbosity_level(verbose);
@@ -4087,6 +2767,14 @@ pub fn scenic_common_setup<'a, S: SingleCellReading>(
     let start_total = Instant::now();
     let cell_set: IndexSet<u32> = cell_indices.iter().map(|&x| x as u32).collect();
     let n_cells = cell_set.len();
+
+    let min_samples_leaf = scenic_params.regression_learner.min_samples_leaf();
+    if n_cells < 2 * min_samples_leaf {
+        return Err(ScErrors::ScenicTooFewCells {
+            n_cells,
+            min_samples_leaf,
+        });
+    }
 
     let start_reading = Instant::now();
 
@@ -4111,6 +2799,11 @@ pub fn scenic_common_setup<'a, S: SingleCellReading>(
         tf_data,
         n_cells,
         n_tfs,
+        tf_columns: tf_indices
+            .iter()
+            .enumerate()
+            .map(|(j, &g)| (g, j))
+            .collect(),
         start_total,
     })
 }
@@ -4180,7 +2873,7 @@ pub fn scenic_gene_filter<S: SingleCellReading>(
 /// * `reader` - Reader over the sparse gene expression store.
 /// * `cell_indices` - Indices of cells to use.
 /// * `gene_indices` - Target gene indices.
-/// * `tf_indices` - Transcription factor gene indices (predictors).
+/// * `tf_indices` - Transcription factor gene indices (predictors), no duplicates.
 /// * `scenic_params` - Reference to the SCENIC parameters.
 /// * `seed` - Base random seed for reproducibility.
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -4215,7 +2908,7 @@ pub fn run_scenic_grn<S: SingleCellReading>(
     seed: usize,
     verbose: usize,
 ) -> Result<Mat<f32>, ScErrors> {
-    let setup = scenic_common_setup(reader, cell_indices, tf_indices, verbose)?;
+    let setup = scenic_common_setup(reader, cell_indices, tf_indices, scenic_params, verbose)?;
     let n_genes = gene_indices.len();
 
     match &scenic_params.regression_learner {
@@ -4226,26 +2919,31 @@ pub fn run_scenic_grn<S: SingleCellReading>(
             &setup.tf_data,
             setup.n_cells,
             setup.n_tfs,
+            &setup.tf_columns,
             n_genes,
             gbm_config,
             seed,
             verbose,
             setup.start_total,
         ),
-        _ => run_scenic_multi_output(
-            setup.reader,
-            &setup.cell_set,
-            cell_indices,
-            gene_indices,
-            &setup.tf_data,
-            setup.n_cells,
-            setup.n_tfs,
-            n_genes,
-            scenic_params,
-            seed,
-            verbose,
-            setup.start_total,
-        ),
+        _ => {
+            let mut importance = run_scenic_multi_output(
+                setup.reader,
+                &setup.cell_set,
+                cell_indices,
+                gene_indices,
+                &setup.tf_data,
+                setup.n_cells,
+                setup.n_tfs,
+                n_genes,
+                scenic_params,
+                seed,
+                verbose,
+                setup.start_total,
+            )?;
+            drop_self_importance(&mut importance, gene_indices, &setup.tf_columns);
+            Ok(importance)
+        }
     }
 }
 
@@ -4257,7 +2955,7 @@ pub fn run_scenic_grn<S: SingleCellReading>(
 /// * `reader` - Reader over the sparse gene expression store.
 /// * `cell_indices` - Indices of cells to use.
 /// * `gene_indices` - Target gene indices.
-/// * `tf_indices` - Transcription factor gene indices (predictors).
+/// * `tf_indices` - Transcription factor gene indices (predictors), no duplicates.
 /// * `scenic_params` - Reference to the SCENIC parameters.
 /// * `seed` - Base random seed for reproducibility.
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -4291,7 +2989,7 @@ pub fn run_scenic_grn_streaming<S: SingleCellReading>(
     seed: usize,
     verbose: usize,
 ) -> Result<Mat<f32>, ScErrors> {
-    let setup = scenic_common_setup(reader, cell_indices, tf_indices, verbose)?;
+    let setup = scenic_common_setup(reader, cell_indices, tf_indices, scenic_params, verbose)?;
     let n_genes = gene_indices.len();
 
     match &scenic_params.regression_learner {
@@ -4302,26 +3000,31 @@ pub fn run_scenic_grn_streaming<S: SingleCellReading>(
             &setup.tf_data,
             setup.n_cells,
             setup.n_tfs,
+            &setup.tf_columns,
             n_genes,
             gbm_config,
             seed,
             verbose,
             setup.start_total,
         ),
-        _ => run_scenic_multi_output_streaming(
-            setup.reader,
-            &setup.cell_set,
-            cell_indices,
-            gene_indices,
-            &setup.tf_data,
-            setup.n_cells,
-            setup.n_tfs,
-            n_genes,
-            scenic_params,
-            seed,
-            verbose,
-            setup.start_total,
-        ),
+        _ => {
+            let mut importance = run_scenic_multi_output_streaming(
+                setup.reader,
+                &setup.cell_set,
+                cell_indices,
+                gene_indices,
+                &setup.tf_data,
+                setup.n_cells,
+                setup.n_tfs,
+                n_genes,
+                scenic_params,
+                seed,
+                verbose,
+                setup.start_total,
+            )?;
+            drop_self_importance(&mut importance, gene_indices, &setup.tf_columns);
+            Ok(importance)
+        }
     }
 }
 
@@ -4332,13 +3035,14 @@ pub fn run_scenic_grn_streaming<S: SingleCellReading>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bixverse_sc_data::store::in_memory::{InMemoryCounts, NormLayer};
 
     /// Variance is recovered from the running sum and sum of squares, with no second pass.
     #[test]
     fn node_variance_basic() {
         // values: 1, 2, 3 -> mean=2, var=2/3
         let (sum, sum_sq) = (6.0f32, 14.0f32);
-        let v = node_variance_f32(sum, sum_sq, 3);
+        let v = node_variance(sum, sum_sq, 3);
         assert!((v - 2.0 / 3.0).abs() < 1e-6, "got {v}");
     }
 
@@ -4347,40 +3051,8 @@ mod tests {
     fn node_variance_uniform() {
         // values: 3, 3, 3 -> var=0
         let (sum, sum_sq) = (9.0f32, 27.0f32);
-        let v = node_variance_f32(sum, sum_sq, 3);
+        let v = node_variance(sum, sum_sq, 3);
         assert_eq!(v, 0.0);
-    }
-
-    /// Bins accumulate every target side by side and the cumulative sums roll up over bins.
-    #[test]
-    fn histogram_build_multi_target() {
-        let n_targets = 2;
-        let n_features = 1;
-        let n_samples = 4;
-        let mut bufs = TreeBuffers::new(n_features, n_samples, n_targets);
-
-        let tf_col: Vec<u8> = vec![0, 0, 0, 10, 10, 0];
-        let sample_slice: Vec<u32> = vec![0, 1, 3, 4];
-        // Interleaved y: sample0=[1,2], sample1=[3,4], sample2=[5,6], sample3=[7,8]
-        let y_slice: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-
-        bufs.build_histograms(&tf_col, &sample_slice, &y_slice, n_targets);
-
-        assert_eq!(bufs.counts[0], 2);
-        assert!((bufs.y_sums[0] - 4.0).abs() < 1e-10);
-        assert!((bufs.y_sums[1] - 6.0).abs() < 1e-10);
-        assert!((bufs.y_sum_sqs[0] - 10.0).abs() < 1e-10);
-        assert!((bufs.y_sum_sqs[1] - 20.0).abs() < 1e-10);
-
-        assert_eq!(bufs.counts[10], 2);
-        assert!((bufs.y_sums[10 * n_targets] - 12.0).abs() < 1e-10);
-        assert!((bufs.y_sums[10 * n_targets + 1] - 14.0).abs() < 1e-10);
-        assert!((bufs.y_sum_sqs[10 * n_targets] - 74.0).abs() < 1e-10);
-        assert!((bufs.y_sum_sqs[10 * n_targets + 1] - 100.0).abs() < 1e-10);
-
-        assert_eq!(bufs.cum_counts[10], 4);
-        assert!((bufs.cum_y_sums[10 * n_targets] - 16.0).abs() < 1e-10);
-        assert!((bufs.cum_y_sums[10 * n_targets + 1] - 20.0).abs() < 1e-10);
     }
 
     /// The CSR-style offsets slice out each cell's target entries, empty cells included.
@@ -4420,137 +3092,147 @@ mod tests {
         assert!(tv.is_empty());
     }
 
-    /// The sparse histogram builder agrees bin for bin with the dense one on equivalent data.
-    #[test]
-    fn sparse_histogram_matches_dense() {
-        // Build a scenario where we can compare dense and sparse histogram
-        // outputs directly.
-        let n_targets = 2;
-        let n_features = 1;
-        let n_samples = 6;
-        let tf_col: Vec<u8> = vec![0, 0, 10, 10, 0, 10];
-        let sample_slice: Vec<u32> = vec![0, 1, 2, 3, 4, 5];
+    // ---- split search ----
 
-        // Dense y: interleaved [s0t0, s0t1, s1t0, s1t1, ...]
-        let y_dense: Vec<f32> = vec![1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0, 5.0, 6.0, 7.0, 8.0];
+    /// A node with sparse targets that follow the first of three features.
+    fn split_fixture(n: usize, n_targets: usize) -> (QuantisedStore, SparseYBatch, Vec<Vec<f32>>) {
+        let mut rng = SmallRng::seed_from_u64(9);
+        let x: Vec<u8> = (0..3 * n)
+            .map(|_| {
+                if rng.random::<f32>() < 0.6 {
+                    0
+                } else {
+                    rng.random_range(1..40)
+                }
+            })
+            .collect();
+        let y: Vec<Vec<f32>> = (0..n_targets)
+            .map(|k| {
+                (0..n)
+                    .map(|c| {
+                        if rng.random::<f32>() < 0.5 {
+                            0.0
+                        } else {
+                            x[c] as f32 * (k + 1) as f32 * 0.02 + rng.random::<f32>()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let axes: Vec<SparseAxis<u32, f32>> = y
+            .iter()
+            .map(|col| {
+                let idx: Vec<usize> = (0..n).filter(|&c| col[c] != 0.0).collect();
+                let val = idx.iter().map(|&c| col[c]).collect();
+                SparseAxis::new_csc(idx, Vec::new(), Some(val), n)
+            })
+            .collect();
+        let sparse_y = SparseYBatch::from_targets(&axes, n).unwrap();
+        (QuantisedStore::from_raw(x, n, 3), sparse_y, y)
+    }
 
-        // Equivalent sparse representation
-        let sparse_y = SparseYBatch {
-            offsets: vec![0, 2, 2, 4, 4, 6, 8],
-            target_indices: vec![0, 1, 0, 1, 0, 1, 0, 1],
-            values: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    /// Variance reduction of a split from its definition, in `f64`; `None` when
+    /// a child is too small.
+    fn naive_reduction(
+        y: &[f32],
+        col: &[u8],
+        samples: &[u32],
+        threshold: u8,
+        min_leaf: usize,
+    ) -> Option<f64> {
+        let var = |v: &[f64]| {
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            v.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
         };
+        let (l, r): (Vec<u32>, Vec<u32>) =
+            samples.iter().partition(|&&s| col[s as usize] <= threshold);
+        if l.len() < min_leaf || r.len() < min_leaf {
+            return None;
+        }
+        let get = |v: &[u32]| -> Vec<f64> { v.iter().map(|&s| y[s as usize] as f64).collect() };
+        Some((var(&get(samples)) - var(&get(&l)) - var(&get(&r))) / samples.len() as f64)
+    }
 
-        let mut bufs_dense = TreeBuffers::new(n_features, n_samples, n_targets);
-        let mut bufs_sparse = TreeBuffers::new_sparse(n_features, n_samples, n_targets);
+    /// Both multi-output searches agree with the variance reduction computed
+    /// from its definition, summed over targets.
+    #[test]
+    fn multi_split_matches_brute_force() {
+        let (n, n_targets, min_leaf) = (400, 7, 20);
+        let (x, sparse_y, y) = split_fixture(n, n_targets);
+        let samples: Vec<u32> = (0..n as u32).filter(|s| s % 3 != 0).collect();
+        let naive = |f: usize, t: u8| -> Option<f64> {
+            y.iter()
+                .map(|col| naive_reduction(col, x.get_col(f), &samples, t, min_leaf))
+                .sum()
+        };
+        let none = || MultiSplit {
+            score: 0.0,
+            feature: usize::MAX,
+            threshold: 0,
+            n_side: 0,
+        };
+        let mut scratch = MultiScratch::new(3, n);
+        scratch.set_means(&sparse_y, &samples);
 
-        let (min_d, max_d) =
-            bufs_dense.build_histograms(&tf_col, &sample_slice, &y_dense, n_targets);
-        let (min_s, max_s) =
-            bufs_sparse.build_histograms_sparse(&tf_col, &sample_slice, &sparse_y, n_targets);
-
-        assert_eq!(min_d, min_s);
-        assert_eq!(max_d, max_s);
-
-        // Counts must match exactly within the active bounds
-        assert_eq!(
-            &bufs_dense.counts[min_d..=max_d],
-            &bufs_sparse.counts[min_s..=max_s]
-        );
-        assert_eq!(
-            &bufs_dense.cum_counts[min_d..=max_d],
-            &bufs_sparse.cum_counts[min_s..=max_s]
-        );
-
-        // Y sums and sum_sqs must match within the active bounds
-        let start_idx = min_d * n_targets;
-        let end_idx = (max_d + 1) * n_targets;
-
-        for i in start_idx..end_idx {
+        for f in 0..3 {
+            let range = scratch.gather_bins(x.get_col(f), &samples);
+            let mut best = none();
+            scratch.score_all_thresholds(&sparse_y, &samples, f, range, min_leaf, &mut best);
+            let want = (0..255).filter_map(|t| naive(f, t)).fold(0.0, f64::max);
             assert!(
-                (bufs_dense.y_sums[i] - bufs_sparse.y_sums[i]).abs() < 1e-10,
-                "y_sums mismatch at {i}: dense={} sparse={}",
-                bufs_dense.y_sums[i],
-                bufs_sparse.y_sums[i]
+                (best.score as f64 - want).abs() < 1e-4 * want,
+                "feature {f}"
             );
-            assert!(
-                (bufs_dense.y_sum_sqs[i] - bufs_sparse.y_sum_sqs[i]).abs() < 1e-10,
-                "y_sum_sqs mismatch at {i}"
-            );
-            assert!(
-                (bufs_dense.cum_y_sums[i] - bufs_sparse.cum_y_sums[i]).abs() < 1e-10,
-                "cum_y_sums mismatch at {i}"
-            );
-            assert!(
-                (bufs_dense.cum_y_sum_sqs[i] - bufs_sparse.cum_y_sum_sqs[i]).abs() < 1e-10,
-                "cum_y_sum_sqs mismatch at {i}"
-            );
+            let at = naive(f, best.threshold).unwrap();
+            assert!((at - want).abs() < 1e-9, "feature {f}: threshold");
+            assert!(scratch.counts.iter().all(|&c| c == 0));
+            assert!(scratch.hist.iter().flatten().all(|&v| v == 0.0));
+
+            for t in range.0..range.1 {
+                let mut drawn = none();
+                scratch.score_threshold(&sparse_y, &samples, f, t, min_leaf, &mut drawn);
+                match naive(f, t) {
+                    Some(want) => assert!((drawn.score as f64 - want).abs() < 1e-5, "bin {t}"),
+                    None => assert_eq!(drawn.feature, usize::MAX),
+                }
+            }
         }
     }
 
-    /// Pins the variance-reduction score of a split against a hand-computed value.
+    /// The GBM search agrees with the definition whether it scans the feature's
+    /// non-zero cells or the node's samples.
     #[test]
-    fn evaluate_split_basic() {
-        let n_targets = 1;
-        let mut cum_counts = [0u32; 256];
-        let mut cum_y_sums = vec![0.0f32; 256];
-        let mut cum_y_sum_sqs = vec![0.0f32; 256];
-
-        // bin 0: count=2, sum=4, sumsq=10
-        // bin 10: count=2, sum=22, sumsq=244
-        cum_counts[0] = 2;
-        cum_y_sums[0] = 4.0;
-        cum_y_sum_sqs[0] = 10.0;
-        for b in 1..256 {
-            cum_counts[b] = cum_counts[b - 1];
-            cum_y_sums[b] = cum_y_sums[b - 1];
-            cum_y_sum_sqs[b] = cum_y_sum_sqs[b - 1];
-            if b == 10 {
-                cum_counts[b] += 2;
-                cum_y_sums[b] += 22.0;
-                cum_y_sum_sqs[b] += 244.0;
+    fn gbm_split_matches_brute_force() {
+        let (n, min_leaf) = (600, 20);
+        let (x, _, y) = split_fixture(n, 1);
+        for step in [1, 4] {
+            let samples: Vec<u32> = (0..n as u32).step_by(step).collect();
+            let mut bufs = GbmBuffers::new(3, n);
+            bufs.residuals = samples.iter().map(|&s| y[0][s as usize]).collect();
+            for (&s, &r) in samples.iter().zip(&bufs.residuals) {
+                bufs.in_node[s as usize] = BinStat { sum: r, n: 1 };
+            }
+            let mean = bufs.residuals.iter().sum::<f32>() / samples.len() as f32;
+            for f in 0..3 {
+                assert_eq!(x.non_zero(f).0.len() <= samples.len(), step == 1);
+                let mut best = GbmSplit {
+                    score: 0.0,
+                    feature: usize::MAX,
+                    threshold: 0,
+                    sum_right: 0.0,
+                };
+                bufs.fill_histogram(&x, f, &samples);
+                bufs.score_thresholds(f, samples.len() as u32, mean, min_leaf, &mut best);
+                let naive =
+                    |t| naive_reduction(&y[0], x.get_col(f), &samples, t, min_leaf as usize);
+                let want = (0..255).filter_map(naive).fold(0.0, f64::max);
+                assert!(
+                    (best.score as f64 - want).abs() < 1e-3 * want + 1e-7,
+                    "feature {f}, step {step}: {} vs {want}",
+                    best.score
+                );
             }
         }
-
-        let parent_vars = vec![node_variance_f32(26.0, 254.0, 4)];
-        let y_sums_total = vec![26.0f32];
-        let y_sum_sqs_total = vec![254.0f32];
-
-        let mut best_score = 0.0f32;
-        let mut best_feature = usize::MAX;
-        let mut best_threshold = 0u8;
-        let mut best_n_left = 0u32;
-        let mut best_ys_l = vec![0.0f32; 1];
-        let mut best_yss_l = vec![0.0f32; 1];
-
-        evaluate_split_multi(
-            0, // threshold: bin <= 0 goes left
-            0, // feature
-            &parent_vars,
-            4,
-            &y_sums_total,
-            &y_sum_sqs_total,
-            &cum_counts,
-            &cum_y_sums,
-            &cum_y_sum_sqs,
-            n_targets,
-            1, // min_samples_leaf
-            &mut best_score,
-            &mut best_feature,
-            &mut best_threshold,
-            &mut best_n_left,
-            &mut best_ys_l,
-            &mut best_yss_l,
-        );
-
-        assert_eq!(best_feature, 0);
-        assert_eq!(best_threshold, 0);
-        assert_eq!(best_n_left, 2);
-        // parent_var = 254/4 - (26/4)^2 = 63.5 - 42.25 = 21.25
-        // var_l = 10/2 - (4/2)^2 = 5 - 4 = 1
-        // var_r = 244/2 - (22/2)^2 = 122 - 121 = 1
-        // reduction = 21.25 - 0.5*1 - 0.5*1 = 20.25
-        assert!((best_score - 20.25).abs() < 1e-10, "got {}", best_score);
     }
 
     /// Batching returns every gene exactly once and does not hand back the input order.
@@ -4604,181 +3286,6 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), 100);
-    }
-
-    /// Each feature gets its own 256-bin block, indexed by the quantised value of the cell.
-    #[test]
-    fn node_hist_build_from_samples() {
-        let data = vec![
-            0, 10, 10, 20, // feature 0, cells 0..3
-            5, 5, 15, 15, // feature 1, cells 0..3
-        ];
-        let store = QuantisedStore::from_raw(data, 4, 2);
-        let residuals = vec![1.0, 2.0, 3.0, 4.0];
-        let samples: Vec<u32> = vec![0, 1, 2, 3];
-
-        let mut hist = NodeHistograms::new(2);
-        hist.build_from_samples(&store, &samples, &residuals);
-
-        // Feature 0: bin 0 -> cell 0 (r=1), bin 10 -> cells 1,2 (r=2,3),
-        //            bin 20 -> cell 3 (r=4)
-        assert_eq!(hist.counts[0], 1);
-        assert_eq!(hist.counts[10], 2);
-        assert_eq!(hist.counts[20], 1);
-        assert!((hist.y_sums[0] - 1.0).abs() < 1e-10);
-        assert!((hist.y_sums[10] - 5.0).abs() < 1e-10);
-        assert!((hist.y_sums[20] - 4.0).abs() < 1e-10);
-        assert!((hist.y_sum_sqs[10] - 13.0).abs() < 1e-10); // 4+9
-
-        // Feature 1: bin 5 -> cells 0,1 (r=1,2), bin 15 -> cells 2,3 (r=3,4)
-        assert_eq!(hist.counts[256 + 5], 2);
-        assert_eq!(hist.counts[256 + 15], 2);
-        assert!((hist.y_sums[256 + 5] - 3.0).abs() < 1e-10);
-        assert!((hist.y_sums[256 + 15] - 7.0).abs() < 1e-10);
-    }
-
-    /// Restricting the sample list accumulates only those cells and leaves the other bins empty.
-    #[test]
-    fn node_hist_build_subset() {
-        // Same store, only use cells 0 and 2
-        let data = vec![0, 10, 10, 20, 5, 5, 15, 15];
-        let store = QuantisedStore::from_raw(data, 4, 2);
-        let residuals = vec![1.0, 2.0, 3.0, 4.0];
-        let samples: Vec<u32> = vec![0, 2];
-
-        let mut hist = NodeHistograms::new(2);
-        hist.build_from_samples(&store, &samples, &residuals);
-
-        // Feature 0: bin 0 -> cell 0 (r=1), bin 10 -> cell 2 (r=3)
-        assert_eq!(hist.counts[0], 1);
-        assert_eq!(hist.counts[10], 1);
-        assert_eq!(hist.counts[20], 0);
-        assert!((hist.y_sums[0] - 1.0).abs() < 1e-10);
-        assert!((hist.y_sums[10] - 3.0).abs() < 1e-10);
-    }
-
-    /// Parent minus child must equal building the sibling histogram from scratch.
-    #[test]
-    fn histogram_subtraction_matches_complement() {
-        // Build parent from all 4 samples, child from {0,2},
-        // subtraction should match building from {1,3}
-        let data = vec![0, 10, 10, 20, 5, 5, 15, 15];
-        let store = QuantisedStore::from_raw(data, 4, 2);
-        let residuals = vec![1.0, 2.0, 3.0, 4.0];
-
-        let mut parent = NodeHistograms::new(2);
-        parent.build_from_samples(&store, &[0, 1, 2, 3], &residuals);
-
-        let mut child = NodeHistograms::new(2);
-        child.build_from_samples(&store, &[0, 2], &residuals);
-
-        let mut complement_direct = NodeHistograms::new(2);
-        complement_direct.build_from_samples(&store, &[1, 3], &residuals);
-
-        // Compute subtraction via pool
-        let mut pool = HistogramPool::new(3, 2);
-        // Copy parent into slot 0
-        pool.histograms[0].counts.copy_from_slice(&parent.counts);
-        pool.histograms[0].y_sums.copy_from_slice(&parent.y_sums);
-        pool.histograms[0]
-            .y_sum_sqs
-            .copy_from_slice(&parent.y_sum_sqs);
-        // Copy child into slot 1
-        pool.histograms[1].counts.copy_from_slice(&child.counts);
-        pool.histograms[1].y_sums.copy_from_slice(&child.y_sums);
-        pool.histograms[1]
-            .y_sum_sqs
-            .copy_from_slice(&child.y_sum_sqs);
-
-        pool.subtract(0, 1, 2);
-
-        let result = &pool.histograms[2];
-        let n = 2 * 256;
-        for i in 0..n {
-            assert_eq!(
-                result.counts[i], complement_direct.counts[i],
-                "counts mismatch at {i}"
-            );
-            assert!(
-                (result.y_sums[i] - complement_direct.y_sums[i]).abs() < 1e-6,
-                "y_sums mismatch at {i}: {} vs {}",
-                result.y_sums[i],
-                complement_direct.y_sums[i]
-            );
-            assert!(
-                (result.y_sum_sqs[i] - complement_direct.y_sum_sqs[i]).abs() < 1e-6,
-                "y_sum_sqs mismatch at {i}"
-            );
-        }
-    }
-
-    /// A cleanly separable feature yields the expected partition and left-hand sum.
-    #[test]
-    fn find_split_obvious_partition() {
-        // Obvious split at threshold ~50: left=[1,1,1,1], right=[10,10,10,10]
-        let data: Vec<u8> = vec![0, 0, 0, 0, 100, 100, 100, 100];
-        let store = QuantisedStore::from_raw(data, 8, 1);
-        let residuals = vec![1.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0, 10.0];
-        let samples: Vec<u32> = (0..8).collect();
-
-        let mut hist = NodeHistograms::new(1);
-        hist.build_from_samples(&store, &samples, &residuals);
-
-        let total_sum: f32 = residuals.iter().sum();
-        let total_sum_sq: f32 = residuals.iter().map(|&r| r * r).sum();
-        let mut feat_buf: Vec<usize> = vec![0];
-        let mut rng = SmallRng::seed_from_u64(42);
-
-        let split = hist
-            .find_best_split(total_sum, total_sum_sq, 8, 1, 0, &mut feat_buf, &mut rng)
-            .expect("should find a split");
-
-        assert_eq!(split.feature, 0);
-        // Any threshold in [0, 99] gives the same partition
-        assert!(split.threshold < 100, "threshold={}", split.threshold);
-        assert_eq!(split.n_left, 4);
-        assert!((split.y_sum_left - 4.0).abs() < 1e-6);
-    }
-
-    /// When no candidate leaves both sides large enough the search returns None, not a bad split.
-    #[test]
-    fn find_split_respects_min_samples_leaf() {
-        // With min_samples_leaf=3, only threshold that puts 3 left / 1 right
-        // violates the right side. Should return None.
-        let data: Vec<u8> = vec![0, 0, 0, 100];
-        let store = QuantisedStore::from_raw(data, 4, 1);
-        let residuals = vec![1.0, 2.0, 3.0, 100.0];
-        let samples: Vec<u32> = vec![0, 1, 2, 3];
-
-        let mut hist = NodeHistograms::new(1);
-        hist.build_from_samples(&store, &samples, &residuals);
-
-        let total_sum: f32 = residuals.iter().sum();
-        let total_sum_sq: f32 = residuals.iter().map(|&r| r * r).sum();
-        let mut feat_buf: Vec<usize> = vec![0];
-        let mut rng = SmallRng::seed_from_u64(0);
-
-        let split = hist.find_best_split(total_sum, total_sum_sq, 4, 3, 0, &mut feat_buf, &mut rng);
-        assert!(split.is_none(), "should not find a valid split");
-    }
-
-    /// Constant residuals leave nothing to reduce, so no split is proposed.
-    #[test]
-    fn find_split_no_variance() {
-        // All residuals identical => no useful split
-        let data: Vec<u8> = vec![0, 50, 100, 200];
-        let store = QuantisedStore::from_raw(data, 4, 1);
-        let residuals = vec![5.0, 5.0, 5.0, 5.0];
-        let samples: Vec<u32> = vec![0, 1, 2, 3];
-
-        let mut hist = NodeHistograms::new(1);
-        hist.build_from_samples(&store, &samples, &residuals);
-
-        let mut feat_buf: Vec<usize> = vec![0];
-        let mut rng = SmallRng::seed_from_u64(0);
-
-        let split = hist.find_best_split(20.0, 100.0, 4, 1, 0, &mut feat_buf, &mut rng);
-        assert!(split.is_none());
     }
 
     /// The leaf prediction is shrunk by the learning rate, applied to every cell, and scored out of bag.
@@ -4950,27 +3457,198 @@ mod tests {
         assert_eq!(a, b, "same seed should produce identical results");
     }
 
-    /// Released slots go back on the free list and get handed out again instead of leaking.
-    #[test]
-    fn pool_acquire_release_cycle() {
-        let mut pool = HistogramPool::new(3, 1);
-        let a = pool.acquire();
-        let b = pool.acquire();
-        let c = pool.acquire();
-        assert_ne!(a, b);
-        assert_ne!(b, c);
-        pool.release(b);
-        let d = pool.acquire();
-        assert_eq!(d, b, "released slot should be reused");
+    // ---- a TF never predicts itself ----
+
+    /// Genes 0..3 are TFs, listed out of order so that column and gene id differ.
+    /// Gene 1 and gene 3 follow gene 0, gene 4 follows gene 2.
+    const SELF_TFS: [usize; 3] = [2, 0, 1];
+
+    /// TF importances for `genes`, run through the public entry points.
+    fn run_self_fixture(
+        n_cells: usize,
+        learner: RegressionLearner,
+        streaming: bool,
+        genes: &[usize],
+        tfs: &[usize],
+    ) -> Mat<f32> {
+        let mut rng = SmallRng::seed_from_u64(1);
+        let (mut counts, mut indices, mut indptr) = (Vec::<u32>::new(), Vec::new(), vec![0]);
+        for _ in 0..n_cells {
+            let a = rng.random_range(0..20u32);
+            let b = rng.random_range(0..20u32);
+            let noisy_a = a + rng.random_range(0..4u32);
+            let row = [a, noisy_a, b, a + rng.random_range(0..4u32), b + 1];
+            for (g, &v) in row.iter().enumerate() {
+                if v > 0 {
+                    counts.push(v);
+                    indices.push(g as u32);
+                }
+            }
+            indptr.push(counts.len());
+        }
+        let norm: Vec<f32> = counts.iter().map(|&v| (v as f32).ln_1p()).collect();
+        let matrix = InMemoryCounts::new(
+            &counts,
+            &indices,
+            indptr,
+            true,
+            (n_cells, 5),
+            NormLayer::Stored(&norm),
+            None,
+        )
+        .unwrap();
+        let params = ScenicParams {
+            regression_learner: learner,
+            gene_batch_strategy: "random".to_string(),
+            ..ScenicParams::default()
+        };
+        let cells: Vec<usize> = (0..n_cells).collect();
+        let run = if streaming {
+            run_scenic_grn_streaming
+        } else {
+            run_scenic_grn
+        };
+        run(&matrix.genes(), &cells, genes, tfs, &params, 42, 0).unwrap()
     }
 
-    /// Over-acquiring is a caller bug, so the pool panics rather than growing silently.
+    /// Importance of a TF on itself is zero and the real driver comes first.
+    fn assert_no_self_prediction(imp: &Mat<f32>, label: &str) {
+        for (col, &tf) in SELF_TFS.iter().enumerate() {
+            assert_eq!(imp[(tf, col)], 0.0, "{label}: TF {tf} predicts itself");
+        }
+        assert!(
+            imp[(1, 1)] > imp[(1, 0)],
+            "{label}: driver of gene 1 is not on top"
+        );
+        assert!(imp[(3, 1)] > 0.0, "{label}: non-TF target lost its driver");
+    }
+
+    /// GRNBoost2 leaves the target out at fit, so a TF's row must match the row
+    /// of a run without that TF.
+    fn assert_as_if_absent(n_cells: usize, learner: &RegressionLearner, streaming: bool) {
+        for &tf in &SELF_TFS {
+            let rest: Vec<usize> = SELF_TFS.iter().copied().filter(|&g| g != tf).collect();
+            let run =
+                |tfs: &[usize]| run_self_fixture(n_cells, learner.clone(), streaming, &[tf], tfs);
+            let (with, without) = (run(&SELF_TFS), run(&rest));
+            let kept: Vec<f32> = (0..SELF_TFS.len())
+                .filter(|&c| SELF_TFS[c] != tf)
+                .map(|c| with[(0, c)])
+                .collect();
+            let expected: Vec<f32> = (0..rest.len()).map(|c| without[(0, c)]).collect();
+            assert_eq!(
+                kept, expected,
+                "TF {tf} still sees itself, streaming={streaming}"
+            );
+        }
+    }
+
+    /// Without its own score, a TF row still sums to one.
+    fn assert_rows_sum_to_one(imp: &Mat<f32>, label: &str) {
+        for &tf in &SELF_TFS {
+            let sum: f32 = (0..SELF_TFS.len()).map(|c| imp[(tf, c)]).sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-4,
+                "{label}: TF {tf} row sums to {sum}"
+            );
+        }
+    }
+
+    /// No learner reports a TF as its own regulator; GRNBoost2 never sees it.
     #[test]
-    #[should_panic(expected = "histogram pool exhausted")]
-    fn pool_exhaustion_panics() {
-        let mut pool = HistogramPool::new(2, 1);
-        let _ = pool.acquire();
-        let _ = pool.acquire();
-        let _ = pool.acquire(); // should panic
+    fn tf_target_never_predicts_itself() {
+        let learners = [
+            RegressionLearner::RandomForest(RandomForestConfig {
+                n_trees: 50,
+                n_features_split: 3,
+                ..Default::default()
+            }),
+            RegressionLearner::ExtraTrees(ExtraTreesConfig {
+                n_trees: 50,
+                n_features_split: 3,
+                ..Default::default()
+            }),
+            RegressionLearner::GradientBoosting(GradientBoostingConfig {
+                n_trees_max: 50,
+                n_features_split: 3,
+                ..Default::default()
+            }),
+        ];
+        for learner in learners {
+            for streaming in [false, true] {
+                let genes = [0, 1, 2, 3, 4];
+                let imp = run_self_fixture(500, learner.clone(), streaming, &genes, &SELF_TFS);
+                let label = format!("{learner:?} streaming={streaming}");
+                assert_no_self_prediction(&imp, &label);
+                assert_rows_sum_to_one(&imp, &label);
+                if matches!(learner, RegressionLearner::GradientBoosting(_)) {
+                    assert_as_if_absent(500, &learner, streaming);
+                }
+            }
+        }
+    }
+
+    /// Rows follow `gene_indices`, and a row with nothing else stays at zero.
+    #[test]
+    fn drop_self_importance_follows_row_order() {
+        let rows = [[0.75f32, 0.25], [0.5, 0.5], [0.0, 1.0]];
+        let mut imp = Mat::from_fn(3, 2, |i, j| rows[i][j]);
+        let tf_columns: FxHashMap<usize, usize> = [(7, 0), (9, 1)].into_iter().collect();
+        // gene 7 is the TF in column 0, gene 3 is no TF, gene 9 is the TF in column 1
+        drop_self_importance(&mut imp, &[7, 3, 9], &tf_columns);
+        let got: Vec<[f32; 2]> = (0..3).map(|i| [imp[(i, 0)], imp[(i, 1)]]).collect();
+        assert_eq!(got, [[0.0, 1.0], [0.5, 0.5], [0.0, 0.0]]);
+    }
+
+    // ---- too few cells ----
+
+    /// Below `2 * min_samples_leaf` cells every learner errors, on both drivers.
+    #[test]
+    fn too_few_cells_is_an_error() {
+        let (counts, indices) = (vec![1u32; 60 * 2], [0u32, 1].repeat(60));
+        let matrix = InMemoryCounts::new(
+            &counts,
+            &indices,
+            (0..=60).map(|c| 2 * c).collect(),
+            true,
+            (60, 2),
+            NormLayer::Derived { target_size: 1e4 },
+            None,
+        )
+        .unwrap();
+        let cells: Vec<usize> = (0..60).collect();
+        for learner in ["randomforest", "extratrees", "grnboost2"] {
+            let params = ScenicParams {
+                regression_learner: parse_regression_learner(learner).unwrap(),
+                ..Default::default()
+            };
+            for run in [run_scenic_grn, run_scenic_grn_streaming] {
+                let res = run(&matrix.genes(), &cells, &[1], &[0], &params, 42, 0);
+                assert!(
+                    matches!(
+                        res,
+                        Err(ScErrors::ScenicTooFewCells {
+                            n_cells: 60,
+                            min_samples_leaf: 50
+                        })
+                    ),
+                    "{learner}"
+                );
+            }
+        }
+    }
+
+    /// The public fit clamps the training set to the cells there are.
+    #[test]
+    fn grnboost2_fit_survives_too_few_cells() {
+        let x = QuantisedStore::from_raw((0..60).collect(), 60, 1);
+        let cells: Vec<usize> = (0..60).collect();
+        let values: Vec<f32> = cells.iter().map(|&c| c as f32).collect();
+        let target = SparseAxis::<u32, f32>::new_csc(cells, Vec::new(), Some(values), 60);
+        let config = GradientBoostingConfig::default();
+        assert_eq!(
+            fit_grnboost2_sparse(&target, &x, 60, &config, 1).unwrap(),
+            [0.0]
+        );
     }
 }

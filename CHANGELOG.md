@@ -1,5 +1,63 @@
 # News
 
+## 0.16.0
+
+Faster SCENIC on the CPU and GPU, and fixes to its GRN step and to cisTarget.
+SCENIC importances differ at the same seed for all three learners. Faster NMF
+on the CPU, cNMF gene scores, and comparisons of NMF programmes between groups,
+fits and samples. NMF results do not change.
+
+### Breaking
+
+- Removed the full-histogram GRNBoost2 path: `fit_grnboost2_full_hist`,
+  `fit_grnboost2_sampled`, `build_gbm_node`, `NodeHistograms`, `HistogramPool`,
+  `GbmSplitInfo` and `GbmScratch`. Use `fit_grnboost2_sparse`.
+- Removed `accumulate_f32_simd` and `evaluate_split_score_f32_simd`.
+- `QuantisedStore` is built through its constructors, no longer as a struct
+  literal.
+- `hals_sweep_cols` takes a `c_mat` with contiguous columns, as a `Mat` view
+  has, and panics otherwise.
+
+### Features
+
+- `sc_analysis::nmf_scores`: cNMF's gene scores and TPM spectra of NMF
+  programmes, streamed from the store (`spectra_score`), and its final usage
+  refit (`refit_usage_tpm`).
+- `methods::nmf_usage_test::usage_test`: compares programme usage between two
+  groups of samples, paired or not, by exact or sampled permutation of the
+  samples.
+- `methods::nmf_programs`: `match_programs` pairs the programmes of two fits,
+  `meta_programs` builds meta-programmes across samples after Gavish et al.
+- `SparseInput::from_owned` and `nmf_process_sparse_owned` take the matrix
+  instead of copying it.
+
+### Changed
+
+- GRNBoost2 with `n_features_split = 0` tries a tenth of the TFs per split, as
+  arboreto does, not all of them. Results differ.
+- SCENIC RandomForest, ExtraTrees and GRNBoost2 are faster on the CPU, and
+  RandomForest and ExtraTrees on the GPU. Results differ at the same seed.
+- GPU SCENIC fits up to 64 trees side by side, was 32, still within
+  `wave_byte_budget`.
+- NMF on sparse input is faster on the CPU, most of all with random restarts,
+  which share their passes over the matrix. More restarts can be in memory at
+  once (`NmfInput::runs_per_pass`). Results are unchanged.
+
+### Fixes
+
+- A TF no longer predicts itself in the SCENIC GRN. Results differ for targets
+  that are TFs.
+- cisTarget counts the best-ranked gene of a motif in the recovery curve and
+  the leading edge. Results differ.
+- SCENIC errors when there are too few cells for `min_samples_leaf`
+  (`ScErrors::ScenicTooFewCells`).
+- GRNBoost2 starts boosting from the target mean. Results differ.
+- GPU SCENIC no longer drops nodes that could still split, and draws each TF at
+  most once per node. Results differ.
+- GPU SCENIC errors on inputs too large for its 32-bit indices.
+- `nnls_gram` no longer hangs when rounding leaves the blocking variable just
+  above zero. Other input gives the same results.
+
 ## 0.15.2
 
 In-memory mtx reading, the stored element type of AnnData arrays, and the

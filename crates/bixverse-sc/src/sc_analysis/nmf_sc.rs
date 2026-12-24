@@ -229,14 +229,14 @@ where
 
 /// Pre-process a sparse matrix and wrap it as an NMF input.
 ///
-/// CSR input is transposed to CSC first: [nmf_process_sparse] indexes `indptr`
+/// CSR input is transposed to CSC first: [nmf_process_sparse_owned] indexes `indptr`
 /// per column, so a CSR matrix would scale the wrong axis and return quiet
 /// nonsense rather than an error.
 ///
 /// ### Params
 ///
 /// * `data` - The source sparse matrix, samples x features, either layout.
-///   Consumed, so it is freed before the fit.
+///   Consumed, and becomes part of the input.
 /// * `preprocessing` - String, see [parse_nmf_processing]. Unknown input warns
 ///   and falls back to no pre-processing.
 /// * `use_second_layer` - Shall the layer in data_2 be used.
@@ -265,14 +265,9 @@ where
     } else {
         data
     };
-    let data_processed = nmf_process_sparse(&data, &nmf_preprocessing, use_second_layer)?;
-    drop(data);
+    let data = nmf_process_sparse_owned(data, &nmf_preprocessing, use_second_layer)?;
 
-    if use_second_layer {
-        SparseInput::from_secondary(&data_processed).map_err(Into::into)
-    } else {
-        SparseInput::from_primary(&data_processed).map_err(Into::into)
-    }
+    SparseInput::from_owned(data, use_second_layer).map_err(Into::into)
 }
 
 //////////////////////////////

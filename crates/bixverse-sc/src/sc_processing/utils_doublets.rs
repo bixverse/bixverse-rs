@@ -10,6 +10,7 @@ use std::time::Instant;
 use crate::prelude::*;
 use bixverse_core::core::math::pca_svd::*;
 use bixverse_core::core::math::sparse::sparse_svd_lanczos;
+use bixverse_core::core::math::vector_helpers::top_n;
 use bixverse_core::core::math::{MAX_OVERSAMPLING_SINGLE_CELL, N_POWER_ITERS_SINGLE_CELL};
 use bixverse_sc_data::store::chunk::keep_set_index_map;
 
@@ -1151,7 +1152,7 @@ fn select_by_cluster_roundrobin(
         .into_par_iter()
         .map(|c_idx| {
             let col: Vec<f64> = (0..n_genes).map(|g| cluster_sums[g][c_idx]).collect();
-            top_n_indices_ordered(&col, n_top)
+            top_n(&col, n_top)
         })
         .collect();
 
@@ -1163,7 +1164,7 @@ fn select_by_cluster_roundrobin(
     // NAs here; this is more robust.
     if result.len() < n_top {
         let totals: Vec<f64> = cluster_sums.iter().map(|sums| sums.iter().sum()).collect();
-        let fallback = top_n_indices_ordered(&totals, gene_chunks.len());
+        let fallback = top_n(&totals, gene_chunks.len());
         let mut seen: FxHashSet<usize> = result.iter().copied().collect();
         for g in fallback {
             if seen.insert(g) {
@@ -1328,7 +1329,7 @@ pub fn select_top_genes_streaming<S: SingleCellReading>(
                 .into_par_iter()
                 .map(|c_idx| {
                     let col: Vec<f64> = (0..n_genes).map(|g| cluster_sums[g][c_idx]).collect();
-                    top_n_indices_ordered(&col, n_top)
+                    top_n(&col, n_top)
                 })
                 .collect();
 
@@ -1336,7 +1337,7 @@ pub fn select_top_genes_streaming<S: SingleCellReading>(
 
             if result.len() < n_top {
                 let totals: Vec<f64> = cluster_sums.iter().map(|sums| sums.iter().sum()).collect();
-                let fallback = top_n_indices_ordered(&totals, n_genes);
+                let fallback = top_n(&totals, n_genes);
                 let mut seen: FxHashSet<usize> = result.iter().copied().collect();
                 for g in fallback {
                     if seen.insert(g) {
@@ -1405,34 +1406,9 @@ fn roundrobin_select(per_cluster_rankings: &[Vec<usize>], n_top: usize) -> Vec<u
 ///
 /// The indices of the selected genes.
 fn top_n_indices(values: &[f64], n_top: usize) -> Vec<usize> {
-    let mut result = top_n_indices_ordered(values, n_top);
+    let mut result = top_n(values, n_top);
     result.sort_unstable();
     result
-}
-
-/// Like `top_n_indices` but returns them in ranking order
-///
-/// Ranked descending by value, not sorted by index. Needed for the round-robin
-/// step since rank position matters.
-///
-/// ### Params
-///
-/// * `values` - The values for which to return the top N indices
-/// * `n_top` - Number of top genes to return
-///
-/// ### Returns
-///
-/// The indices of the selected genes.
-fn top_n_indices_ordered(values: &[f64], n_top: usize) -> Vec<usize> {
-    let n = values.len();
-    let k = n_top.min(n);
-    let mut indexed: Vec<(usize, f64)> = values.iter().copied().enumerate().collect();
-    indexed.sort_unstable_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    indexed.into_iter().take(k).map(|(i, _)| i).collect()
 }
 
 /////////////////////////////
@@ -2253,25 +2229,11 @@ pub(crate) mod tests {
     // Feat selection //
     ////////////////////
 
-    /// Indices come back in descending value order, not index order.
-    #[test]
-    fn test_top_n_ordered_preserves_rank_order() {
-        let values = vec![1.0, 5.0, 3.0, 2.0, 4.0];
-        assert_eq!(top_n_indices_ordered(&values, 3), vec![1, 4, 2]);
-    }
-
-    /// The unordered variant picks the same set but hands it back index-sorted.
+    /// The selection comes back sorted by index, not by value.
     #[test]
     fn test_top_n_indices_sorts_by_index() {
         let values = vec![1.0, 5.0, 3.0, 2.0, 4.0];
         assert_eq!(top_n_indices(&values, 3), vec![1, 2, 4]);
-    }
-
-    /// Ties resolve to the lower index, so selection is deterministic.
-    #[test]
-    fn test_top_n_ordered_ties_prefer_lower_index() {
-        let values = vec![5.0, 5.0, 5.0, 1.0];
-        assert_eq!(top_n_indices_ordered(&values, 2), vec![0, 1]);
     }
 
     /// Selection sweeps rank by rank across clusters, not cluster by cluster.

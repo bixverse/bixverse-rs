@@ -2,12 +2,14 @@
 //! formats into each other.
 
 use crate::utils::gemm::gemm;
+use crate::utils::simd::{SimdLevel, detect_simd_level};
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_traits::ToPrimitive;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::ops::Range;
 
 pub use bixverse_sparse::sparse::*;
 
@@ -59,6 +61,20 @@ where
 
 /// Output rows accumulated per tile in [`csr_sparse_matmul_dense`]
 const MATMUL_DENSE_ROW_BLOCK: usize = 256;
+
+/// Rows of a [`RowBlock`] are padded to a multiple of this, the lanes of a 128 bit
+/// `f32` vector
+const ROW_LANES: usize = 4;
+
+/// Longest row of a [`RowBlock`] that [`accumulate_rows`] sums in one pass
+const ROW_ONE_PASS: usize = 32;
+
+/// Lanes per pass over longer rows, which are padded to a multiple of it
+const ROW_PASS: usize = 16;
+
+/// Bytes a [`RowBlock`] is aligned to, one cache line. A row that straddles two
+/// lines costs a second load per entry
+const ROW_ALIGN: usize = 64;
 
 ////////////////////////////////////
 // Sparse dense: public functions //
@@ -205,6 +221,244 @@ where
         });
 
     Ok(())
+}
+
+/// Zeroed row-major buffer for [`accumulate_rows`]: rows padded to whole vectors
+/// and the first one on a cache line.
+///
+/// Not `Clone`: a copy of the buffer would land on another address and lose the
+/// alignment.
+#[derive(Debug)]
+pub struct RowBlock<F> {
+    /// The rows, behind up to one cache line of slack
+    buf: Vec<F>,
+    /// Where the rows lie in `buf`
+    range: Range<usize>,
+    /// Length of one padded row
+    width: usize,
+}
+
+impl<F: BixverseFloat> RowBlock<F> {
+    /// A block of zeros.
+    ///
+    /// ### Params
+    ///
+    /// * `n_rows` - Number of rows
+    /// * `n_cols` - Number of columns before padding
+    ///
+    /// ### Returns
+    ///
+    /// The block.
+    pub fn zeros(n_rows: usize, n_cols: usize) -> Self {
+        let lanes = if n_cols <= ROW_ONE_PASS {
+            ROW_LANES
+        } else {
+            ROW_PASS
+        };
+        let width = n_cols.max(1).next_multiple_of(lanes);
+        let slack = ROW_ALIGN / std::mem::size_of::<F>();
+        let len = n_rows * width;
+        let buf = vec![F::zero(); len + slack];
+        // `align_offset` may give up, which only costs speed
+        let start = buf.as_ptr().align_offset(ROW_ALIGN).min(slack);
+        Self {
+            buf,
+            range: start..start + len,
+            width,
+        }
+    }
+
+    /// Length of one padded row.
+    ///
+    /// ### Returns
+    ///
+    /// The number of columns, rounded up to whole vectors.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The rows, [`Self::width`] elements each.
+    ///
+    /// ### Returns
+    ///
+    /// The row-major values.
+    pub fn as_slice(&self) -> &[F] {
+        &self.buf[self.range.clone()]
+    }
+
+    /// The rows for writing. The padding has to stay zero.
+    ///
+    /// ### Returns
+    ///
+    /// The row-major values.
+    pub fn as_mut_slice(&mut self) -> &mut [F] {
+        &mut self.buf[self.range.clone()]
+    }
+}
+
+/// One pass of [`accumulate_rows`] over the entries, `W` lanes wide.
+///
+/// `LONG` tells whether a row has several pieces. Known at compile time, as it
+/// saves a multiplication per entry in the common short case.
+///
+/// ### Params
+///
+/// * `indices` - Row of the block of each entry
+/// * `values` - Value of each entry
+/// * `pieces` - The block, cut into pieces of `W` elements
+/// * `per_row` - Pieces per row
+/// * `piece` - The piece of each row to sum
+///
+/// ### Returns
+///
+/// The sums of the `W` lanes.
+#[inline(always)]
+fn accumulate_lanes<const W: usize, const LONG: bool, S, F>(
+    indices: &[u32],
+    values: &[S],
+    pieces: &[[F; W]],
+    per_row: usize,
+    piece: usize,
+) -> [F; W]
+where
+    S: Copy + Into<F>,
+    F: BixverseFloat,
+{
+    let mut acc = [F::zero(); W];
+    for (&i, &v) in indices.iter().zip(values) {
+        let row = if LONG {
+            &pieces[i as usize * per_row + piece]
+        } else {
+            &pieces[i as usize]
+        };
+        let v: F = v.into();
+        for l in 0..W {
+            acc[l] += v * row[l];
+        }
+    }
+    acc
+}
+
+/// [`accumulate_lanes`] compiled for AVX2.
+///
+/// One function per width: compiled into a single function for all of them, the
+/// loops are markedly slower.
+///
+/// ### Params
+///
+/// As for [`accumulate_lanes`].
+///
+/// ### Returns
+///
+/// The sums of the `W` lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn accumulate_lanes_avx2<const W: usize, const LONG: bool, S, F>(
+    indices: &[u32],
+    values: &[S],
+    pieces: &[[F; W]],
+    per_row: usize,
+    piece: usize,
+) -> [F; W]
+where
+    S: Copy + Into<F>,
+    F: BixverseFloat,
+{
+    accumulate_lanes::<W, LONG, S, F>(indices, values, pieces, per_row, piece)
+}
+
+/// Run [`accumulate_lanes`] for every `W` lanes of the rows.
+///
+/// ### Params
+///
+/// * `level` - SIMD level to run on, at most what the CPU supports
+///
+/// The rest as for [`accumulate_rows`]. The width is `W`, or a multiple of it if
+/// `LONG`.
+fn accumulate_pieces<const W: usize, const LONG: bool, S, F>(
+    level: SimdLevel,
+    indices: &[u32],
+    values: &[S],
+    rows: &RowBlock<F>,
+    out: &mut [F],
+) where
+    S: Copy + Into<F>,
+    F: BixverseFloat,
+{
+    let (pieces, _) = rows.as_slice().as_chunks::<W>();
+    let (out, _) = out.as_chunks_mut::<W>();
+    let per_row = out.len();
+    for (piece, sums) in out.iter_mut().enumerate() {
+        *sums = match level {
+            // SAFETY: `detect_simd_level` reports both only on a CPU with AVX2.
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx2 | SimdLevel::Avx512 => unsafe {
+                accumulate_lanes_avx2::<W, LONG, S, F>(indices, values, pieces, per_row, piece)
+            },
+            _ => accumulate_lanes::<W, LONG, S, F>(indices, values, pieces, per_row, piece),
+        };
+    }
+}
+
+/// Sum the rows of a dense block that a sparse vector selects, weighted by its
+/// values
+///
+/// `out[l] = sum over p of values[p] * rows[indices[p]][l]`, added in entry
+/// order, so the bits are those of the plain loop. Every pass over the entries
+/// has a width known at compile time, because an accumulator of fixed size stays
+/// in registers where one of run time length does not. No fused multiply-add,
+/// which would change the rounding, so the bits do not depend on the CPU.
+///
+/// ### Params
+///
+/// * `indices` - Row of `rows` of each entry
+/// * `values` - Value of each entry, as long as `indices`
+/// * `rows` - Dense block
+/// * `out` - Sums, one per lane including the padding, overwritten
+///
+/// ### Panics
+///
+/// If an index is out of range of `rows`, or `out` is not `rows.width()` long.
+#[inline]
+pub fn accumulate_rows<S, F>(indices: &[u32], values: &[S], rows: &RowBlock<F>, out: &mut [F])
+where
+    S: Copy + Into<F>,
+    F: BixverseFloat,
+{
+    accumulate_rows_on(detect_simd_level(), indices, values, rows, out);
+}
+
+/// [`accumulate_rows`] on a given SIMD level, so that the tests can run the
+/// portable version a CPU without AVX2 gets.
+///
+/// ### Params
+///
+/// * `level` - SIMD level to run on, at most what the CPU supports
+/// * `indices`, `values`, `rows`, `out` - As for [`accumulate_rows`].
+#[inline(always)]
+fn accumulate_rows_on<S, F>(
+    level: SimdLevel,
+    indices: &[u32],
+    values: &[S],
+    rows: &RowBlock<F>,
+    out: &mut [F],
+) where
+    S: Copy + Into<F>,
+    F: BixverseFloat,
+{
+    assert_eq!(out.len(), rows.width());
+    let sum = match rows.width() {
+        4 => accumulate_pieces::<4, false, S, F>,
+        8 => accumulate_pieces::<8, false, S, F>,
+        12 => accumulate_pieces::<12, false, S, F>,
+        16 => accumulate_pieces::<16, false, S, F>,
+        20 => accumulate_pieces::<20, false, S, F>,
+        24 => accumulate_pieces::<24, false, S, F>,
+        28 => accumulate_pieces::<28, false, S, F>,
+        32 => accumulate_pieces::<32, false, S, F>,
+        _ => accumulate_pieces::<ROW_PASS, true, S, F>,
+    };
+    sum(level, indices, values, rows, out);
 }
 
 ///////////////////////
@@ -2298,6 +2552,51 @@ mod tests {
     use super::*;
     use crate::core::math::vector_helpers::rank_vector;
     use faer::Mat;
+
+    /// [`accumulate_rows`] gives the bits of the plain loop for every row width,
+    /// on the instruction set picked at run time and on the portable one that a
+    /// CPU without AVX2 gets.
+    #[test]
+    fn test_accumulate_rows_bits_do_not_depend_on_the_cpu() {
+        fn check<F: BixverseFloat + std::fmt::Debug>(n_cols: usize) {
+            let n_rows = 37;
+            let val =
+                |a: usize, b: usize| F::from_f64(((a * 31 + b * 17) % 97) as f64 / 7.0).unwrap();
+            let mut block = RowBlock::<F>::zeros(n_rows, n_cols);
+            let width = block.width();
+            assert_eq!(block.as_slice().as_ptr().align_offset(ROW_ALIGN), 0);
+            for (i, row) in block.as_mut_slice().chunks_exact_mut(width).enumerate() {
+                for (r, x) in row[..n_cols].iter_mut().enumerate() {
+                    *x = val(i, r);
+                }
+            }
+            // unsorted, with a repeated row; and no entry at all
+            let indices: Vec<u32> = (0..53u32)
+                .map(|p| (p * 7 + p / 5) % n_rows as u32)
+                .collect();
+            let values: Vec<F> = (0..53).map(|p| val(p, 3) - F::one()).collect();
+            for len in [53, 0] {
+                let (indices, values) = (&indices[..len], &values[..len]);
+                let mut want = vec![F::zero(); width];
+                for (&i, &v) in indices.iter().zip(values) {
+                    for (l, sum) in want.iter_mut().enumerate() {
+                        *sum += v * block.as_slice()[i as usize * width + l];
+                    }
+                }
+                let mut got = vec![F::one(); width];
+                accumulate_rows(indices, values, &block, &mut got);
+                assert_eq!(got, want, "n_cols={n_cols}");
+
+                let mut portable = vec![F::one(); width];
+                accumulate_rows_on(SimdLevel::Scalar, indices, values, &block, &mut portable);
+                assert_eq!(portable, want, "portable, n_cols={n_cols}");
+            }
+        }
+        for n_cols in [1, 4, 7, 9, 13, 16, 20, 24, 28, 31, 32, 33, 48, 50] {
+            check::<f32>(n_cols);
+            check::<f64>(n_cols);
+        }
+    }
 
     /// The zero counts and the dense-to-CSR conversion agree on what is structurally zero.
     #[test]

@@ -9,14 +9,16 @@
 //!   `run_scenic_grn_gpu` over in-memory counts, ~4000 targets in ~63 batches. Exposes
 //!   CPU's rayon batch fan-out (rayon `into_par_iter` over batches, one
 //!   `fit_multi_trees_sparse` per task) versus GPU's strictly sequential
-//!   `for batch in ...` loop with per-batch feature re-upload, `WaveState`
-//!   alloc and blocking readback.
+//!   `for batch in ...` loop, which uploads the features once and reads the
+//!   importances back at the end.
 //!
-//! Cell count is fixed at 10k for a fast baseline / regression run. Bump the
-//! constants when you want a full sweep.
+//! Defaults to 10k cells for a fast baseline / regression run. For a sweep:
 //!
-//! Wave VRAM budget is bumped to 12 GiB so `wave_size = 1` fits comfortably
-//! at 10k cells; at the default 4 GiB `pick_wave_size` errors past 50k.
+//! * `SCENIC_BENCH_CELLS=10000,50000` - cell counts of both matrices
+//! * `SCENIC_BENCH_TARGETS=1280` - targets of the end-to-end matrix
+//! * `SCENIC_BENCH_ONLY=e2e` - substrings of the row labels to run
+//!
+//! Wave VRAM budget is bumped to 12 GiB so that it does not narrow the waves.
 //!
 //! Run with:
 //! ```text
@@ -51,9 +53,8 @@ use bixverse_rs::single_cell::sc_utils::utils_tree::QuantisedStore;
 // Shapes //
 ////////////
 
-/// Cell counts for both matrices. Kept small for a fast baseline run; extend
-/// this array when doing a full sweep.
-const CELL_COUNTS: &[usize] = &[10_000];
+/// Default cell counts for both matrices. Kept small for a fast baseline run.
+const CELL_COUNTS: &str = "10000";
 
 /// Kernel matrix: predictor features in the single batch.
 const N_FEATURES_KERNEL: usize = 1_000;
@@ -101,9 +102,8 @@ const REPS: usize = 3;
 /// skipped for that variant.
 const SKIP_ABOVE_SECS: f32 = 300.0;
 
-/// 12 GiB. Lets `pick_wave_size` land wave=1 even at 100k cells with 64
-/// targets / sqrt(1000) features per split. The default 4 GiB errors past
-/// 50k cells on this shape.
+/// 12 GiB, above the library default, so that the budget does not narrow the
+/// waves.
 const BENCH_WAVE_BUDGET: usize = 12 * 1024 * 1024 * 1024;
 
 /// Idle seconds before each block of CPU rows, so the package sheds the heat a
@@ -115,6 +115,50 @@ const BENCH_WAVE_BUDGET: usize = 12 * 1024 * 1024 * 1024;
 /// between successive `CELL_COUNTS` iterations. Override with
 /// `SCENIC_BENCH_COOLDOWN=0` to measure without it.
 const COOLDOWN_SECS: u64 = 60;
+
+/// Comma-separated entries of an environment variable.
+///
+/// ### Params
+///
+/// * `name` - The variable
+/// * `default` - Its value when unset
+///
+/// ### Returns
+///
+/// The non-empty entries.
+fn env_list(name: &str, default: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_else(|_| default.to_string())
+        .split(',')
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// Cell counts to run, from `SCENIC_BENCH_CELLS`.
+fn cell_counts() -> Vec<usize> {
+    env_list("SCENIC_BENCH_CELLS", CELL_COUNTS)
+        .iter()
+        .map(|n| n.parse().expect("SCENIC_BENCH_CELLS"))
+        .collect()
+}
+
+/// Whether `SCENIC_BENCH_ONLY` selects the row `id`.
+fn wanted(id: &str) -> bool {
+    let only = env_list("SCENIC_BENCH_ONLY", "");
+    only.is_empty() || only.iter().any(|o| id.contains(o.as_str()))
+}
+
+/// Genes regressed in the end-to-end matrix: the last `SCENIC_BENCH_TARGETS`
+/// of the `n_genes` columns, all of them by default.
+fn e2e_genes(n_genes: usize) -> Vec<usize> {
+    let n = std::env::var("SCENIC_BENCH_TARGETS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(n_genes)
+        .min(n_genes);
+    (n_genes - n..n_genes).collect()
+}
 
 ////////////////
 // Data build //
@@ -356,6 +400,9 @@ fn run_kernel_cpu(
     config: &dyn TreeRegressorConfig,
     id: &str,
 ) {
+    if !wanted(id) {
+        return;
+    }
     println!("  {id}: running (CPU)...");
     match median_of(|| {
         fit_multi_trees_sparse(axes, x, n_samples, config, SEED).expect("CPU fit failed");
@@ -386,6 +433,9 @@ fn run_kernel_gpu(
     let params = ScenicGpuParams {
         wave_byte_budget: BENCH_WAVE_BUDGET,
     };
+    if !wanted(id) {
+        return;
+    }
     println!("  {id}: running (GPU)...");
     match median_of(|| {
         fit_multi_trees_gpu(
@@ -417,8 +467,14 @@ fn bench_kernel_matrix(device: &WgpuDevice) {
     let et = et_config();
     let rf = rf_config();
 
-    for &n in CELL_COUNTS {
+    for n in cell_counts() {
         let l = label(n);
+        if !["et_cpu", "rf_cpu", "et_gpu", "rf_gpu"]
+            .iter()
+            .any(|r| wanted(&format!("{r}_{l}")))
+        {
+            continue;
+        }
         println!("--- kernel shape {n} cells ---");
 
         let x = make_features_kernel(n, SEED as u64 + n as u64);
@@ -465,10 +521,13 @@ fn single_shot<F: FnOnce()>(f: F) -> f32 {
 /// * `params` - SCENIC parameters
 /// * `id` - Row label
 fn run_e2e_cpu(csc: &CompressedSparseData2<u16, f32>, params: &ScenicParams, id: &str) {
+    if !wanted(id) {
+        return;
+    }
     println!("  {id}: running (CPU)...");
     let counts = InMemoryCounts::from_sparse(csc, None).expect("in-memory counts");
     let cells: Vec<usize> = (0..csc.shape.0).collect();
-    let genes: Vec<usize> = (0..csc.shape.1).collect();
+    let genes = e2e_genes(csc.shape.1);
     let tf_indices: Vec<usize> = (0..N_TFS_E2E).collect();
     let t = single_shot(|| {
         run_scenic_grn(
@@ -502,10 +561,13 @@ fn run_e2e_gpu(
     let gpu_params = ScenicGpuParams {
         wave_byte_budget: BENCH_WAVE_BUDGET,
     };
+    if !wanted(id) {
+        return;
+    }
     println!("  {id}: running (GPU)...");
     let counts = InMemoryCounts::from_sparse(csc, None).expect("in-memory counts");
     let cells: Vec<usize> = (0..csc.shape.0).collect();
-    let genes: Vec<usize> = (0..csc.shape.1).collect();
+    let genes = e2e_genes(csc.shape.1);
     let tf_indices: Vec<usize> = (0..N_TFS_E2E).collect();
     let t = single_shot(|| {
         run_scenic_grn_gpu(
@@ -530,18 +592,19 @@ fn run_e2e_gpu(
 ///
 /// * `device` - wgpu device
 fn bench_end_to_end_matrix(device: &WgpuDevice) {
+    let n_targets = e2e_genes(N_TARGETS_E2E).len();
     println!(
         "\n=== end_to_end matrix: {} TFs x {} targets (~{} batches) x {} trees ===",
         N_TFS_E2E,
-        N_TARGETS_E2E,
-        N_TARGETS_E2E.div_ceil(GENE_BATCH_SIZE),
+        n_targets,
+        n_targets.div_ceil(GENE_BATCH_SIZE),
         N_TREES,
     );
 
     let et_params = scenic_params_e2e(RegressionLearner::ExtraTrees(et_config()));
     let rf_params = scenic_params_e2e(RegressionLearner::RandomForest(rf_config()));
 
-    for &n in CELL_COUNTS {
+    for n in cell_counts() {
         let l = label(n);
         println!("--- e2e shape {n} cells ---");
 

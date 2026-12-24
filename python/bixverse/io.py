@@ -93,15 +93,17 @@ from bixverse._core.ingest import (
     load_multi_tenx_h5,
     load_tenx_h5,
     merge_sc_experiments,
+    read_mtx_csr,
     stream_h5ad,
     upgrade_sc_store,
 )
-from bixverse._core.io import load_existing, save
+from bixverse._core.io import load_existing, save, verify
 from bixverse._core.scan import (
     H5adDims,
     Prescan,
     TenxH5Meta,
     detect_raw_count_slot,
+    get_array_dtype,
     get_h5ad_dimensions,
     get_tenx_h5_metadata,
     prescan_h5ad_files,
@@ -156,6 +158,7 @@ __all__ = [
     "generate_dialogue_test_data",
     "generate_single_cell_test_data",
     "generate_single_cell_test_data_adt",
+    "get_array_dtype",
     "get_cell_ranger_params",
     "get_h5ad_dimensions",
     "get_tenx_h5_metadata",
@@ -175,6 +178,7 @@ __all__ = [
     "prescan_mtx_dirs",
     "prescan_tenx_h5_files",
     "read_h5ad_metadata",
+    "read_mtx_csr",
     "read_tenx_h5_metadata",
     "save",
     "save_h5ad",
@@ -182,6 +186,7 @@ __all__ = [
     "stream_h5ad",
     "to_anndata",
     "upgrade_sc_store",
+    "verify",
     "write_cellranger_output",
     "write_h5ad_sc",
     "write_tenx_h5_sc",

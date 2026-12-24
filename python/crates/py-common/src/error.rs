@@ -115,6 +115,7 @@ pub fn data_err<B: PyTypeInfo, S: PyTypeInfo>(e: ScDataErrors) -> PyErr {
         | ScDataErrors::ChunkPayloadTruncated { .. }
         | ScDataErrors::ChunkDecompressionFailed(_)
         | ScDataErrors::RawElemSizeInvalid(_)
+        | ScDataErrors::V4ChunkCorrupt(_)
         | ScDataErrors::ReaderModeMismatch { .. } => PyErr::new::<S, _>(msg),
 
         // The caller asked for a cell the store does not hold.

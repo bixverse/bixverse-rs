@@ -45,6 +45,34 @@ Worked through in [Gene set analysis and GRN inference on PBMCs](../vignettes/ba
         - StabilisedNmfResult
         - get_best_run
 
+## Reading the programmes
+
+::: bixverse.nmf
+    options:
+      show_root_heading: false
+      show_root_toc_entry: false
+      heading_level: 3
+      members:
+        - spectra_score
+        - SpectraScoreResult
+        - get_scores
+        - get_top_genes
+
+## Comparing programmes
+
+::: bixverse.nmf
+    options:
+      show_root_heading: false
+      show_root_toc_entry: false
+      heading_level: 3
+      members:
+        - usage_test
+        - UsageTestResult
+        - match_programs
+        - ProgramMatchResult
+        - meta_programs
+        - MetaProgramsResult
+
 ## Reading results
 
 ::: bixverse.nmf

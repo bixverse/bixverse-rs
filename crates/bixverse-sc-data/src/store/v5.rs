@@ -1711,6 +1711,38 @@ mod tests {
     }
 
     #[test]
+    fn test_reading_a_corrupt_chunk_errors() {
+        let (_dir, s) = scratch(2);
+        v5_store(&s[0], &s[1]);
+        for (path, cell) in [(&s[0], true), (&s[1], false)] {
+            let r = ParallelSparseReader::new(path).unwrap();
+            let (bytes, at) = r.chunk_bytes(0).unwrap();
+            let last = at + 8 + bytes.len() - 1;
+            drop(r);
+            patch(path, |b| b[last] ^= 0x01);
+            let r = ParallelSparseReader::new(path).unwrap();
+            let layer = DataLayerReturn::Raw;
+            let errs = if cell {
+                [
+                    r.read_cell(0).err(),
+                    r.read_cells_sparse::<u32>(&[0], &layer).err(),
+                ]
+            } else {
+                [
+                    r.read_gene_parallel(&[0]).err(),
+                    r.read_genes_sparse::<u32>(&[0], None, &layer).err(),
+                ]
+            };
+            for err in errs {
+                assert!(
+                    matches!(&err, Some(ScDataErrors::V4ChunkCorrupt(m)) if m.contains("checksum")),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_chunk_with_unknown_flags_or_bad_length_errors() {
         let (_dir, s) = scratch(2);
         v5_store(&s[0], &s[1]);

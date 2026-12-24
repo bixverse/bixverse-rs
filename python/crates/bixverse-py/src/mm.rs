@@ -14,8 +14,7 @@ use bixverse_sc::multi_modal::adt::dsb::{
 use bixverse_sc::multi_modal::wnn::{WnnParams, run_wnn};
 use bixverse_sc::prelude::{CoreErrors, ScErrors};
 use faer::{Mat, MatRef};
-use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
-use py_common::convert::CSlice;
+use numpy::PyReadonlyArray2;
 use py_common::convert::{f64_array, flat_array, from_py, mat_f64, mat_view};
 use py_common::error::BvErr;
 use pyo3::exceptions::PyValueError;
@@ -25,20 +24,6 @@ use pyo3::types::PyDict;
 /////////////
 // Helpers //
 /////////////
-
-/// A row-major numpy `float64` matrix as a faer view, without copying
-///
-/// ### Params
-///
-/// * `m` - The C-contiguous `(n, d)` matrix
-///
-/// ### Returns
-///
-/// The view.
-fn mat_view_f64<'a>(m: &'a PyReadonlyArray2<'_, f64>) -> PyResult<MatRef<'a, f64>> {
-    let (n, d) = (m.shape()[0], m.shape()[1]);
-    Ok(MatRef::from_row_major_slice(m.c_slice()?, n, d))
-}
 
 /// A `float64` matrix narrowed to `float32`, as R's `r_matrix_to_faer_fp32`
 ///
@@ -75,7 +60,7 @@ pub fn adt_clr<'py>(
     counts: PyReadonlyArray2<'py, f64>,
     seurat_clr: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let view = mat_view_f64(&counts)?;
+    let view = mat_view(&counts)?;
     let res = py.detach(|| clr(view, seurat_clr));
     mat_f64(py, &res)
 }
@@ -123,9 +108,9 @@ pub fn dsb<'py>(
     }
     let spec: DsbParamsSpec = from_py(params, "DSB params")?;
     let params = spec.into_params(isotype_indices).map_err(BvErr::from)?;
-    let raw = to_f32(mat_view_f64(&raw)?);
+    let raw = to_f32(mat_view(&raw)?);
     let bg = match &background {
-        Some(b) => Some(to_f32(mat_view_f64(b)?)),
+        Some(b) => Some(to_f32(mat_view(b)?)),
         None => None,
     };
     let scale_factor = scale_factor.to_string();
@@ -179,7 +164,7 @@ pub fn adt_pca<'py>(
     randomised: bool,
     seed: usize,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Vec<f64>)> {
-    let view = mat_view_f64(&x)?;
+    let view = mat_view(&x)?;
     if no_pcs == 0 || no_pcs > view.ncols().min(view.nrows()) {
         return Err(PyValueError::new_err(format!(
             "no_pcs must be in [1, {}]",

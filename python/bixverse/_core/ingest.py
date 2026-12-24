@@ -5,6 +5,9 @@ QC), converts it to the gene-based store, loads obs / var into the DuckDB,
 then adds the per-cell `nnz` and `lib_size` and the per-gene `no_cells_exp`
 columns. The result is a directory `load_existing` opens.
 
+All of it is built in a staging directory and moved into place at the end, so a
+load that fails leaves an experiment already in the directory as it was.
+
 The loaders take the directory and return the opened `SingleCells`.
 """
 
@@ -12,7 +15,9 @@ from __future__ import annotations
 
 import logging
 import tempfile
-from collections.abc import Callable, Sequence
+import warnings
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -27,12 +32,14 @@ from bixverse._core.io import ARCHIVE_NAME, MEMORY_JSON, MEMORY_NPZ
 from bixverse._core.scan import (
     Prescan,
     RawSlot,
+    _var_group,
     detect_raw_count_slot,
     get_h5ad_dimensions,
     get_tenx_h5_metadata,
     warn_skipped,
 )
 from bixverse._core.single_cells import CELLS_BIN, GENES_BIN, SingleCells
+from bixverse._core.state import CsrMatrix
 from bixverse._validate import Verbose
 from bixverse.params import MinQualityParams, MtxIoParams, to_rust
 
@@ -41,6 +48,10 @@ from bixverse.params import MinQualityParams, MtxIoParams, to_rust
 ###########
 
 logger = logging.getLogger(__name__)
+
+# renamed into place in this order: the cell file is the one a reader is most
+# likely to hold mapped, and Windows cannot replace a mapped file
+STORE_FILES: tuple[str, ...] = (CELLS_BIN, GENES_BIN, db.DB_NAME)
 
 
 @runtime_checkable
@@ -64,18 +75,40 @@ class CsrLike(Protocol):
 ###########
 
 
+@contextmanager
 @beartype
-def _prepare(directory: Path | str) -> Path:
-    """Create the directory and drop Python memory files of an earlier load.
+def _staging(
+    directory: Path | str,
+    *,
+    overwrite: bool = True,
+    names: Sequence[str] = STORE_FILES,
+) -> Generator[Path]:
+    """A scratch directory inside `directory`, published into it on success.
 
-    The memory files describe the cells of whatever was loaded before, so
-    they would mislead `load_existing` after a fresh ingest.
+    On an error nothing in `directory` changes. On success the `names` built in
+    the scratch directory replace those in `directory`, and then the Python
+    memory files go: they describe the cells of the earlier load.
+
+    Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
     """
     path = Path(directory).expanduser()
+    used = any((path / name).exists() for name in (*STORE_FILES, ARCHIVE_NAME))
+    if used and not overwrite:
+        raise FileExistsError(
+            f"'{path}' already holds an experiment. Pass overwrite=True to replace it."
+        )
     path.mkdir(parents=True, exist_ok=True)
-    for name in (MEMORY_NPZ, MEMORY_JSON):
-        (path / name).unlink(missing_ok=True)
-    return path
+    with tempfile.TemporaryDirectory(dir=path, prefix=".staging-") as tmp:
+        yield Path(tmp)
+        try:
+            _bixverse.publish_files(Path(tmp), path, list(names))
+        finally:
+            # also when interrupted: once one file moved, the memory is stale
+            if not Path(tmp, names[0]).exists():
+                for name in (MEMORY_NPZ, MEMORY_JSON):
+                    (path / name).unlink(missing_ok=True)
 
 
 @beartype
@@ -149,7 +182,7 @@ def _finish(
     csc_mem_gb: float | None,
     verbose: Verbose,
     populate: Callable[[duckdb.DuckDBPyConnection], None],
-) -> SingleCells:
+) -> None:
     """The shared tail of every loader.
 
     Builds the gene-based store, lets `populate` write obs / var, then adds
@@ -163,9 +196,6 @@ def _finish(
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
         populate: Called with an open connection to write obs and var.
-
-    Returns:
-        The opened experiment.
     """
     if verbose:
         logger.info("Converting the cell-based data into the gene-based format.")
@@ -191,12 +221,20 @@ def _finish(
             "var",
             pl.DataFrame({"no_cells_exp": gene_nnz.astype(np.int32)}),
         )
+        db.rename_source_to_keep(con)
         db.set_to_keep_column(con)
         # hash the ids obs ended up with, so cell_id_col and multi-file
         # prefixes count, not the raw source index
         ids = [str(x) for x in db.get_ids(con, "obs")]
+        genes = db.get_ids(con, "var")
+    for what, names in (("cell", ids), ("gene", genes)):
+        if repeated := len(names) - len(set(names)):
+            warnings.warn(
+                f"{what} ids are not unique ({repeated} repeats); looking up a "
+                "repeated id by name raises.",
+                stacklevel=3,
+            )
     _bixverse.set_cell_ids(directory / CELLS_BIN, directory / GENES_BIN, ids)
-    return SingleCells(directory)
 
 
 @beartype
@@ -206,6 +244,7 @@ def _h5ad_obs_var(
     cell_indices: np.ndarray,
     gene_indices: np.ndarray | None,
     cell_id_col: str | None,
+    var_group: str = "var",
 ) -> None:
     """Load the obs and (unless `gene_indices` is `None`) var of an h5ad file."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -216,8 +255,9 @@ def _h5ad_obs_var(
             frames.append(("var", gene_indices, None))
         for frame, keep, id_col in frames:
             out = Path(tmp) / f"{frame}.parquet"
-            info = _bixverse.h5ad_obs_var_to_parquet(h5_path, frame, keep, id_col, out)
-            warn_skipped(info["skipped"], f"/{frame}")
+            group = var_group if frame == "var" else frame
+            info = _bixverse.h5ad_obs_var_to_parquet(h5_path, group, keep, id_col, out)
+            warn_skipped(info["skipped"], f"/{group}")
             db.parquet_to_duckdb(con, frame, out, _parquet_info(info))
 
 
@@ -276,6 +316,7 @@ def load_csr(
     *,
     qc: MinQualityParams | None = None,
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """Load an in-memory cells x genes count matrix.
@@ -292,6 +333,8 @@ def load_csr(
         qc: Cell and gene QC thresholds and the target size.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
             `None` converts in one pass.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
@@ -299,6 +342,8 @@ def load_csr(
         The experiment.
 
     Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
         ValueError: If obs / var do not match the matrix or the counts are
             not integral.
 
@@ -314,36 +359,41 @@ def load_csr(
             f"obs has {obs.height} and var {var.height} rows for a "
             f"{n_cells} x {n_genes} matrix"
         )
-    path = _prepare(directory)
-    data, indices, indptr = csr_buffers(counts)
-    res = _bixverse.csr_to_file(
-        path / CELLS_BIN,
-        data,
-        indices,
-        indptr,
-        (n_cells, n_genes),
-        to_rust(qc),
-        verbose,
-    )
+    with _staging(directory, overwrite=overwrite) as stage:
+        data, indices, indptr = csr_buffers(counts)
+        res = _bixverse.csr_to_file(
+            stage / CELLS_BIN,
+            data,
+            indices,
+            indptr,
+            (n_cells, n_genes),
+            to_rust(qc),
+            verbose,
+        )
 
-    def populate(con: duckdb.DuckDBPyConnection) -> None:
-        names = _bixverse.snake_case(obs.columns)
-        names[0] = "cell_id"
-        obs_f = obs.rename(dict(zip(obs.columns, _make_unique(names), strict=True)))
-        names = _bixverse.snake_case(var.columns)
-        names[0] = "gene_id"
-        var_f = var.rename(dict(zip(var.columns, _make_unique(names), strict=True)))
-        db.populate_from_frame(con, "obs", obs_f[res["cell_indices"].astype(np.int64)])
-        db.populate_from_frame(con, "var", var_f[res["gene_indices"].astype(np.int64)])
+        def populate(con: duckdb.DuckDBPyConnection) -> None:
+            names = _bixverse.snake_case(obs.columns)
+            names[0] = "cell_id"
+            obs_f = obs.rename(dict(zip(obs.columns, _make_unique(names), strict=True)))
+            names = _bixverse.snake_case(var.columns)
+            names[0] = "gene_id"
+            var_f = var.rename(dict(zip(var.columns, _make_unique(names), strict=True)))
+            db.populate_from_frame(
+                con, "obs", obs_f[res["cell_indices"].astype(np.int64)]
+            )
+            db.populate_from_frame(
+                con, "var", var_f[res["gene_indices"].astype(np.int64)]
+            )
 
-    return _finish(
-        path,
-        res["nnz"],
-        res["lib_size"],
-        csc_mem_gb=csc_mem_gb,
-        verbose=verbose,
-        populate=populate,
-    )
+        _finish(
+            stage,
+            res["nnz"],
+            res["lib_size"],
+            csc_mem_gb=csc_mem_gb,
+            verbose=verbose,
+            populate=populate,
+        )
+    return SingleCells(directory)
 
 
 ########
@@ -361,6 +411,7 @@ def load_h5ad(
     cell_id_col: str | None = None,
     h5ad_streaming: bool = True,
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """Load an h5ad file or anndata Zarr store.
@@ -371,12 +422,14 @@ def load_h5ad(
         qc: Cell and gene QC thresholds and the target size.
         raw_count_slot: Where the raw counts are. `"auto"` detects it, see
             `detect_raw_count_slot`.
-        cell_id_col: obs column to use as cell identifier when the index is
-            not it.
+        cell_id_col: obs column to use as cell identifier. `None` uses the
+            index.
         h5ad_streaming: Stream the counts in batches instead of materialising
             the filtered matrix first.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers, and
             for the cell-major transpose of a streamed CSC h5ad.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
@@ -384,6 +437,8 @@ def load_h5ad(
         The experiment.
 
     Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
         ValueError: If `"auto"` finds no slot with raw counts.
 
     Examples:
@@ -399,30 +454,36 @@ def load_h5ad(
             "No raw count slot could be found in the object! Please validate the "
             "h5ad file"
         )
-    dims = get_h5ad_dimensions(h5)
-    path = _prepare(directory)
-    res = _bixverse.h5ad_to_file(
-        path / CELLS_BIN,
-        h5,
-        dims.type,
-        dims.n_obs,
-        dims.n_var,
-        to_rust(qc),
-        slot,
-        h5ad_streaming,
-        verbose,
-        max_mem_gb=csc_mem_gb,
-    )
-    return _finish(
-        path,
-        res["nnz"],
-        res["lib_size"],
-        csc_mem_gb=csc_mem_gb,
-        verbose=verbose,
-        populate=lambda con: _h5ad_obs_var(
-            con, h5, res["cell_indices"], res["gene_indices"], cell_id_col
-        ),
-    )
+    dims = get_h5ad_dimensions(h5, slot)
+    with _staging(directory, overwrite=overwrite) as stage:
+        res = _bixverse.h5ad_to_file(
+            stage / CELLS_BIN,
+            h5,
+            dims.type,
+            dims.n_obs,
+            dims.n_var,
+            to_rust(qc),
+            slot,
+            h5ad_streaming,
+            verbose,
+            max_mem_gb=csc_mem_gb,
+        )
+        _finish(
+            stage,
+            res["nnz"],
+            res["lib_size"],
+            csc_mem_gb=csc_mem_gb,
+            verbose=verbose,
+            populate=lambda con: _h5ad_obs_var(
+                con,
+                h5,
+                res["cell_indices"],
+                res["gene_indices"],
+                cell_id_col,
+                _var_group(slot),
+            ),
+        )
+    return SingleCells(directory)
 
 
 @beartype
@@ -433,6 +494,7 @@ def stream_h5ad(
     qc: MinQualityParams | None = None,
     raw_count_slot: Literal["auto"] | RawSlot = "auto",
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """`load_h5ad` with `h5ad_streaming=True`.
@@ -444,11 +506,17 @@ def stream_h5ad(
         raw_count_slot: Where the raw counts are. `"auto"` detects it, see
             `detect_raw_count_slot`.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
     Returns:
         The experiment.
+
+    Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
     """
     return load_h5ad(
         directory,
@@ -457,6 +525,7 @@ def stream_h5ad(
         raw_count_slot=raw_count_slot,
         h5ad_streaming=True,
         csc_mem_gb=csc_mem_gb,
+        overwrite=overwrite,
         verbose=verbose,
     )
 
@@ -471,6 +540,7 @@ def load_h5ad_norm(
     qc: MinQualityParams | None = None,
     cell_id_col: str | None = None,
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """Load an h5ad file holding only normalised counts.
@@ -486,11 +556,17 @@ def load_h5ad_norm(
         qc: Cell and gene QC thresholds and the target size.
         cell_id_col: obs column to use as cell identifier.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
     Returns:
         The experiment.
+
+    Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
 
     Examples:
         >>> sc = bv.io.load_h5ad_norm("exp/norm", "path/to/norm.h5ad", "lib_size", 1e4)
@@ -498,28 +574,29 @@ def load_h5ad_norm(
     qc = qc or MinQualityParams()
     h5 = Path(h5_path).expanduser()
     dims = get_h5ad_dimensions(h5)
-    path = _prepare(directory)
-    res = _bixverse.norm_h5ad_to_file(
-        path / CELLS_BIN,
-        h5,
-        dims.type,
-        dims.n_obs,
-        dims.n_var,
-        obs_lib_size_col,
-        target_size,
-        to_rust(qc),
-        verbose,
-    )
-    return _finish(
-        path,
-        res["nnz"],
-        res["lib_size"],
-        csc_mem_gb=csc_mem_gb,
-        verbose=verbose,
-        populate=lambda con: _h5ad_obs_var(
-            con, h5, res["cell_indices"], res["gene_indices"], cell_id_col
-        ),
-    )
+    with _staging(directory, overwrite=overwrite) as stage:
+        res = _bixverse.norm_h5ad_to_file(
+            stage / CELLS_BIN,
+            h5,
+            dims.type,
+            dims.n_obs,
+            dims.n_var,
+            obs_lib_size_col,
+            target_size,
+            to_rust(qc),
+            verbose,
+        )
+        _finish(
+            stage,
+            res["nnz"],
+            res["lib_size"],
+            csc_mem_gb=csc_mem_gb,
+            verbose=verbose,
+            populate=lambda con: _h5ad_obs_var(
+                con, h5, res["cell_indices"], res["gene_indices"], cell_id_col
+            ),
+        )
+    return SingleCells(directory)
 
 
 @beartype
@@ -530,6 +607,7 @@ def load_multi_h5ad(
     qc: MinQualityParams | None = None,
     cell_id_col: str | None = None,
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """Load several h5ad files into one experiment.
@@ -544,11 +622,17 @@ def load_multi_h5ad(
         qc: Cell and gene QC thresholds and the target size.
         cell_id_col: obs column to use as cell identifier.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
     Returns:
         The experiment.
+
+    Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
 
     Examples:
         >>> files = {"b1": "path/to/b1.h5ad", "b2": "path/to/b2.h5ad"}
@@ -557,34 +641,37 @@ def load_multi_h5ad(
     """
     qc = qc or MinQualityParams()
     _check_tasks(prescan)
-    path = _prepare(directory)
-    res = _bixverse.multi_h5ad_to_file(
-        path / CELLS_BIN,
-        list(prescan.file_tasks),
-        prescan.universe_size,
-        to_rust(qc),
-        verbose,
-    )
-    per_file = res["per_file"]
+    with _staging(directory, overwrite=overwrite) as stage:
+        res = _bixverse.multi_h5ad_to_file(
+            stage / CELLS_BIN,
+            list(prescan.file_tasks),
+            prescan.universe_size,
+            to_rust(qc),
+            verbose,
+        )
+        per_file = res["per_file"]
 
-    def populate(con: duckdb.DuckDBPyConnection) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            parts = []
-            for i, f in enumerate(per_file):
-                h5 = Path(str(prescan.task(f["exp_id"])["h5_path"]))
-                out = Path(tmp) / f"obs_{i}.parquet"
-                info = _bixverse.h5ad_obs_var_to_parquet(
-                    h5, "obs", f["cell_indices"], cell_id_col, out
-                )
-                warn_skipped(info["skipped"], "/obs")
-                parts.append(db.ParquetPart(out, _parquet_info(info), f["exp_id"]))
-            db.parquet_parts_to_duckdb(con, "obs", parts)
-        db.populate_var_minimal(con, _final_genes(prescan, res["global_gene_indices"]))
+        def populate(con: duckdb.DuckDBPyConnection) -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                parts = []
+                for i, f in enumerate(per_file):
+                    h5 = Path(str(prescan.task(f["exp_id"])["h5_path"]))
+                    out = Path(tmp) / f"obs_{i}.parquet"
+                    info = _bixverse.h5ad_obs_var_to_parquet(
+                        h5, "obs", f["cell_indices"], cell_id_col, out
+                    )
+                    warn_skipped(info["skipped"], "/obs")
+                    parts.append(db.ParquetPart(out, _parquet_info(info), f["exp_id"]))
+                db.parquet_parts_to_duckdb(con, "obs", parts)
+            db.populate_var_minimal(
+                con, _final_genes(prescan, res["global_gene_indices"])
+            )
 
-    nnz, lib = _per_file_qc(per_file)
-    return _finish(
-        path, nnz, lib, csc_mem_gb=csc_mem_gb, verbose=verbose, populate=populate
-    )
+        nnz, lib = _per_file_qc(per_file)
+        _finish(
+            stage, nnz, lib, csc_mem_gb=csc_mem_gb, verbose=verbose, populate=populate
+        )
+    return SingleCells(directory)
 
 
 #######
@@ -647,12 +734,41 @@ def get_cell_ranger_params(
 
 
 @beartype
+def read_mtx_csr(f_path: Path | str, *, cells_as_rows: bool = False) -> CsrMatrix:
+    """Read a plain or gzipped mtx file into an in-memory cells x genes CSR.
+
+    No QC and no store, so it suits a quick look or a matrix headed for
+    `load_csr`. Entries outside the declared shape are skipped, duplicate
+    coordinates are kept as separate entries.
+
+    Args:
+        f_path: The mtx file, plain or gzipped.
+        cells_as_rows: Whether the rows of the file are cells. `False` is the
+            10x layout, genes as rows.
+
+    Returns:
+        The counts as `float32` with cells as rows.
+
+    Raises:
+        FileNotFoundError: If the file is missing.
+        BixverseError: If a value is negative or not a whole number, or the
+            file is malformed.
+    """
+    path = Path(f_path).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist")
+    data, indices, indptr, shape = _bixverse.read_mtx_csr(path, cells_as_rows)
+    return CsrMatrix(data, indices, indptr, shape)
+
+
+@beartype
 def load_mtx(
     directory: Path | str,
     mtx_params: MtxIoParams,
     *,
     qc: MinQualityParams | None = None,
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """Load an mtx file with its barcodes and features.
@@ -666,48 +782,55 @@ def load_mtx(
         mtx_params: The three files and their layout.
         qc: Cell and gene QC thresholds and the target size.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
     Returns:
         The experiment.
 
+    Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
+
     Examples:
         >>> mtx_params = bv.io.get_cell_ranger_params("path/to/mtx_dir", has_hdr=True)
         >>> sc = bv.io.load_mtx("experiments/mtx", mtx_params)
     """
     qc = qc or MinQualityParams()
-    path = _prepare(directory)
-    res = _bixverse.mtx_to_file(
-        path / CELLS_BIN,
-        Path(mtx_params.path_mtx).expanduser(),
-        to_rust(qc),
-        mtx_params.cells_as_rows,
-        True,
-        verbose,
-    )
+    with _staging(directory, overwrite=overwrite) as stage:
+        res = _bixverse.mtx_to_file(
+            stage / CELLS_BIN,
+            Path(mtx_params.path_mtx).expanduser(),
+            to_rust(qc),
+            mtx_params.cells_as_rows,
+            True,
+            verbose,
+        )
 
-    def populate(con: duckdb.DuckDBPyConnection) -> None:
-        for table, file, keep in (
-            ("obs", mtx_params.path_obs, res["cell_indices"]),
-            ("var", mtx_params.path_var, res["gene_indices"]),
-        ):
-            db.plain_text_to_duckdb(
-                con,
-                Path(file).expanduser(),
-                has_hdr=mtx_params.has_hdr,
-                keep=keep,
-                table=table,
-            )
+        def populate(con: duckdb.DuckDBPyConnection) -> None:
+            for table, file, keep in (
+                ("obs", mtx_params.path_obs, res["cell_indices"]),
+                ("var", mtx_params.path_var, res["gene_indices"]),
+            ):
+                db.plain_text_to_duckdb(
+                    con,
+                    Path(file).expanduser(),
+                    has_hdr=mtx_params.has_hdr,
+                    keep=keep,
+                    table=table,
+                )
 
-    return _finish(
-        path,
-        res["nnz"],
-        res["lib_size"],
-        csc_mem_gb=csc_mem_gb,
-        verbose=verbose,
-        populate=populate,
-    )
+        _finish(
+            stage,
+            res["nnz"],
+            res["lib_size"],
+            csc_mem_gb=csc_mem_gb,
+            verbose=verbose,
+            populate=populate,
+        )
+    return SingleCells(directory)
 
 
 @beartype
@@ -717,6 +840,7 @@ def load_multi_mtx(
     *,
     qc: MinQualityParams | None = None,
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """Load several mtx directories into one experiment.
@@ -726,11 +850,17 @@ def load_multi_mtx(
         prescan: Output of `prescan_mtx_dirs`.
         qc: Cell and gene QC thresholds and the target size.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
     Returns:
         The experiment.
+
+    Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
 
     Examples:
         >>> dirs = ["path/to/mtx_a", "path/to/mtx_b"]
@@ -739,36 +869,44 @@ def load_multi_mtx(
     """
     qc = qc or MinQualityParams()
     _check_tasks(prescan)
-    path = _prepare(directory)
-    rust_tasks = [
-        {
-            k: t[k]
-            for k in ("exp_id", "mtx_path", "cells_as_rows", "gene_local_to_universe")
-        }
-        for t in prescan.file_tasks
-    ]
-    res = _bixverse.multi_mtx_to_file(
-        path / CELLS_BIN, rust_tasks, prescan.universe_size, to_rust(qc), verbose
-    )
-    per_file = res["per_file"]
-
-    def populate(con: duckdb.DuckDBPyConnection) -> None:
-        parts = [
-            (
-                Path(str(t["barcodes_path"])),
-                str(t["exp_id"]),
-                bool(t["has_hdr"]),
-                f["cell_indices"],
-            )
-            for t, f in zip(prescan.file_tasks, per_file, strict=True)
+    with _staging(directory, overwrite=overwrite) as stage:
+        rust_tasks = [
+            {
+                k: t[k]
+                for k in (
+                    "exp_id",
+                    "mtx_path",
+                    "cells_as_rows",
+                    "gene_local_to_universe",
+                )
+            }
+            for t in prescan.file_tasks
         ]
-        db.obs_from_multi_plain_text(con, parts)
-        db.populate_var_minimal(con, _final_genes(prescan, res["global_gene_indices"]))
+        res = _bixverse.multi_mtx_to_file(
+            stage / CELLS_BIN, rust_tasks, prescan.universe_size, to_rust(qc), verbose
+        )
+        per_file = res["per_file"]
 
-    nnz, lib = _per_file_qc(per_file)
-    return _finish(
-        path, nnz, lib, csc_mem_gb=csc_mem_gb, verbose=verbose, populate=populate
-    )
+        def populate(con: duckdb.DuckDBPyConnection) -> None:
+            parts = [
+                (
+                    Path(str(t["barcodes_path"])),
+                    str(t["exp_id"]),
+                    bool(t["has_hdr"]),
+                    f["cell_indices"],
+                )
+                for t, f in zip(prescan.file_tasks, per_file, strict=True)
+            ]
+            db.obs_from_multi_plain_text(con, parts)
+            db.populate_var_minimal(
+                con, _final_genes(prescan, res["global_gene_indices"])
+            )
+
+        nnz, lib = _per_file_qc(per_file)
+        _finish(
+            stage, nnz, lib, csc_mem_gb=csc_mem_gb, verbose=verbose, populate=populate
+        )
+    return SingleCells(directory)
 
 
 ##########
@@ -784,6 +922,7 @@ def load_tenx_h5(
     qc: MinQualityParams | None = None,
     feature_type: str | None = "Gene Expression",
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """Load a 10x CellRanger h5 file.
@@ -796,11 +935,17 @@ def load_tenx_h5(
         qc: Cell and gene QC thresholds and the target size.
         feature_type: Modality to keep. `None` is gene expression.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
     Returns:
         The experiment.
+
+    Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
 
     Examples:
         >>> sc = bv.io.load_tenx_h5("experiments/tenx", "path/to/file.h5")
@@ -813,27 +958,28 @@ def load_tenx_h5(
     qc = qc or MinQualityParams()
     h5 = Path(h5_path).expanduser()
     meta = get_tenx_h5_metadata(h5)
-    path = _prepare(directory)
-    res = _bixverse.tenx_h5_to_file(
-        path / CELLS_BIN,
-        h5,
-        meta.version,
-        meta.n_cells,
-        meta.n_genes,
-        to_rust(qc),
-        feature_type,
-        verbose,
-    )
-    return _finish(
-        path,
-        res["nnz"],
-        res["lib_size"],
-        csc_mem_gb=csc_mem_gb,
-        verbose=verbose,
-        populate=lambda con: _tenx_obs_var(
-            con, h5, meta.version, res["cell_indices"], res["gene_indices"]
-        ),
-    )
+    with _staging(directory, overwrite=overwrite) as stage:
+        res = _bixverse.tenx_h5_to_file(
+            stage / CELLS_BIN,
+            h5,
+            meta.version,
+            meta.n_cells,
+            meta.n_genes,
+            to_rust(qc),
+            feature_type,
+            verbose,
+        )
+        _finish(
+            stage,
+            res["nnz"],
+            res["lib_size"],
+            csc_mem_gb=csc_mem_gb,
+            verbose=verbose,
+            populate=lambda con: _tenx_obs_var(
+                con, h5, meta.version, res["cell_indices"], res["gene_indices"]
+            ),
+        )
+    return SingleCells(directory)
 
 
 @beartype
@@ -843,6 +989,7 @@ def load_multi_tenx_h5(
     *,
     qc: MinQualityParams | None = None,
     csc_mem_gb: float | None = None,
+    overwrite: bool = True,
     verbose: Verbose = True,
 ) -> SingleCells:
     """Load several 10x h5 files into one experiment.
@@ -852,11 +999,17 @@ def load_multi_tenx_h5(
         prescan: Output of `prescan_tenx_h5_files`.
         qc: Cell and gene QC thresholds and the target size.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
+        overwrite: Replace an experiment already in `directory`. `False` refuses
+            one.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
 
     Returns:
         The experiment.
+
+    Raises:
+        FileExistsError: If `directory` holds an experiment and `overwrite` is
+            false.
 
     Examples:
         >>> files = ["path/to/t1.h5", "path/to/t2.h5"]
@@ -865,37 +1018,40 @@ def load_multi_tenx_h5(
     """
     qc = qc or MinQualityParams()
     _check_tasks(prescan)
-    path = _prepare(directory)
-    res = _bixverse.multi_tenx_h5_to_file(
-        path / CELLS_BIN,
-        list(prescan.file_tasks),
-        prescan.universe_size,
-        to_rust(qc),
-        verbose,
-    )
-    per_file = res["per_file"]
+    with _staging(directory, overwrite=overwrite) as stage:
+        res = _bixverse.multi_tenx_h5_to_file(
+            stage / CELLS_BIN,
+            list(prescan.file_tasks),
+            prescan.universe_size,
+            to_rust(qc),
+            verbose,
+        )
+        per_file = res["per_file"]
 
-    def populate(con: duckdb.DuckDBPyConnection) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            parts = []
-            for i, f in enumerate(per_file):
-                task = prescan.task(f["exp_id"])
-                out = Path(tmp) / f"obs_{i}.parquet"
-                info = _bixverse.tenx_obs_var_to_parquet(
-                    Path(str(task["h5_path"])),
-                    str(task["version"]),
-                    "obs",
-                    f["cell_indices"],
-                    out,
-                )
-                parts.append(db.ParquetPart(out, _parquet_info(info), f["exp_id"]))
-            db.parquet_parts_to_duckdb(con, "obs", parts)
-        db.populate_var_minimal(con, _final_genes(prescan, res["global_gene_indices"]))
+        def populate(con: duckdb.DuckDBPyConnection) -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                parts = []
+                for i, f in enumerate(per_file):
+                    task = prescan.task(f["exp_id"])
+                    out = Path(tmp) / f"obs_{i}.parquet"
+                    info = _bixverse.tenx_obs_var_to_parquet(
+                        Path(str(task["h5_path"])),
+                        str(task["version"]),
+                        "obs",
+                        f["cell_indices"],
+                        out,
+                    )
+                    parts.append(db.ParquetPart(out, _parquet_info(info), f["exp_id"]))
+                db.parquet_parts_to_duckdb(con, "obs", parts)
+            db.populate_var_minimal(
+                con, _final_genes(prescan, res["global_gene_indices"])
+            )
 
-    nnz, lib = _per_file_qc(per_file)
-    return _finish(
-        path, nnz, lib, csc_mem_gb=csc_mem_gb, verbose=verbose, populate=populate
-    )
+        nnz, lib = _per_file_qc(per_file)
+        _finish(
+            stage, nnz, lib, csc_mem_gb=csc_mem_gb, verbose=verbose, populate=populate
+        )
+    return SingleCells(directory)
 
 
 ###########
@@ -973,22 +1129,28 @@ def merge_sc_experiments(
         }
         for inp, exp_id, genes in zip(inputs, exp_ids, gene_sets, strict=True)
     ]
-    path = _prepare(directory)
-    res = _bixverse.merge_sc_files(
-        path / CELLS_BIN, tasks, len(universe), renormalise, qc.target_size, verbose
-    )
-
-    def populate(con: duckdb.DuckDBPyConnection) -> None:
-        db.obs_from_multi_duckdb(
-            con,
-            [(inp.db_path, e) for inp, e in zip(inputs, exp_ids, strict=True)],
+    with _staging(directory) as stage:
+        res = _bixverse.merge_sc_files(
+            stage / CELLS_BIN,
+            tasks,
+            len(universe),
+            renormalise,
+            qc.target_size,
+            verbose,
         )
-        db.var_from_duckdb_reordered(con, inputs[0].db_path, universe)
 
-    nnz, lib = _per_file_qc(res["per_file"])
-    return _finish(
-        path, nnz, lib, csc_mem_gb=csc_mem_gb, verbose=verbose, populate=populate
-    )
+        def populate(con: duckdb.DuckDBPyConnection) -> None:
+            db.obs_from_multi_duckdb(
+                con,
+                [(inp.db_path, e) for inp, e in zip(inputs, exp_ids, strict=True)],
+            )
+            db.var_from_duckdb_reordered(con, inputs[0].db_path, universe)
+
+        nnz, lib = _per_file_qc(res["per_file"])
+        _finish(
+            stage, nnz, lib, csc_mem_gb=csc_mem_gb, verbose=verbose, populate=populate
+        )
+    return SingleCells(directory)
 
 
 #####################

@@ -32,7 +32,7 @@ from beartype import beartype
 
 from bixverse import _bixverse
 from bixverse._core import db
-from bixverse._core.ingest import _prepare
+from bixverse._core.ingest import STORE_FILES, _staging
 from bixverse._core.metacells import MetaCells, mc_args
 from bixverse._core.multimodal import Modality, modality_cache, require_fresh, stamp
 from bixverse._core.qc import _auto_streaming
@@ -1163,37 +1163,39 @@ def sct_corrected_counts(
         raise FileExistsError(
             f"A store already exists at '{out}'. Pass overwrite=True to replace it."
         )
-    out = _prepare(out)
-    genes = _bixverse.sct_corrected_counts(
-        str(sc.genes_path),
-        fit.model,
-        sc.cells_to_keep,
-        str(f_path_gene),
-        gene_batch_size,
-        verbose,
-    )
+    names = STORE_FILES if build_cell_store else (GENES_BIN,)
+    with _staging(out, names=names) as stage:
+        genes = _bixverse.sct_corrected_counts(
+            str(sc.genes_path),
+            fit.model,
+            sc.cells_to_keep,
+            str(stage / GENES_BIN),
+            gene_batch_size,
+            verbose,
+        )
+        if build_cell_store:
+            if verbose:
+                logger.info("Building the cell-major companion store.")
+            _bixverse.gene_store_to_cell_store(
+                str(stage / GENES_BIN),
+                str(stage / CELLS_BIN),
+                CORRECTED_CELLS_PER_PHASE,
+                gene_batch_size or CORRECTED_GENE_BATCH,
+                verbose,
+            )
+            # both axes are renumbered, and the old indices would point into the
+            # source store
+            obs = _obs_aligned(sc).drop("cell_idx")
+            var = sc.var(indices=genes).drop("gene_idx")
+            with db.connect(db.db_path(stage)) as con:
+                db.populate_from_frame(con, "obs", obs)
+                db.populate_from_frame(con, "var", var)
+                db.set_to_keep_column(con)
     if not build_cell_store:
         return CorrectedCounts(
             f_path=f_path_gene, genes=genes, n_genes=len(genes), n_cells=sc.n_cells
         )
 
-    if verbose:
-        logger.info("Building the cell-major companion store.")
-    _bixverse.gene_store_to_cell_store(
-        str(f_path_gene),
-        str(out / CELLS_BIN),
-        CORRECTED_CELLS_PER_PHASE,
-        gene_batch_size or CORRECTED_GENE_BATCH,
-        verbose,
-    )
-    # both axes are renumbered, and the old indices would point into the
-    # source store
-    obs = _obs_aligned(sc).drop("cell_idx")
-    var = sc.var(indices=genes).drop("gene_idx")
-    with db.connect(db.db_path(out)) as con:
-        db.populate_from_frame(con, "obs", obs)
-        db.populate_from_frame(con, "var", var)
-        db.set_to_keep_column(con)
     return SingleCells(out)
 
 

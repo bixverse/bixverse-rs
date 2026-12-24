@@ -186,6 +186,7 @@ def upgrade_to_v5(
 ) -> None: ...
 def set_cell_ids(f_path_cells: Path, f_path_genes: Path, ids: list[str]) -> None: ...
 def cell_id_hash(path: Path) -> str | None: ...
+def publish_files(from_dir: Path, to_dir: Path, names: list[str]) -> None: ...
 
 # obs / var and scans
 
@@ -204,11 +205,16 @@ def tenx_obs_var_to_parquet(
     out_path: Path,
 ) -> dict[str, Any]: ...
 def snake_case(names: list[str]) -> list[str]: ...
-def h5ad_dimensions(h5_path: Path) -> tuple[int, int, str]: ...
+def h5ad_dimensions(h5_path: Path, slot: str = "X") -> tuple[int, int, str]: ...
 def raw_count_slot(
     h5_path: Path, candidates: list[str], n_sample: int, threshold: float
 ) -> str | None: ...
+def read_mtx_csr(
+    path: Path, cells_as_rows: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]: ...
+def ann_array_dtype(path: Path, array: str) -> str | None: ...
 def h5_strings(h5_path: Path, dataset: str) -> list[str]: ...
+def h5ad_frame_strings(h5_path: Path, group: str, column: str) -> list[str]: ...
 def tenx_h5_metadata(h5_path: Path) -> tuple[str, int, int]: ...
 
 # Writers
@@ -1115,6 +1121,11 @@ def lm_activity(
     params: dict[str, object],
     verbose: int = 1,
 ) -> dict[str, Any]: ...
+def lm_activity_mat(
+    mat: np.ndarray,
+    net: list[tuple[np.ndarray, np.ndarray]],
+    params: dict[str, object],
+) -> dict[str, Any]: ...
 def mc_lm_activity(
     raw: np.ndarray,
     norm: np.ndarray,
@@ -1350,6 +1361,48 @@ def nmf_k_sweep_mc(
     n_runs: int,
     seed: int = 42,
     verbose: int = 1,
+) -> dict[str, Any]: ...
+def spectra_score_sc(
+    f_path_gene: str,
+    f_path_cell: str,
+    cell_indices: np.ndarray,
+    usage: np.ndarray,
+    hvg_indices: np.ndarray,
+    n_top_genes: int,
+    gene_block: int,
+    refit: bool,
+) -> dict[str, Any]: ...
+def spectra_score_mc(
+    raw: np.ndarray,
+    norm: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    shape: tuple[int, int],
+    cell_indices: np.ndarray,
+    usage: np.ndarray,
+    hvg_indices: np.ndarray,
+    n_top_genes: int,
+    gene_block: int,
+    refit: bool,
+) -> dict[str, Any]: ...
+def nmf_usage_test(
+    usage: np.ndarray,
+    sample: np.ndarray,
+    sample_group: np.ndarray,
+    sample_pair: np.ndarray | None,
+    n_perm: int,
+    clr: bool,
+    seed: int,
+) -> dict[str, Any]: ...
+def nmf_match_programs(a: np.ndarray, b: np.ndarray) -> dict[str, Any]: ...
+def nmf_meta_programs(
+    scores: list[np.ndarray],
+    n_top_genes: int,
+    intra_min: int,
+    intra_max: int,
+    inter_min: int,
+    min_overlap: int,
+    min_group_size: int,
 ) -> dict[str, Any]: ...
 def adt_clr(counts: np.ndarray, seurat_clr: bool) -> np.ndarray: ...
 def dsb(

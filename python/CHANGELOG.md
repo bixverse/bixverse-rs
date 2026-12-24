@@ -3,6 +3,46 @@
 Versions here track the Python package, not the `bixverse-rs` crate. A wheel
 reports the crate it vendored as `bixverse.__core_version__`.
 
+## 0.7.0
+
+Builds against the `bixverse-rs` workspace at 0.16.0. SCENIC results differ at
+the same seed for all three learners, and cisTarget results differ.
+
+**Features**
+
+- `bv.io.read_mtx_csr` reads a plain or gzipped mtx into an in-memory cells x
+  genes `CsrMatrix`, without QC or a store.
+- `bv.io.get_array_dtype` returns the on-disk dtype of an array in an h5ad file
+  or anndata Zarr store.
+- `bv.nmf.spectra_score`: cNMF's gene scores and TPM spectra over every gene,
+  and its usage refit, read with `get_scores`, `get_top_genes` and `get_data`.
+- `bv.nmf.usage_test`: programme usage between two groups of samples, unpaired
+  or paired, with a rank and a permutation test.
+- `bv.nmf.match_programs` pairs the programmes of two fits by their gene scores,
+  and `bv.nmf.meta_programs` finds the programmes that recur across samples,
+  after Gavish et al. It ranks genes by `spectra_score` and has not been compared
+  with another implementation.
+
+**Changed**
+
+- The `bv.nmf` fits are faster. Results do not change.
+- `bv.pathways.scenic_grn` is faster for all three learners, and so is the GPU
+  wheel's for random forests and ExtraTrees.
+- `ScenicGradientBoostingDefaults` with `n_features_split=0` tries a tenth of
+  the TFs per split, as arboreto does, not all of them. Results differ.
+
+**Fixes**
+
+- `bv.nmf` fits on a `SingleCellsSubset` no longer raise `IndexError`.
+- A TF no longer predicts itself in `bv.pathways.scenic_grn`. Results differ for
+  targets that are TFs.
+- cisTarget counts the best-ranked gene of a motif in the recovery curve and the
+  leading edge. Results differ.
+- `bv.pathways.scenic_grn` raises when there are too few cells for
+  `min_samples_leaf`.
+- The GPU wheel's `scenic_grn` no longer drops nodes that could still split, and
+  draws each TF at most once per node. Results differ.
+
 ## 0.6.1
 
 Builds against the `bixverse-rs` workspace at 0.15.1. Results do not change.

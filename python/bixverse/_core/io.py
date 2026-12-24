@@ -94,6 +94,38 @@ def save(sc: SingleCells) -> None:
     os.replace(tmp_js, js)
 
 
+##########
+# Verify #
+##########
+
+
+@beartype
+def verify(directory: Path | str) -> bool:
+    """Check every stored chunk of both count files against its checksum.
+
+    Reads check the chunks they touch; this checks all of them.
+
+    Args:
+        directory: The experiment directory.
+
+    Returns:
+        `True` when every chunk matched, `False` when a file carries no
+        checksums (a v4 store).
+
+    Raises:
+        SparseFileError: A chunk does not match its checksum.
+
+    Examples:
+        >>> bv.io.verify("my_experiment")
+        True
+    """
+    checked = [
+        _bixverse.verify_store(Path(directory).expanduser() / name)
+        for name in (CELLS_BIN, GENES_BIN)
+    ]
+    return all(checked)
+
+
 ########
 # Load #
 ########

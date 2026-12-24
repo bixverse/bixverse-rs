@@ -13,9 +13,7 @@
 //! targets, depth 10, `min_samples_leaf` 50). Only `n_trees` shrinks. Two tree
 //! counts run per learner, and the gap between them separates fixed per-batch
 //! cost (`WaveState` allocation, feature upload, sparse Y upload) from the
-//! marginal cost of more trees. Mind that the two learners are not scheduled
-//! alike: at [`TREES_MULTI_WAVE`] ExtraTrees still runs in one wave while
-//! RandomForest's histogram allocation forces four. See [`TREES_MULTI_WAVE`].
+//! marginal cost of more trees. See [`TREES_MULTI_WAVE`].
 //!
 //! A final multi-batch cell runs [`N_BATCHES`] gene batches. The single-batch
 //! cells structurally flatter the CPU, because the GPU pays its whole fixed
@@ -35,6 +33,8 @@
 //! Set `SCENIC_MICRO_ONLY=rf_32t,rf_multibatch` to run a subset. Comma-separated
 //! substrings matched against the cell label; unset runs everything. Iterating
 //! on one learner otherwise pays for the other one every time.
+//!
+//! Set `SCENIC_MICRO_GPU_ONLY=1` to skip the CPU side when comparing GPU builds.
 
 #![cfg(feature = "sc-gpu")]
 #![allow(clippy::field_reassign_with_default, clippy::needless_range_loop)]
@@ -77,15 +77,8 @@ const N_TARGETS: usize = 64;
 /// per-batch cost.
 const TREES_ONE_WAVE: usize = 8;
 
-/// Multi-wave tree count, and the two learners do not agree on how many.
-///
-/// ExtraTrees gets `DEFAULT_WAVE_SIZE = 32`, so this is still **one** wave and
-/// the gap to [`TREES_ONE_WAVE`] measures marginal per-tree cost. RandomForest's
-/// histogram allocation is 0.76 GiB per tree at this shape, so `pick_wave_size`
-/// halves down to 8 under [`WAVE_BUDGET`] (and to 4 under the 4 GiB library
-/// default), making this **four** waves. The two learners' `(t_multi - t_one)`
-/// gaps are therefore not comparable. Read the `wave:` line from `report_shape`
-/// rather than assuming.
+/// Larger tree count. Still one wave for both learners, so the gap to
+/// [`TREES_ONE_WAVE`] measures marginal per-tree cost.
 const TREES_MULTI_WAVE: usize = 32;
 
 /// Tree depth, matching the end-to-end config.
@@ -103,6 +96,10 @@ const MIN_SAMPLES_LEAF: usize = 50;
 /// regardless of density, while the RandomForest histogram build does work per
 /// *nonzero*. Benchmarking at 0.5 flatters the dense path.
 const SPARSITY: f32 = 0.2;
+
+/// Share of cells in which a TF is detected. Override with
+/// `SCENIC_MICRO_TF_DENSITY`; 1.0 gives fully dense features.
+const TF_DENSITY: f32 = 0.2;
 
 /// Features that actually drive the synthetic targets.
 const N_INFORMATIVE: usize = 10;
@@ -143,9 +140,10 @@ const TREES_MULTI_BATCH: usize = 16;
 
 /// Build a random quantised feature store.
 ///
-/// Deliberately uniform random bins rather than anything realistic. Split
-/// quality is irrelevant here; what matters is that every kernel does the same
-/// volume of work it would on real data.
+/// A [`TF_DENSITY`] share of the cells gets a uniform non-zero bin, the rest
+/// sit in bin 0 like cells without the TF. Both backends skip those cells, so
+/// dense features would time work that real data does not have. The first
+/// [`N_INFORMATIVE`] features stay dense, or the targets would lose their signal.
 ///
 /// ### Params
 ///
@@ -156,8 +154,20 @@ const TREES_MULTI_BATCH: usize = 16;
 ///
 /// A `QuantisedStore` of `n_samples x N_FEATURES` u8 bins, column-major.
 fn make_features(n_samples: usize, seed: u64) -> QuantisedStore {
+    let density = std::env::var("SCENIC_MICRO_TF_DENSITY")
+        .ok()
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(TF_DENSITY);
     let mut rng = SmallRng::seed_from_u64(seed);
-    let data: Vec<u8> = (0..n_samples * N_FEATURES).map(|_| rng.random()).collect();
+    let data: Vec<u8> = (0..n_samples * N_FEATURES)
+        .map(|i| {
+            if i / n_samples < N_INFORMATIVE || rng.random::<f32>() < density {
+                rng.random_range(1..=255)
+            } else {
+                0
+            }
+        })
+        .collect();
     QuantisedStore::from_raw(data, n_samples, N_FEATURES)
 }
 
@@ -274,7 +284,7 @@ fn try_device() -> Option<WgpuDevice> {
 // Timing //
 ////////////
 
-/// Run `f` once to warm up, then [`N_REPEATS`] times.
+/// Run `f`, a CPU fit, once to warm up, then [`N_REPEATS`] times.
 ///
 /// ### Params
 ///
@@ -282,8 +292,11 @@ fn try_device() -> Option<WgpuDevice> {
 ///
 /// ### Returns
 ///
-/// The fastest measured run in seconds.
+/// The fastest measured run in seconds, NaN under `SCENIC_MICRO_GPU_ONLY`.
 fn best_of<F: FnMut()>(mut f: F) -> f32 {
+    if std::env::var_os("SCENIC_MICRO_GPU_ONLY").is_some() {
+        return f32::NAN;
+    }
     f();
     let mut best = f32::MAX;
     for _ in 0..N_REPEATS {
@@ -367,7 +380,7 @@ fn bench_cell(
     );
 
     println!(
-        "  {label:<18} cpu {cpu:>7.2}s  gpu {gpu:>7.2}s  ratio {:>6.2}x",
+        "  {label:<18} cpu {cpu:>7.3}s  gpu {gpu:>7.4}s  ratio {:>6.2}x",
         cpu / gpu
     );
 }
@@ -446,7 +459,7 @@ fn bench_multi_batch_cell(
     );
 
     println!(
-        "  {label:<18} cpu {cpu:>7.2}s  gpu {gpu:>7.2}s  ratio {:>6.2}x",
+        "  {label:<18} cpu {cpu:>7.3}s  gpu {gpu:>7.4}s  ratio {:>6.2}x",
         cpu / gpu
     );
 }
@@ -518,7 +531,9 @@ fn report_shape(n_samples: usize, device: &WgpuDevice) {
     println!(
         "  wave:  et {wave_et} ({:.3} GiB) | rf-fused {wave_rf_fused} ({:.3} GiB) | \
          budget {:.0} GiB | max binding {:.2} GiB",
-        gib(wave_byte_cost_et(wave_et, nodes, k_feats, N_TARGETS, 1)),
+        gib(wave_byte_cost_et(
+            wave_et, nodes, k_feats, N_TARGETS, 1, n_samples
+        )),
         gib(wave_byte_cost_rf_fused(
             wave_rf_fused,
             nodes,
