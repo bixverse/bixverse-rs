@@ -11,6 +11,10 @@
 pub mod cell_aggregation_utils;
 pub mod generate;
 pub mod hdwgcna_meta_cells;
+/// Single-cell module eigengenes and kME from a store, with optional Harmony correction.
+pub mod hdwgcna_modules;
+/// hdWGCNA network preparation: gene selection, metacells and normalised metacell expression.
+pub mod hdwgcna_prep;
 pub mod metacells2;
 pub mod seacells;
 pub mod super_cells;
