@@ -1202,9 +1202,23 @@ def var_from_duckdb_reordered(
     """
     with connect(source, read_only=True) as src:
         var = _fetch(src, "SELECT * FROM var ORDER BY gene_idx")
-    var = var.drop("gene_idx").unique(
-        subset="gene_id", keep="first", maintain_order=True
-    )
+    populate_var_reordered(con, var.drop("gene_idx"), gene_ids)
+
+
+@beartype
+def populate_var_reordered(
+    con: duckdb.DuckDBPyConnection, var: pl.DataFrame, gene_ids: list[str]
+) -> None:
+    """Write `var` with one row per gene of `gene_ids`, in that order.
+
+    A gene `var` does not hold keeps only its id, with a warning.
+
+    Args:
+        con: Open connection to the target.
+        var: Gene metadata with a `gene_id` column; the first row of an id wins.
+        gene_ids: Gene ids in the target order.
+    """
+    var = var.unique(subset="gene_id", keep="first", maintain_order=True)
     frame = pl.DataFrame({"gene_id": gene_ids}).join(
         var, on="gene_id", how="left", maintain_order="left"
     )
@@ -1213,6 +1227,6 @@ def var_from_duckdb_reordered(
         warnings.warn(
             f"{n_missing} gene(s) absent from the var reference source; metadata "
             "limited to gene_id (gene_universe = 'union').",
-            stacklevel=2,
+            stacklevel=3,
         )
     populate_from_frame(con, "var", frame)

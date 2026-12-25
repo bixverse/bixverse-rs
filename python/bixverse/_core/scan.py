@@ -584,6 +584,8 @@ def prescan_mtx_dirs(
             infer_schema=False,
         )
         genes = feats[feats.columns[0]].to_list()
+        while genes and genes[-1] is None:  # trailing blank lines
+            genes.pop()
         gene_sets.append(genes)
         tasks.append(
             {

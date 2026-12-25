@@ -80,8 +80,7 @@ sc_ref
 # outlier detection.
 
 # %%
-# the gene symbols come from one of the h5ad files: the multi file import
-# keeps only gene_id in var
+# the gene symbols, taken from one of the h5ad files
 h5_metadata = bv.io.read_h5ad_metadata(h5ad_paths["pbmc3k"])
 h5_var = h5_metadata["var"]
 assert isinstance(h5_var, pl.DataFrame)

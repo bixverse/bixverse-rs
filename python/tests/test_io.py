@@ -145,6 +145,26 @@ def _anndata(data, **obs_cols):
     return a
 
 
+def test_multi_h5ad_keeps_gene_columns_from_the_first_file_holding_a_gene(
+    data, tmp_path
+):
+    a, b = _anndata(data), _anndata(data)
+    a.var["symbol"] = [f"S{i}" for i in range(40)]
+    b.var["symbol"] = [f"other{i}" for i in range(40)]
+    a[:, :30].copy().write_h5ad(tmp_path / "a.h5ad")
+    b.write_h5ad(tmp_path / "b.h5ad")
+    prescan = bv.io.prescan_h5ad_files(
+        {"a": tmp_path / "a.h5ad", "b": tmp_path / "b.h5ad"}, gene_universe="union"
+    )
+
+    var = bv.io.load_multi_h5ad(tmp_path / "sc", prescan, qc=QC).var()
+
+    symbols = dict(zip(var["gene_id"], var["symbol"], strict=True))
+    truth = data.var["gene_id"].to_list()
+    assert symbols[truth[0]] == "S0"
+    assert symbols[truth[35]] == "other35"
+
+
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
 def test_prescan_reads_a_named_nullable_var_index(data, fmt, tmp_path):
     ad = pytest.importorskip("anndata")
@@ -305,6 +325,70 @@ def test_tenx_v2_round_trip(data, tmp_path):
     assert var[".id"].to_list() == data.var["gene_id"].to_list()
     sc = bv.io.load_tenx_h5(tmp_path / "sc", f, qc=QC)
     np.testing.assert_array_equal(_dense(sc), _truth(data))
+
+
+@pytest.mark.parametrize("fmt", ["mtx", "tenx"])
+def test_multi_loads_keep_the_gene_columns_of_a_single_load(data, fmt, tmp_path):
+    cells = data.obs["cell_id"].to_list()
+    if fmt == "tenx":
+        features = pl.DataFrame(
+            {"id": data.var["gene_id"], "name": data.var["ensembl_id"]}
+        )
+        f = tmp_path / "x.h5"
+        bv.io.write_tenx_h5_sc(f, data.counts, cells, features)
+        single = bv.io.load_tenx_h5(tmp_path / "one", f, qc=QC)
+        prescan = bv.io.prescan_tenx_h5_files({"a": f, "b": f})
+        multi = bv.io.load_multi_tenx_h5(tmp_path / "two", prescan, qc=QC)
+    else:
+        dirs = [tmp_path / "a", tmp_path / "b"]
+        for d in dirs:
+            bv.io.write_cellranger_output(
+                d, data.counts, data.obs, data.var, rows="genes", format_type="tsv"
+            )
+        params = bv.io.get_cell_ranger_params(dirs[0], has_hdr=True)
+        single = bv.io.load_mtx(tmp_path / "one", params, qc=QC)
+        prescan = bv.io.prescan_mtx_dirs(dirs, ["a", "b"], has_hdr=True)
+        multi = bv.io.load_multi_mtx(tmp_path / "two", prescan, qc=QC)
+
+    # no_cells_exp counts the cells, which the second file doubles
+    expected = single.var().drop("no_cells_exp")
+    assert multi.var().drop("no_cells_exp").equals(expected)
+
+
+def test_multi_loads_survive_awkward_gene_files(data, tmp_path):
+    dirs = [tmp_path / "a", tmp_path / "b"]
+    for d in dirs:
+        bv.io.write_cellranger_output(
+            d, data.counts, data.obs, data.var, rows="genes", format_type="tsv"
+        )
+        with (d / "features.tsv").open("a") as f:
+            f.write("\n")
+    prescan = bv.io.prescan_mtx_dirs(dirs, ["a", "b"], has_hdr=True)
+    sc = bv.io.load_multi_mtx(tmp_path / "blank", prescan, qc=QC)
+    assert sc.var()["ensembl_id"].to_list() == data.var["ensembl_id"].to_list()
+
+    # two columns that snake_case to one name: the load keeps the ids
+    a = _anndata(data)
+    a.var["Symbol"] = a.var["symbol"] = a.var_names.to_list()
+    a.write_h5ad(tmp_path / "x.h5ad")
+    prescan = bv.io.prescan_h5ad_files(
+        {"a": tmp_path / "x.h5ad", "b": tmp_path / "x.h5ad"}
+    )
+    with pytest.warns(UserWarning, match="gene_id only"):
+        sc = bv.io.load_multi_h5ad(tmp_path / "dup", prescan, qc=QC)
+    assert sc.var()["gene_id"].to_list() == data.var["gene_id"].to_list()
+
+
+def test_multi_h5ad_keeps_the_index_next_to_a_named_var_index(data, tmp_path):
+    a = _anndata(data)
+    a.var["symbol"] = [f"S{i:02d}" for i in range(40)]
+    a.write_h5ad(tmp_path / "x.h5ad")
+    prescan = bv.io.prescan_h5ad_files(
+        {"a": tmp_path / "x.h5ad", "b": tmp_path / "x.h5ad"}, var_index="symbol"
+    )
+    var = bv.io.load_multi_h5ad(tmp_path / "sc", prescan, qc=QC).var()
+    assert var["gene_id"].to_list() == a.var["symbol"].tolist()
+    assert var["var_index"].to_list() == data.var["gene_id"].to_list()
 
 
 def test_merge_rejects_merged_input(data, tmp_path):
