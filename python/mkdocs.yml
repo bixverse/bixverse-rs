@@ -73,6 +73,7 @@ nav:
           - Cell trees with Bonsai: vignettes/bonsai.ipynb
   - API reference:
       - Core: api/core.md
+      - One-call steps: api/standard.md
       - I/O and QC:
           - Input and output: api/io.md
           - Quality control: api/qc.md

@@ -29,6 +29,7 @@ OUT = HERE.parent / "bixverse" / "_skill" / "references" / "api-index.md"
 # Public modules in reading order; `bixverse` itself comes first.
 MODULES: tuple[str, ...] = (
     "io",
+    "standard",
     "qc",
     "doublets",
     "pp",

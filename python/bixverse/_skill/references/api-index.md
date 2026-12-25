@@ -100,6 +100,22 @@ Getting counts into an experiment directory, and back out.
 - `write_h5ad_sc`: Write in-memory counts to a sparse h5ad file.
 - `write_tenx_h5_sc`: Write in-memory counts to a 10x h5 file.
 
+## bv.standard
+
+The usual single-cell analysis, one call per step. Also reachable as `bv.st`.
+
+- `cluster`: Leiden clusters of the neighbour graph, in obs column `key_added`.
+- `filter_cells`: Keep only the cells for which an obs expression is true.
+- `hvg`: Select highly variable genes into `sc.map.hvg`.
+- `load`: Load one h5ad, Zarr, 10x h5 or Cell Ranger directory by its format.
+- `markers`: Marker genes of every group against the rest, by Wilcoxon test.
+- `neighbours`: The kNN and the neighbour graph over an embedding.
+- `pca`: PCA over the kept cells and the selected genes.
+- `qc`: Flag low-quality cells.
+- `scdblfinder`: Flag doublets with scDblFinder.
+- `scrublet`: Flag doublets with Scrublet.
+- `umap`: UMAP of the cached neighbours, in `sc.cache.embeddings[key_added]`.
+
 ## bv.qc
 
 Cell QC: per-cell metrics, then MAD or fixed-threshold outlier calls.

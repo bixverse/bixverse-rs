@@ -36,6 +36,7 @@ from . import (
     pl,
     pp,
     qc,
+    standard,
     traj,
     trees,
 )
@@ -56,6 +57,9 @@ from ._core.state import CsrMatrix, KnnGraph, MagicLayer, ScCache, ScMap, Stamp
 from ._core.subset import SingleCellsSubset, merge_subset_obs
 from ._log import attach
 from .loader import Batch, CellLoader
+
+# shorthand for the same module
+st = standard
 
 attach("bixverse")
 warn_stale_agent_skills()
@@ -103,6 +107,8 @@ __all__ = [
     "pl",
     "pp",
     "qc",
+    "st",
+    "standard",
     "traj",
     "trees",
 ]
