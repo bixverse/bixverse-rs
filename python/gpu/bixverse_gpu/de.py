@@ -65,7 +65,8 @@ def nebula(
 
     Raises:
         ValueError: On missing columns, no cells left, both `coef` and
-            `contrast`, or a bad offset.
+            `contrast`, a bad offset, or a last design term with one level and
+            neither `coef` nor `contrast`.
         BixverseError: Without a GPU adapter that runs plane operations.
 
     References:

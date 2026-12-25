@@ -69,6 +69,9 @@ from `raw.X` returns all raw genes.
 - `bv.io.save` raises `FileExistsError` instead of replacing saved results the
   object never loaded, as on one opened with `bv.SingleCells(dir)`. Reopen a
   saved experiment with `bv.io.load_existing`.
+- `bv.de.nebula` (and the GPU wheel's), `bv.de.test_proportions` and the Milo
+  tests raise when the last design term has one level and neither `coef` nor
+  `contrast` is given. They tested another column.
 
 ## 0.6.1
 
