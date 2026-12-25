@@ -301,11 +301,13 @@ pub enum MethodsErrors {
     /// feature with one weight (collinear with the intercept), make `XᵀX`
     /// singular.
     #[error(
-        "MLM: the feature set design is rank deficient (eigenvalue ratio {ratio:e}); drop or merge collinear sets."
+        "MLM: the feature set design is rank deficient (eigenvalue ratio {ratio:e}); drop or merge collinear sets {sets:?} (0-based)."
     )]
     LmActivityRankDeficient {
         /// Smallest over largest eigenvalue of `XᵀX` scaled to unit diagonal
         ratio: f64,
+        /// 0-based indices of the collinear sets
+        sets: Vec<usize>,
     },
 
     /// An observation holds a NaN or infinite value.

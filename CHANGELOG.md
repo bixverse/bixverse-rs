@@ -17,6 +17,8 @@ read the genes of their own slot and refuse damaged input.
   `elementwise_mul_simd`, `fused_mul_add_simd`, `EarlyStopMonitor::reset`,
   `QuantisedStore::from_row_major` and the `feature_min` / `feature_range` fields.
 - Removed `fit_extra_trees_gpu_single`. Use `fit_multi_trees_gpu`.
+- `MethodsErrors::LmActivityRankDeficient` gains `sets`, the indices of the
+  collinear sets.
 - `QuantisedStore` is built through its constructors, no longer as a struct
   literal.
 - `hals_sweep_cols` takes a `c_mat` with contiguous columns, as a `Mat` view
@@ -67,6 +69,8 @@ read the genes of their own slot and refuse damaged input.
 - NMF on sparse input is faster on the CPU, most of all with random restarts,
   which share their passes over the matrix. More restarts can be in memory at
   once (`NmfInput::runs_per_pass`). Results are unchanged.
+- ULM / MLM p-values no longer slow down after a parallel matrix product, and
+  `lm_activity` on a store needs less memory. Results are unchanged.
 
 ### Fixes
 

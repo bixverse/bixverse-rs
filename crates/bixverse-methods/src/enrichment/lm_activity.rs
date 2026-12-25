@@ -384,6 +384,19 @@ impl ObsCrossProducts {
 // Models //
 ////////////
 
+/// Clear the upper vector state of the current thread
+///
+/// faer's x86 GEMM kernels are hand-written asm that leave it dirty on the
+/// threads they ran on, and the SSE maths behind the p-values then runs much
+/// slower there, also in later calls (ULM after an MLM).
+fn clear_upper_vector_state() {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: AVX is present
+        unsafe { std::arch::x86_64::_mm256_zeroupper() }
+    }
+}
+
 /// Per-set statistics for ULM
 #[derive(Clone, Debug)]
 struct UlmModel {
@@ -545,8 +558,15 @@ impl MlmModel {
         }
 
         // a set whose weights are all zero is a zero column
-        if (1..p).any(|j| xtx[(j, j)] <= 0.0) {
-            return Err(MethodsErrors::LmActivityRankDeficient { ratio: 0.0 });
+        let zero: Vec<usize> = (1..p)
+            .filter(|&j| xtx[(j, j)] <= 0.0)
+            .map(|j| j - 1)
+            .collect();
+        if !zero.is_empty() {
+            return Err(MethodsErrors::LmActivityRankDeficient {
+                ratio: 0.0,
+                sets: zero,
+            });
         }
         let d: Vec<f64> = (0..p).map(|j| xtx[(j, j)].sqrt().recip()).collect();
         let scaled = Mat::<f64>::from_fn(p, p, |i, j| xtx[(i, j)] * d[i] * d[j]);
@@ -563,7 +583,14 @@ impl MlmModel {
             });
         let ratio = min / max;
         if ratio.is_nan() || ratio <= MLM_RANK_TOL {
-            return Err(MethodsErrors::LmActivityRankDeficient { ratio });
+            // the sets that load on the null space; row 0 is the intercept
+            let sets = (1..p)
+                .filter(|&j| {
+                    (0..p).any(|k| lambda[k] / max <= MLM_RANK_TOL && u[(j, k)].abs() > 1e-6)
+                })
+                .map(|j| j - 1)
+                .collect();
+            return Err(MethodsErrors::LmActivityRankDeficient { ratio, sets });
         }
         // (XᵀX)⁻¹ = (D U Λ⁻¹)(D U)ᵀ
         let du_inv = Mat::<f64>::from_fn(p, p, |i, j| d[i] * u[(i, j)] / lambda[j]);
@@ -606,6 +633,7 @@ impl MlmModel {
         let g = &self.g;
 
         let score_row = |o: usize, es_row: &mut [f64], mut pv_row: Option<&mut [f64]>| {
+            clear_upper_vector_state();
             let sum = cp.sum[o];
             let xty_row = &cp.xty[o * n_sets..(o + 1) * n_sets];
             let beta = |j: usize| beta_sets[(o, j)] + sum * g[(0, j)];
@@ -734,6 +762,7 @@ impl LmScorer {
             LmModel::Ulm(m) => {
                 let score_row = |o: usize, e: &mut [f64], p: Option<&mut [f64]>| {
                     let xty = &cp.xty[o * n_sets..(o + 1) * n_sets];
+                    clear_upper_vector_state();
                     m.score_obs(xty, cp.sum[o], cp.sum_sq[o], self.stat, e, p);
                 };
                 match pv.as_deref_mut() {
@@ -970,13 +999,24 @@ mod tests {
 
     #[test]
     fn test_mlm_rejects_duplicate_sets() {
-        let sets = vec![vec![0, 1, 2], vec![0, 1, 2]];
-        let net = FeatureSetWeights::new::<f64>(&sets, None, 20).unwrap();
         let params = LmActivityParams::new(LmMethod::Mlm, LmStat::TValue, false);
-        assert!(matches!(
-            LmScorer::new(&net, &params),
-            Err(MethodsErrors::LmActivityRankDeficient { .. })
-        ));
+        let bad = |sets: &[Vec<usize>], weights: Option<&[Vec<f64>]>| {
+            let net = FeatureSetWeights::new(sets, weights, 20).unwrap();
+            match LmScorer::new(&net, &params) {
+                Err(MethodsErrors::LmActivityRankDeficient { sets, .. }) => sets,
+                _ => panic!("expected a rank deficient design"),
+            }
+        };
+        let dup = vec![0, 1, 2];
+        assert_eq!(bad(&[dup.clone(), dup.clone()], None), [0, 1]);
+        // an unrelated set is not listed
+        let other = vec![5, 6, 7];
+        assert_eq!(
+            bad(&[dup.clone(), other.clone(), dup.clone()], None),
+            [0, 2]
+        );
+        // all weights zero
+        assert_eq!(bad(&[dup, other], Some(&[vec![1.0; 3], vec![0.0; 3]])), [1]);
     }
 
     #[test]

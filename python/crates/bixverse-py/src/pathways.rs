@@ -16,6 +16,7 @@
 use bixverse_methods::enrichment::lm_activity::{
     FeatureSetWeights, LmActivityParams, LmActivityRes, lm_activity as lm_activity_dense,
 };
+use bixverse_methods::errors::MethodsErrors;
 use bixverse_methods::methods::cis_target::{cistarget_gene_sets, parse_rcc_type};
 use bixverse_sc::prelude::{KnnParams, ScErrors};
 use bixverse_sc::sc_analysis::dge_pathway_scores::{
@@ -48,7 +49,7 @@ use py_common::convert::CSlice;
 use py_common::convert::{
     f64_array, flat_array, from_py, index_vec, knn_pair, mat_f64, mat_view, mc_counts, u32_array,
 };
-use py_common::error::BvErr;
+use py_common::error::{BixverseError, BvErr};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -280,6 +281,27 @@ fn lm_dict<'py, T: Copy + Into<f64>>(
         None => out.set_item("p_values", py.None())?,
     }
     Ok(out)
+}
+
+/// The Python exception for a ULM / MLM error
+///
+/// ### Params
+///
+/// * `e` - The error.
+///
+/// ### Returns
+///
+/// For a rank deficient design a `BixverseError` with the arguments
+/// `(message, set indices)`, so the caller can name the sources; anything else
+/// maps as usual.
+fn lm_err(e: ScErrors) -> PyErr {
+    match e {
+        ScErrors::Methods(MethodsErrors::LmActivityRankDeficient { ref sets, .. }) => {
+            let sets = sets.clone();
+            BixverseError::new_err((e.to_string(), sets))
+        }
+        other => BvErr::from(other).into(),
+    }
 }
 
 /// HotSpot autocorrelations as a dict
@@ -999,7 +1021,7 @@ pub fn lm_activity<'py>(
     let cells = index_vec(&cells_to_keep)?;
     let res = py
         .detach(|| calculate_lm_activity(&reader, &net, &cells, Some(params), verbose))
-        .map_err(BvErr::from)?;
+        .map_err(lm_err)?;
     lm_dict(py, res)
 }
 
@@ -1041,7 +1063,7 @@ pub fn mc_lm_activity<'py>(
     let all: Vec<usize> = (0..shape.0).collect();
     let res = py
         .detach(|| calculate_lm_activity(&counts.cells(), &net, &all, Some(params), verbose))
-        .map_err(BvErr::from)?;
+        .map_err(lm_err)?;
     lm_dict(py, res)
 }
 
@@ -1071,7 +1093,7 @@ pub fn lm_activity_mat<'py>(
     // the crate takes features x observations
     let res = py
         .detach(|| lm_activity_dense(mat.transpose(), &net, Some(params)))
-        .map_err(|e| BvErr::from(ScErrors::from(e)))?;
+        .map_err(|e| lm_err(e.into()))?;
     lm_dict(py, res)
 }
 

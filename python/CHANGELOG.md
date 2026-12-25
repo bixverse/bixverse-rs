@@ -39,6 +39,9 @@ from `raw.X` returns all raw genes.
 - Integer columns of `obs` and `var` beyond 32 bits are kept as 64-bit integers.
   They were null before. A column with values beyond 64 bits is skipped.
 - The `bv.nmf` fits are faster. Results do not change.
+- `bv.pathways.lm_activity` is faster and needs less memory. Results do not
+  change. It warns when no gene id matches or a `mor` column is ignored, and MLM
+  names the collinear sources.
 - `bv.pathways.scenic_grn` is faster for all three learners, and so is the GPU
   wheel's for random forests and ExtraTrees.
 - `ScenicGradientBoostingDefaults` with `n_features_split=0` tries a tenth of

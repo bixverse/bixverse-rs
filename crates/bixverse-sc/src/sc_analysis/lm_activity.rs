@@ -12,8 +12,9 @@ use bixverse_methods::enrichment::lm_activity::{
 };
 
 /// Cells per batch. Bounds the f64 cross products and scores held at once to
-/// a few `LM_ACTIVITY_CHUNK * n_sets` buffers. Not tuned.
-const LM_ACTIVITY_CHUNK: usize = 50_000;
+/// a few `LM_ACTIVITY_CHUNK * n_sets` buffers. Larger chunks only raise peak
+/// memory.
+const LM_ACTIVITY_CHUNK: usize = 10_000;
 
 /// ULM or MLM activity scores across a set of cells
 ///

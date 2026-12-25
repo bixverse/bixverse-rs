@@ -182,8 +182,16 @@ def test_bh_adjust_matches_the_sorted_definition():
         running = min(running, p[order[i]] * n / (i + 1))
         naive[order[i]] = running
     np.testing.assert_allclose(bh_adjust(p), naive, rtol=0, atol=0)
-    m = rng.uniform(size=(4, 6))
-    np.testing.assert_allclose(lm_padj_per_obs(m)[2], bh_adjust(m[2]))
+    # ties, one source and no rows; more rows than one block
+    for m in (
+        rng.integers(0, 4, size=(5000, 6)) / 3,
+        rng.uniform(size=(4, 1)),
+        np.empty((0, 6)),
+    ):
+        out = lm_padj_per_obs(m)
+        assert out.shape == m.shape
+        for row, adj in zip(m, out, strict=True):
+            np.testing.assert_array_equal(adj, bh_adjust(row))
 
 
 def test_generate_null_perm_gs_matches_sizes_and_balance():
@@ -206,6 +214,40 @@ def test_generate_null_perm_gs_clusters_many_signatures():
     assert set(clusters.tolist()) == {0, 1, 2, 3}
 
 
+def test_prep_lm_network_warns_about_mor():
+    net = pl.DataFrame({"source": ["a", "a"], "target": ["x", "y"], "mor": [-1, 1]})
+    with pytest.warns(UserWarning, match="`mor` is ignored"):
+        res = pathways.prep_lm_network(net, ["x", "y"], 2)
+    assert res is not None
+    assert res["a"][1].tolist() == [1.0, 1.0]
+
+
+def test_prep_lm_network_says_when_no_target_matches():
+    net = pl.DataFrame({"source": ["a", "a"], "target": ["x", "y"]})
+    with pytest.warns(UserWarning, match="No target matches") as caught:
+        assert pathways.prep_lm_network(net, ["ENSG1", "ENSG2"], 2) is None
+    assert len(caught) == 1
+    msg = str(caught[0].message)
+    assert "'x'" in msg and "'ENSG1'" in msg and "gene_id" in msg
+
+
+def test_lm_mlm_names_collinear_sources(sc, mc):
+    a, b = GS["type_1"][:6], GS["type_2"][:6]
+    net = pl.DataFrame(
+        {"source": ["s1"] * 6 + ["s2"] * 6 + ["s3"] * 6, "target": a + b + a}
+    )
+    for obj in (sc, mc):
+        with pytest.raises(bv.BixverseError, match=r": s1, s3[.]"):
+            pathways.lm_activity(obj, net, lm_params=LmActivityParams(method="mlm"))
+    with pytest.raises(bv.BixverseError, match=r": s1, s3[.]"):
+        pathways.lm_activity_matrix(
+            np.arange(18) ** 2.0,
+            a + b + [f"other_{i}" for i in range(6)],
+            net,
+            lm_params=LmActivityParams(method="mlm"),
+        )
+
+
 def test_prep_lm_network_drops_and_warns():
     net = pl.DataFrame(
         {
@@ -219,6 +261,18 @@ def test_prep_lm_network_drops_and_warns():
     assert list(res) == ["a", "b"]
     assert res["a"][0].tolist() == [0, 1]
     assert res["a"][1].tolist() == [1.0, 1.0]
+    mixed = pl.DataFrame(
+        {
+            "source": ["b", "a", "b", "a"],
+            "target": ["z", "y", "x", "x"],
+            "weight": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    res = pathways.prep_lm_network(mixed, ["x", "y", "z"], 2)
+    assert res is not None
+    assert list(res) == ["a", "b"]
+    assert [v.tolist() for v in res["a"]] == [[1, 0], [2.0, 4.0]]
+    assert [v.tolist() for v in res["b"]] == [[2, 0], [1.0, 3.0]]
     with pytest.warns(UserWarning, match="tmin"):
         assert (
             pathways.prep_lm_network(net.unique(maintain_order=True), ["x", "y"], 5)

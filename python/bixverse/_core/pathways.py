@@ -24,7 +24,8 @@ from __future__ import annotations
 import dataclasses
 import logging
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import numpy as np
@@ -323,9 +324,20 @@ def bh_adjust(p: np.ndarray) -> np.ndarray:
 @beartype
 def lm_padj_per_obs(p_values: np.ndarray) -> np.ndarray:
     """Benjamini-Hochberg per row across the sources, decoupler's scheme."""
-    return (
-        np.vstack([bh_adjust(row) for row in p_values]) if p_values.size else p_values
-    )
+    if not p_values.size:
+        return p_values
+    n = p_values.shape[1]
+    scale = np.arange(n, 0, -1)
+    out = np.empty(p_values.shape, dtype=np.float64)
+    # blocks of rows keep the temporaries small
+    for i in range(0, len(p_values), 4096):
+        block = p_values[i : i + 4096]
+        # an unstable sort is enough: tied p-values get the same adjusted value
+        order = np.argsort(-block, axis=1)
+        adj = np.take_along_axis(block, order, axis=1) * n / scale
+        adj = np.minimum(1.0, np.minimum.accumulate(adj, axis=1))
+        np.put_along_axis(out[i : i + 4096], order, adj, axis=1)
+    return out
 
 
 #################
@@ -963,7 +975,8 @@ def prep_lm_network(
 
     Targets outside `features` are dropped, then sources with fewer than
     `tmin` targets; duplicated source-target pairs keep the first with a
-    warning. A missing `weight` column means weight 1.
+    warning. A missing `weight` column means weight 1; a `mor` column is not
+    read, rename it to `weight` to use it.
 
     Args:
         net: `source`, `target` and optionally `weight`.
@@ -983,6 +996,12 @@ def prep_lm_network(
     if net.height == 0 or not {"source", "target"} <= set(net.columns):
         raise ValueError("net needs rows and the columns 'source' and 'target'.")
     if "weight" not in net.columns:
+        if "mor" in net.columns:
+            warnings.warn(
+                "`mor` is ignored and every edge gets weight 1. Rename it to "
+                "`weight` to use it.",
+                stacklevel=3,
+            )
         net = net.with_columns(weight=pl.lit(1.0))
     net = net.select(
         pl.col("source").cast(pl.String),
@@ -1001,27 +1020,53 @@ def prep_lm_network(
         )
         net = net.filter(~dups)
     pos = {g: i for i, g in enumerate(features)}
+    if pos and not net["target"].is_in(list(pos)).any():
+        warnings.warn(
+            f"No target matches a gene id, e.g. target {net['target'][0]!r} and gene "
+            f"id {next(iter(pos))!r}. Targets must use the same ids as the data "
+            "(`gene_id` for a store, Ensembl ids in 10x stores). Returning None.",
+            stacklevel=3,
+        )
+        return None
     net = net.with_columns(
         idx=pl.col("target").replace_strict(pos, default=None, return_dtype=pl.Int64)
     ).drop_nulls("idx")
-    counts = net.group_by("source").len()
-    keep = counts.filter(pl.col("len") >= tmin)["source"]
-    net = net.filter(pl.col("source").is_in(keep.implode()))
-    if net.height == 0:
+    sets = (
+        net.drop_nulls("source")
+        .group_by("source")
+        .agg("idx", "weight")  # keeps the row order within a source
+        .filter(pl.col("idx").list.len() >= tmin)
+        .sort("source")
+    )
+    if sets.height == 0:
         warnings.warn(
             f"No source has at least tmin = {tmin} targets in the data. Returning "
             "None.",
             stacklevel=3,
         )
         return None
-    out = {}
-    for src in sorted(net["source"].unique().to_list()):
-        sub = net.filter(pl.col("source") == src)
-        out[src] = (
-            sub["idx"].to_numpy().astype(np.uint32),
-            np.ascontiguousarray(sub["weight"].to_numpy(), dtype=np.float64),
+    return {
+        src: (
+            idx.to_numpy().astype(np.uint32),
+            np.ascontiguousarray(weight.to_numpy(), dtype=np.float64),
         )
-    return out
+        for src, idx, weight in zip(*sets, strict=True)
+    }
+
+
+@contextmanager
+def _lm_named_errors(names: list[str]) -> Generator[None]:
+    """Name the sources of a rank deficient MLM design, Rust only has indices."""
+    try:
+        yield
+    except _bixverse.BixverseError as e:
+        if len(e.args) != 2:  # only a rank deficient design carries the indices
+            raise
+        raise _bixverse.BixverseError(
+            "MLM: these sources are collinear with each other or the intercept, or "
+            f"have only zero weights: {', '.join(names[i] for i in e.args[1])}. Drop "
+            "or merge them."
+        ) from None
 
 
 @beartype
@@ -1038,6 +1083,12 @@ def lm_activity(
     weights of each source's targets (ULM: one model per source, MLM: all
     sources jointly); the t value (or the slope) is the activity.
 
+    The p-values and FDR treat genes as independent: use them to rank sources,
+    not as evidence that a condition changed them. Correlated targets make the
+    p-values too small, more so for large regulons. Filtering genes can leave two
+    regulons with identical targets, and MLM then stops with an error that names
+    them.
+
     Args:
         sc: The experiment, a subset or meta cells.
         net: `source`, `target` and optionally `weight`, see
@@ -1051,12 +1102,18 @@ def lm_activity(
         `None` with a warning if no source keeps `tmin` targets. Sources
         come in sorted order.
 
+    Raises:
+        BixverseError: With MLM, if sources are collinear.
+
     References:
         Badia-i-Mompel, et al., Bioinform. Adv., 2022.
 
     Examples:
         >>> res = bv.pathways.lm_activity(sc, net)
         >>> sc.add_obs(bv.pathways.get_data(res))
+
+        With `p_values=True` the scores are in `res.es`, so pass that to
+        `get_data`.
     """
     check_rna_counts(sc, "lm_activity", refuse=False)
     params = lm_params or LmActivityParams()
@@ -1064,17 +1121,18 @@ def lm_activity(
     if gs is None:
         return None
     sets = list(gs.values())
-    if isinstance(sc, MetaCells):
-        res = _bixverse.mc_lm_activity(*mc_args(sc), sets, to_rust(params), verbose)
-    else:
-        res = _bixverse.lm_activity(
-            str(sc.cells_path),
-            sets,
-            np.asarray(sc.cells_to_keep, dtype=np.uint32),
-            to_rust(params),
-            verbose,
-        )
     names = list(gs)
+    with _lm_named_errors(names):
+        if isinstance(sc, MetaCells):
+            res = _bixverse.mc_lm_activity(*mc_args(sc), sets, to_rust(params), verbose)
+        else:
+            res = _bixverse.lm_activity(
+                str(sc.cells_path),
+                sets,
+                np.asarray(sc.cells_to_keep, dtype=np.uint32),
+                to_rust(params),
+                verbose,
+            )
     es = _matrix_res(sc, res["es"], names)
     if res["p_values"] is None:
         return es
@@ -1098,7 +1156,8 @@ def lm_activity_matrix(
 
     For pseudobulk profiles or signed DE statistics (NEBULA's `z`, a t value)
     that do not live in a store. Each row of `mat` is fitted on its own, as
-    `lm_activity` does per cell.
+    `lm_activity` does per cell. The p-values treat genes as independent: use
+    them to rank sources, not as evidence that a condition changed them.
 
     Args:
         mat: `(n_obs, n_features)`, or a vector for a single observation.
@@ -1119,6 +1178,7 @@ def lm_activity_matrix(
 
     Raises:
         ValueError: If the shapes do not match or a feature is duplicated.
+        BixverseError: With MLM, if sources are collinear.
 
     Examples:
         >>> de = bv.de.nebula(sc, "sample_id", "~ condition").results
@@ -1153,9 +1213,10 @@ def lm_activity_matrix(
     gs = prep_lm_network(net, features, params.tmin)
     if gs is None:
         return None
-    res = _bixverse.lm_activity_mat(
-        np.ascontiguousarray(mat), list(gs.values()), to_rust(params)
-    )
+    with _lm_named_errors(list(gs)):
+        res = _bixverse.lm_activity_mat(
+            np.ascontiguousarray(mat), list(gs.values()), to_rust(params)
+        )
     out = {
         "obs": np.repeat(obs, len(gs)),
         "source": list(gs) * len(obs),

@@ -676,8 +676,35 @@ plt.show()
 # of a TF's targets and take the t-value as the activity. Activated targets up
 # and repressed ones down gives a positive score. Normally you would use a
 # curated network like
-# [CollecTRI](https://academic.oup.com/nar/article/52/D1/D1029/7386439) here;
-# the inferred links do for the demo and keep the vignette offline.
+# [CollecTRI](https://doi.org/10.1093/nar/gkad841) here; the inferred links do
+# for the demo and keep the vignette offline.
+#
+# To run CollecTRI instead, download it from its Zenodo record and rename the
+# targets from symbols to the gene ids of the store (10x h5 stores call the symbol
+# column `gene_name`, not `gene_symbol`):
+#
+# ```python
+# collectri = (
+#     pl.read_csv(
+#         "https://zenodo.org/records/8192729/files/CollecTRI_regulons.csv?download=1"
+#     )
+#     .drop_nulls()  # edges without a PMID
+#     .select("source", "target", "weight")
+# )
+# var = sc.var(cols=["gene_id", "gene_symbol"]).unique(
+#     "gene_symbol", keep="first", maintain_order=True
+# )
+# net = collectri.join(var, left_on="target", right_on="gene_symbol").with_columns(
+#     target="gene_id"
+# )
+# res = bv.pathways.lm_activity(sc, net)
+# ```
+#
+# About half the edges have no reported direction and count as activating by
+# default. Report the network version with your results (here Zenodo record
+# 8192729, v2.0). The record is CC BY 4.0, but CollecTRI merges resources with
+# their own terms: some are share-alike and some may be academic use only, so check
+# them before commercial use.
 
 # %%
 lm_net = tf_gene_df.filter(pl.col("cor_sign") != 0).select(
