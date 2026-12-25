@@ -41,6 +41,7 @@ from bixverse._core.atac_exp import (
 )
 from bixverse._core.ingest import _staging
 from bixverse._core.integrate import _labels
+from bixverse._core.io import load_existing
 from bixverse._core.multimodal import SingleCellsMultiModal
 from bixverse._core.single_cells import CELLS_BIN, GENES_BIN, SingleCells
 from bixverse._core.state import ScCache
@@ -865,42 +866,47 @@ def gene_activity(
     r = _bixverse.atac_gene_activity_regions(
         Path(gtf), upstream, downstream, max_width, list(biotypes)
     )
-    res = _count_store(
-        Path(fragments),
-        out,
-        _fragment_barcodes(sc.cell_ids(), barcode_map),
-        list(r["chrom"]),
-        np.asarray(r["start"]),
-        np.asarray(r["end"]),
-        "fragment",
-        "gene_activity",
-        target_size,
-        max_mem_gb,
-        verbose,
-    )
-    # Unversioned, as Cell Ranger keys the RNA, so RNA and gene activity share
-    # gene_id. `_PAR_Y` survives and keeps the chrY copies apart.
-    gene_id = pl.Series(list(r["gene_id"]), dtype=pl.String).str.replace(r"\.\d+", "")
-    if gene_id.is_duplicated().any():
-        raise ValueError("Gene IDs collide once their versions are stripped.")
-    var = pl.DataFrame(
-        {
-            "gene_id": gene_id,
-            "gene_name": pl.Series(list(r["name"]), dtype=pl.String),
-            "chrom": pl.Series(list(r["chrom"]), dtype=pl.String),
-            "start": pl.Series(np.asarray(r["start"], dtype=np.int64)),
-            "end": pl.Series(np.asarray(r["end"], dtype=np.int64)),
-            "no_cells_exp": pl.Series(_bixverse.gene_nnz(genes).astype(np.int32)),
-        }
-    )
-    obs = obs.sort("cell_idx").drop("cell_idx")
-    obs = obs.with_columns(
-        lib_size=pl.Series(np.asarray(res["lib_size"], dtype=np.float64)),
-        nnz=pl.Series(np.asarray(res["nnz"], dtype=np.float64)),
-    )
-    with db.connect(db.db_path(out)) as con:
-        db.populate_from_frame(con, "obs", obs)
-        db.populate_from_frame(con, "var", var)
+    with _staging(out, overwrite=overwrite) as stage:
+        res = _count_store(
+            Path(fragments),
+            stage,
+            _fragment_barcodes(sc.cell_ids(), barcode_map),
+            list(r["chrom"]),
+            np.asarray(r["start"]),
+            np.asarray(r["end"]),
+            "fragment",
+            "gene_activity",
+            target_size,
+            max_mem_gb,
+            verbose,
+        )
+        # Unversioned, as Cell Ranger keys the RNA, so RNA and gene activity share
+        # gene_id. `_PAR_Y` survives and keeps the chrY copies apart.
+        gene_id = pl.Series(list(r["gene_id"]), dtype=pl.String).str.replace(
+            r"\.\d+", ""
+        )
+        if gene_id.is_duplicated().any():
+            raise ValueError("Gene IDs collide once their versions are stripped.")
+        var = pl.DataFrame(
+            {
+                "gene_id": gene_id,
+                "gene_name": pl.Series(list(r["name"]), dtype=pl.String),
+                "chrom": pl.Series(list(r["chrom"]), dtype=pl.String),
+                "start": pl.Series(np.asarray(r["start"], dtype=np.int64)),
+                "end": pl.Series(np.asarray(r["end"], dtype=np.int64)),
+                "no_cells_exp": pl.Series(
+                    _bixverse.gene_nnz(stage / GENES_BIN).astype(np.int32)
+                ),
+            }
+        )
+        obs = obs.sort("cell_idx").drop("cell_idx")
+        obs = obs.with_columns(
+            lib_size=pl.Series(np.asarray(res["lib_size"], dtype=np.float64)),
+            nnz=pl.Series(np.asarray(res["nnz"], dtype=np.float64)),
+        )
+        with db.connect(db.db_path(stage)) as con:
+            db.populate_from_frame(con, "obs", obs)
+            db.populate_from_frame(con, "var", var)
     return SingleCells(out)
 
 
@@ -938,8 +944,7 @@ def get_gene_activity(
         )
     if directory is None:
         sync_gene_activity_filter(x)
-        return SingleCells(out)
-    ga = SingleCells(out)
+    ga = load_existing(out)  # with anything saved on it, so save() still works
     ga.set_cells_to_keep(x.cells_to_keep)
     return ga
 

@@ -410,6 +410,7 @@ fn verify_conversion(old: &str, new: &str) -> Result<(), ScDataErrors> {
             return differ("raw counts");
         }
     } else {
+        b.verify_chunks()?;
         if a.read_gene_nnz(&all)? != b.read_gene_nnz(&all)? {
             return differ("non-zeros per gene");
         }

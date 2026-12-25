@@ -76,7 +76,8 @@ logcounts(sce) <- counts(sce)
 reducedDim(sce, "PCA") <- matrix(0, N_CELLS, 2)
 
 # Neighbourhood 1 holds every cell, neighbourhood 2 the inner cells.
-inner_cell <- (seq_len(N_CELLS) - 1L) %% CELLS_PER_SAMPLE < CELLS_PER_SAMPLE - 1L
+inner_cell <- (seq_len(N_CELLS) - 1L) %% CELLS_PER_SAMPLE <
+  CELLS_PER_SAMPLE - 1L
 nhoods_x <- Matrix(
   cbind(rep(1, N_CELLS), as.numeric(inner_cell)),
   sparse = TRUE,
@@ -102,9 +103,16 @@ f_stat <- function(hood) {
   cells <- which(nhoods_x[, hood] == 1)
   samples <- coldata$sample[cells]
   pseudo <- t(rowsum(t(counts[, cells]), samples))
-  group <- factor(as.integer(as.integer(sub("s", "", colnames(pseudo))) >= SAMPLES / 2))
+  group <- factor(as.integer(
+    as.integer(sub("s", "", colnames(pseudo))) >= SAMPLES / 2
+  ))
   y <- DGEList(pseudo, samples = data.frame(group = group))
-  keep <- filterByExpr(y, group = colnames(pseudo), min.count = 3, min.total.count = 5)
+  keep <- filterByExpr(
+    y,
+    group = colnames(pseudo),
+    min.count = 3,
+    min.total.count = 5
+  )
   y <- suppressMessages(calcNormFactors(y[keep, ]))
   design <- model.matrix(~group, data = y$samples)
   y <- estimateDisp(y, design)
@@ -113,9 +121,16 @@ f_stat <- function(hood) {
   tab[order(rownames(tab)), ]
 }
 
-cat("// miloDE ", as.character(packageVersion("miloDE")),
-    " (MarioniLab/miloDE@8e3c91f), edgeR ", as.character(packageVersion("edgeR")),
-    ", ", R.version.string, "\n", sep = "")
+cat(
+  "// miloDE ",
+  as.character(packageVersion("miloDE")),
+  " (MarioniLab/miloDE@8e3c91f), edgeR ",
+  as.character(packageVersion("edgeR")),
+  ", ",
+  R.version.string,
+  "\n",
+  sep = ""
+)
 cat("let expected: [[[f64; 5]; 4]; 2] = [\n")
 for (hood in 1:2) {
   stat <- de[de$Nhood == hood & !is.na(de$pval), ]
@@ -128,10 +143,18 @@ for (hood in 1:2) {
   cat("    [\n")
   for (i in seq_len(nrow(stat))) {
     row <- c(
-      stat$logFC[i], chain$F[i], stat$pval[i],
-      stat$pval_corrected_across_genes[i], stat$pval_corrected_across_nhoods[i]
+      stat$logFC[i],
+      chain$F[i],
+      stat$pval[i],
+      stat$pval_corrected_across_genes[i],
+      stat$pval_corrected_across_nhoods[i]
     )
-    cat("        [", paste(sprintf("%.15g", row), collapse = ", "), "],\n", sep = "")
+    cat(
+      "        [",
+      paste(sprintf("%.15g", row), collapse = ", "),
+      "],\n",
+      sep = ""
+    )
   }
   cat("    ],\n")
 }

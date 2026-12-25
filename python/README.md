@@ -81,7 +81,7 @@ lines but not what Rust prints.
 | `bv.metacells` | SEACells, SuperCells, hdWGCNA-style and MetaCells2 meta cells |
 | `bv.traj`, `bv.trees` | Palantir, PAGA, gene trends, scSLIDE sample trajectories; Bonsai cell trees |
 | `bv.cnv` | copy number inference from expression (numbat's expression path) |
-| `bv.pathways`, `bv.nmf` | module scores, AUCell, UCell, kNN score smoothing, VISION, Hotspot, SCENIC, decoupler-style activities; consensus NMF |
+| `bv.pathways`, `bv.nmf` | module scores, AUCell, UCell, kNN score smoothing, VISION, Hotspot, SCENIC, decoupler-style activities; consensus NMF with gene scores, usage tests and meta-programmes |
 | `bv.mm` | ADT counts, DSB and CLR, WNN |
 | `bv.atac` | ATAC peaks or tiles from 10x h5 or fragments, fragment QC, AMULET, peak calling, TF-IDF, LSI, rLSI, gene activity |
 | `bv.lr`, `bv.dialogue` | CellPhoneDB, NicheNet-style ligand-receptor; DIALOGUE |

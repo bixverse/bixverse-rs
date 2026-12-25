@@ -2926,8 +2926,8 @@ impl SingleCellReading for ParallelSparseReader {
 
     /// Read the NNZ for specific genes
     ///
-    /// Overrides the default, which parses whole chunks. Reads directly from
-    /// the chunk header bytes (offset 16-23) instead.
+    /// Overrides the default, which parses whole chunks. A v4 or v5 file only
+    /// has its chunk headers read, so the chunk checksums are not checked here.
     ///
     /// ### Params
     ///
@@ -2948,8 +2948,15 @@ impl SingleCellReading for ParallelSparseReader {
             return indices
                 .iter()
                 .map(|&original_index| {
-                    let (chunk, _) = self.locate_chunk(original_index)?;
-                    Ok(V4Header::parse(chunk)?.nnz)
+                    let c = self.chunk_index_of(original_index)?;
+                    let header = V4Header::parse(self.chunk_bytes(c)?.0)?;
+                    if header.nnz > self.dims.total_cells || header.original_index != original_index
+                    {
+                        return Err(ScDataErrors::V4ChunkCorrupt(format!(
+                            "chunk {c} header does not match the store"
+                        )));
+                    }
+                    Ok(header.nnz)
                 })
                 .collect();
         }

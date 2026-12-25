@@ -252,7 +252,7 @@ class SingleCellsMultiModal(SingleCells):
     @property
     def atac_dir(self) -> Path:
         """Where the ATAC store lies."""
-        return self.dir / ATAC_DIR
+        return self._live_dir() / ATAC_DIR
 
     @beartype
     def set_cells_to_keep(self, cells: Selection) -> None:

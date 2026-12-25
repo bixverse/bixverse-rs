@@ -78,7 +78,7 @@ pub struct LinkageStep<T> {
 ///
 /// The index into the condensed vector.
 #[inline]
-fn condensed_index(n: usize, i: usize, j: usize) -> usize {
+pub fn condensed_index(n: usize, i: usize, j: usize) -> usize {
     let (a, b) = if i < j { (i, j) } else { (j, i) };
     n * a - a * (a + 1) / 2 + (b - a - 1)
 }

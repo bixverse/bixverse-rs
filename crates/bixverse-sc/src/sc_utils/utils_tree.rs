@@ -22,10 +22,6 @@ use crate::prelude::*;
 /// layout is `data[feature_idx * n_samples + sample_idx]`, giving
 /// cache-friendly access when iterating samples within a single
 /// feature column -- the hot path for histogram construction.
-///
-/// Per-feature `feature_min` and `feature_range` are stored for
-/// optional reconstruction of original values but are not required
-/// by the tree-building machinery.
 pub struct QuantisedStore {
     /// Flat quantised data in column-major order.
     pub data: Vec<u8>,
@@ -33,10 +29,6 @@ pub struct QuantisedStore {
     pub n_samples: usize,
     /// Number of features (columns).
     pub n_features: usize,
-    /// Per-feature minimum value prior to quantisation.
-    pub feature_min: Vec<f32>,
-    /// Per-feature range (`max - min`) prior to quantisation.
-    pub feature_range: Vec<f32>,
     /// Non-zero cells of every feature, built on first use.
     non_zero: OnceLock<NonZeroBins>,
 }
@@ -74,8 +66,6 @@ impl QuantisedStore {
     ) -> Result<Self, ScErrors> {
         let n_features = mat.indptr.len() - 1;
         let mut data = vec![0u8; n_features * n_samples];
-        let mut mins = Vec::with_capacity(n_features);
-        let mut ranges = Vec::with_capacity(n_features);
         let vals = mat.data_2.as_ref().ok_or(CoreErrors::Data2NotAvailable)?;
 
         for j in 0..n_features {
@@ -95,8 +85,6 @@ impl QuantisedStore {
                 }
             }
             let range = max_v - min_v;
-            mins.push(min_v);
-            ranges.push(range);
 
             let offset = j * n_samples;
             if range > 1e-10 {
@@ -113,8 +101,6 @@ impl QuantisedStore {
             data,
             n_samples,
             n_features,
-            feature_min: mins,
-            feature_range: ranges,
             non_zero: OnceLock::new(),
         })
     }
@@ -141,8 +127,6 @@ impl QuantisedStore {
         assert!(!columns.is_empty(), "need at least one feature");
         let n_samples = columns[0].len();
         let mut data = vec![0u8; n_features * n_samples];
-        let mut mins = Vec::with_capacity(n_features);
-        let mut ranges = Vec::with_capacity(n_features);
 
         for (j, col) in columns.iter().enumerate() {
             assert_eq!(col.len(), n_samples);
@@ -157,8 +141,6 @@ impl QuantisedStore {
                 }
             }
             let range = max_v - min_v;
-            mins.push(min_v);
-            ranges.push(range);
 
             let offset = j * n_samples;
             if range > 1e-10 {
@@ -173,34 +155,8 @@ impl QuantisedStore {
             data,
             n_samples,
             n_features,
-            feature_min: mins,
-            feature_range: ranges,
             non_zero: OnceLock::new(),
         }
-    }
-
-    /// Build from a flat row-major `f32` slice.
-    ///
-    /// Transposes internally to column-major layout, then quantises
-    /// each column independently.
-    ///
-    /// ### Params
-    ///
-    /// * `flat` - Row-major data of length `n_samples * n_features`.
-    /// * `n_samples` - Number of rows (samples).
-    /// * `n_features` - Number of columns (features).
-    ///
-    /// ### Returns
-    ///
-    /// A fully populated `QuantisedStore`.
-    pub fn from_row_major(flat: &[f32], n_samples: usize, n_features: usize) -> Self {
-        let mut columns: Vec<Vec<f32>> = vec![Vec::with_capacity(n_samples); n_features];
-        for i in 0..n_samples {
-            for j in 0..n_features {
-                columns[j].push(flat[i * n_features + j]);
-            }
-        }
-        Self::from_columns(&columns)
     }
 
     /// Build from a dense `faer::MatRef<f32>`.
@@ -218,8 +174,6 @@ impl QuantisedStore {
         let n_samples = features.nrows();
         let n_features = features.ncols();
         let mut data = vec![0u8; n_features * n_samples];
-        let mut mins = Vec::with_capacity(n_features);
-        let mut ranges = Vec::with_capacity(n_features);
 
         for j in 0..n_features {
             let mut min_v = f32::MAX;
@@ -234,8 +188,6 @@ impl QuantisedStore {
                 }
             }
             let range = max_v - min_v;
-            mins.push(min_v);
-            ranges.push(range);
 
             let offset = j * n_samples;
             if range > 1e-10 {
@@ -251,8 +203,6 @@ impl QuantisedStore {
             data,
             n_samples,
             n_features,
-            feature_min: mins,
-            feature_range: ranges,
             non_zero: OnceLock::new(),
         }
     }
@@ -270,16 +220,13 @@ impl QuantisedStore {
     ///
     /// ### Returns
     ///
-    /// A `QuantisedStore` with zeroed `feature_min` and `feature_range`
-    /// (reconstruction metadata is unavailable for pre-quantised data).
+    /// The `QuantisedStore` over `data`.
     pub fn from_raw(data: Vec<u8>, n_samples: usize, n_features: usize) -> Self {
         assert_eq!(data.len(), n_samples * n_features);
         Self {
             data,
             n_samples,
             n_features,
-            feature_min: vec![0.0; n_features],
-            feature_range: vec![0.0; n_features],
             non_zero: OnceLock::new(),
         }
     }
@@ -646,12 +593,13 @@ impl EarlyStopMonitor {
     ///
     /// ### Params
     ///
-    /// * `window` - Number of recent rounds to average.
+    /// * `window` - Number of recent rounds to average, at least 1.
     ///
     /// ### Returns
     ///
     /// An empty `EarlyStopMonitor`.
     pub fn new(window: usize) -> Self {
+        let window = window.max(1);
         Self {
             ring: Vec::with_capacity(window),
             window,
@@ -680,11 +628,6 @@ impl EarlyStopMonitor {
         } else {
             false
         }
-    }
-
-    /// Reset the monitor, clearing all recorded values.
-    pub fn reset(&mut self) {
-        self.ring.clear();
     }
 }
 

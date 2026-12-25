@@ -62,8 +62,8 @@ where
 /// Output rows accumulated per tile in [`csr_sparse_matmul_dense`]
 const MATMUL_DENSE_ROW_BLOCK: usize = 256;
 
-/// Rows of a [`RowBlock`] are padded to a multiple of this, the lanes of a 128 bit
-/// `f32` vector
+/// Rows of a [`RowBlock`] are padded to a multiple of this, the lanes of a 128
+/// bit `f32` vector
 const ROW_LANES: usize = 4;
 
 /// Longest row of a [`RowBlock`] that [`accumulate_rows`] sums in one pass
@@ -223,8 +223,12 @@ where
     Ok(())
 }
 
-/// Zeroed row-major buffer for [`accumulate_rows`]: rows padded to whole vectors
-/// and the first one on a cache line.
+//////////////////////
+// Row accumulation //
+//////////////////////
+
+/// Zeroed row-major buffer for [`accumulate_rows`]: rows padded to whole
+/// vectors and the first one on a cache line.
 ///
 /// Not `Clone`: a copy of the buffer would land on another address and lose the
 /// alignment.
@@ -372,9 +376,10 @@ where
 /// ### Params
 ///
 /// * `level` - SIMD level to run on, at most what the CPU supports
-///
-/// The rest as for [`accumulate_rows`]. The width is `W`, or a multiple of it if
-/// `LONG`.
+/// * `indices` - Row of `rows` of each entry
+/// * `values` - Value of each entry
+/// * `rows` - Dense block, rows `W` wide, or a multiple of it if `LONG`
+/// * `out` - Sums, one per lane including the padding, overwritten
 fn accumulate_pieces<const W: usize, const LONG: bool, S, F>(
     level: SimdLevel,
     indices: &[u32],
@@ -405,9 +410,10 @@ fn accumulate_pieces<const W: usize, const LONG: bool, S, F>(
 ///
 /// `out[l] = sum over p of values[p] * rows[indices[p]][l]`, added in entry
 /// order, so the bits are those of the plain loop. Every pass over the entries
-/// has a width known at compile time, because an accumulator of fixed size stays
-/// in registers where one of run time length does not. No fused multiply-add,
-/// which would change the rounding, so the bits do not depend on the CPU.
+/// has a width known at compile time, because an accumulator of fixed size
+/// stays in registers where one of run time length does not. No fused
+/// multiply-add, which would change the rounding, so the bits do not depend on
+/// the CPU.
 ///
 /// ### Params
 ///
@@ -2553,11 +2559,12 @@ mod tests {
     use crate::core::math::vector_helpers::rank_vector;
     use faer::Mat;
 
-    /// [`accumulate_rows`] gives the bits of the plain loop for every row width,
-    /// on the instruction set picked at run time and on the portable one that a
-    /// CPU without AVX2 gets.
+    /// [`accumulate_rows`] gives the bits of the plain loop for every row
+    /// width, on the instruction set picked at run time and on the portable one
+    /// that a CPU without AVX2 gets.
     #[test]
     fn test_accumulate_rows_bits_do_not_depend_on_the_cpu() {
+        /// Compare both entry points with the plain loop at `n_cols` columns.
         fn check<F: BixverseFloat + std::fmt::Debug>(n_cols: usize) {
             let n_rows = 37;
             let val =
@@ -2598,7 +2605,8 @@ mod tests {
         }
     }
 
-    /// The zero counts and the dense-to-CSR conversion agree on what is structurally zero.
+    /// The zero counts and the dense-to-CSR conversion agree on what is
+    /// structurally zero.
     #[test]
     fn test_from_dense_and_count_zeroes() {
         let mat: Mat<f64> = Mat::from_fn(3, 2, |i, j| if i == j { (i + 1) as f64 } else { 0.0 });

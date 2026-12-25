@@ -8,7 +8,9 @@
 //! the Python side flips them, as R's constructors do. A meta cell matrix
 //! crosses as its CSR parts.
 
-use bixverse_methods::methods::nmf_programs::{MetaProgramParams, match_programs, meta_programs};
+use bixverse_methods::methods::nmf_programmes::{
+    MetaProgrammeParams, match_programmes, meta_programmes,
+};
 use bixverse_methods::methods::nmf_usage_test::{UsageTestParams, usage_test};
 use bixverse_sc::prelude::{CompressedSparseData2, ScErrors};
 use bixverse_sc::sc_analysis::nmf_sc::{
@@ -16,7 +18,7 @@ use bixverse_sc::sc_analysis::nmf_sc::{
     nmf_multiple_run_sc, nmf_multiple_run_sparse, nmf_single_run_sc, nmf_single_run_sparse,
 };
 use bixverse_sc::sc_analysis::nmf_scores::{
-    ProgramScores, SpectraScoreParams, refit_usage_tpm, spectra_score,
+    ProgrammeScores, SpectraScoreParams, refit_usage_tpm, spectra_score,
 };
 use bixverse_sc_data::store::reader::{ParallelSparseReader, SingleCellReading};
 use faer::{Mat, MatRef};
@@ -25,7 +27,7 @@ use py_common::convert::{csr_from_parts, index_vec, mat_f64, mat_view, mc_counts
 use py_common::error::BvErr;
 use py_common::results::{
     consensus_params, hals_opts, nmf_consensus_dict, nmf_multi_dict, nmf_single_dict,
-    nmf_sweep_dict, program_scores_dict,
+    nmf_sweep_dict, programme_scores_dict,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -576,7 +578,7 @@ fn scores_and_refit<G: SingleCellReading, C: SingleCellReading>(
     hvg_indices: &[usize],
     params: SpectraScoreParams,
     refit: bool,
-) -> Result<(ProgramScores, Option<Mat<f64>>), ScErrors> {
+) -> Result<(ProgrammeScores, Option<Mat<f64>>), ScErrors> {
     let scores = spectra_score(gene_reader, cell_reader, cell_indices, usage, Some(params))?;
     let refitted = refit
         .then(|| refit_usage_tpm(gene_reader, cell_reader, cell_indices, hvg_indices, &scores))
@@ -599,7 +601,7 @@ fn scores_and_refit<G: SingleCellReading, C: SingleCellReading>(
 ///
 /// ### Returns
 ///
-/// See [program_scores_dict].
+/// See [programme_scores_dict].
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 pub fn spectra_score_sc<'py>(
@@ -631,7 +633,7 @@ pub fn spectra_score_sc<'py>(
             )
         })
         .map_err(BvErr::from)?;
-    program_scores_dict(py, scores, refitted)
+    programme_scores_dict(py, scores, refitted)
 }
 
 /// Gene scores and TPM spectra of NMF programmes over meta cells
@@ -652,7 +654,7 @@ pub fn spectra_score_sc<'py>(
 ///
 /// ### Returns
 ///
-/// See [program_scores_dict].
+/// See [programme_scores_dict].
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 pub fn spectra_score_mc<'py>(
@@ -686,7 +688,7 @@ pub fn spectra_score_mc<'py>(
             )
         })
         .map_err(BvErr::from)?;
-    program_scores_dict(py, scores, refitted)
+    programme_scores_dict(py, scores, refitted)
 }
 
 //////////////////////////
@@ -756,14 +758,14 @@ pub fn nmf_usage_test<'py>(
 /// Dict with `similarity` `(k_a, k_b)` and `pairs`, a list of 0-based columns
 /// `(a, b)`.
 #[pyfunction]
-pub fn nmf_match_programs<'py>(
+pub fn nmf_match_programmes<'py>(
     py: Python<'py>,
     a: PyReadonlyArray2<'py, f64>,
     b: PyReadonlyArray2<'py, f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (a, b) = (mat_view(&a)?, mat_view(&b)?);
     let res = py
-        .detach(|| match_programs(a, b))
+        .detach(|| match_programmes(a, b))
         .map_err(|e| BvErr::from(ScErrors::from(e)))?;
 
     let out = PyDict::new(py);
@@ -790,7 +792,7 @@ pub fn nmf_match_programs<'py>(
 /// without one), and `genes`, the gene positions of every meta-programme.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-pub fn nmf_meta_programs<'py>(
+pub fn nmf_meta_programmes<'py>(
     py: Python<'py>,
     scores: Vec<PyReadonlyArray2<'py, f64>>,
     n_top_genes: usize,
@@ -801,7 +803,7 @@ pub fn nmf_meta_programs<'py>(
     min_group_size: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let views = scores.iter().map(mat_view).collect::<PyResult<Vec<_>>>()?;
-    let params = MetaProgramParams::new(
+    let params = MetaProgrammeParams::new(
         n_top_genes,
         intra_min,
         intra_max,
@@ -810,7 +812,7 @@ pub fn nmf_meta_programs<'py>(
         min_group_size,
     );
     let res = py
-        .detach(|| meta_programs(&views, Some(params)))
+        .detach(|| meta_programmes(&views, Some(params)))
         .map_err(|e| BvErr::from(ScErrors::from(e)))?;
 
     let out = PyDict::new(py);

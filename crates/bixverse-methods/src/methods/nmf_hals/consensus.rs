@@ -60,13 +60,13 @@ const DEGENERATE_NORM_TOLERANCE: f64 = 1e-12;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConsensusTarget {
     /// Rows of the per-run H matrices stacked vertically, L2-normalised. These
-    /// are the programs over features (the spectra), and what cNMF clusters. H
-    /// rows carry the magnitudes out of [`super::nmf_hals`], so normalisation
+    /// are the programmes over features (the spectra), and what cNMF clusters.
+    /// H rows carry the magnitudes out of [`super::nmf_hals`], so normalisation
     /// is required rather than cosmetic.
     #[default]
     HRows,
     /// Columns of `w_all`. Already unit L2 by construction, but these are
-    /// sample-side activity patterns rather than the interpretable programs.
+    /// sample-side activity patterns rather than the interpretable programmes.
     /// The clustering then runs in sample space, which is cheap for bulk and
     /// expensive on the single-cell path, where that is the cell count.
     WColumns,
@@ -233,7 +233,7 @@ impl ConsensusParamsSpec {
 /// Resolve the local neighbourhood size for the density filter.
 ///
 /// Defaults to `LOCAL_NEIGHBOURHOOD_FRACTION * n_runs` rounded up, which keeps
-/// the neighbourhood proportional to how many chances a real program had to
+/// the neighbourhood proportional to how many chances a real programme had to
 /// reappear across restarts, and `Some(0)` is taken to mean the same as `None`.
 /// Clamped to at least one and to at most `n_components - 1`, since a point cannot
 /// be its own neighbour; a pool of one therefore still reports one, which the

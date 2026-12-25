@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 H5adColumn = tuple[str, str, object]
 
 INT32_MAX: int = 2**31 - 1
+# Largest magnitude below which every integer is exact as a float64.
+FLOAT64_EXACT_MAX: int = 2**53
 
 
 ###########
@@ -118,11 +120,19 @@ def h5ad_columns(frame: pl.DataFrame, *, factorise: bool) -> list[H5adColumn]:
             else:
                 out.append((name, "bool", s.to_numpy()))
         elif dtype.is_integer():
-            fits = s.null_count() == 0 and bool(
-                s.is_between(-INT32_MAX, INT32_MAX).all()
+            # python ints: polars cannot compare an unsigned column with a negative
+            largest = max(
+                (abs(v) for v in (s.min(), s.max()) if isinstance(v, int)), default=0
             )
+            fits = s.null_count() == 0 and largest <= INT32_MAX
+            exact = largest <= FLOAT64_EXACT_MAX
             if fits:
                 out.append((name, "int", s.cast(pl.Int32).to_numpy()))
+            elif not exact:
+                # the writer has no int64 column, and a float would round these
+                out.append(
+                    (name, "string", s.cast(pl.String).fill_null("NA").to_list())
+                )
             else:
                 out.append(
                     (name, "float", s.cast(pl.Float64).fill_null(np.nan).to_numpy())

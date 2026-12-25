@@ -68,10 +68,10 @@ Worked through in [Gene set analysis and GRN inference on PBMCs](../vignettes/ba
       members:
         - usage_test
         - UsageTestResult
-        - match_programs
-        - ProgramMatchResult
-        - meta_programs
-        - MetaProgramsResult
+        - match_programmes
+        - ProgrammeMatchResult
+        - meta_programmes
+        - MetaProgrammesResult
 
 ## Reading results
 

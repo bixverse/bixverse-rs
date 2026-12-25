@@ -319,10 +319,10 @@ Ligand-receptor analysis, two ways: CellPhoneDB on the expression in your
 Non-negative matrix factorisation of the counts into gene programmes.
 
 - `ConsensusNmfResult`: Consensus HALS NMF.
-- `MetaProgramsResult`: Gene programmes that recur across samples.
+- `MetaProgrammesResult`: Gene programmes that recur across samples.
 - `NmfKSweepResult`: A consensus NMF k sweep.
 - `NmfResult`: A single HALS NMF run.
-- `ProgramMatchResult`: The programmes of two fits matched to each other.
+- `ProgrammeMatchResult`: The programmes of two fits matched to each other.
 - `SpectraScoreResult`: Gene scores and TPM spectra of the programmes of one NMF fit.
 - `StabilisedNmfResult`: Randomly initialised HALS NMF restarts.
 - `UsageTestResult`: Programme usage compared between two groups of samples.
@@ -335,8 +335,8 @@ Non-negative matrix factorisation of the counts into gene programmes.
 - `get_stability`: The consensus diagnostics.
 - `get_top_genes`: The top scoring genes of every programme, best first.
 - `get_w`: The gene loadings: `gene_id` and one column per
-- `match_programs`: Match the programmes of two NMF fits by their gene scores.
-- `meta_programs`: Build meta-programmes, the gene programmes that recur across samples.
+- `match_programmes`: Match the programmes of two NMF fits by their gene scores.
+- `meta_programmes`: Build meta-programmes, the gene programmes that recur across samples.
 - `nmf`: One HALS NMF run.
 - `nmf_k_sweep`: Consensus NMF over a range of k.
 - `spectra_score`: Score every gene against the programmes of an NMF fit, as cNMF does.

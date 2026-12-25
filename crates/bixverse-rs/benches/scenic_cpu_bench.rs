@@ -77,6 +77,15 @@ struct Data {
 }
 
 /// Comma-separated environment variable, or the default.
+///
+/// ### Params
+///
+/// * `name` - The variable
+/// * `default` - Its value when unset
+///
+/// ### Returns
+///
+/// The non-empty entries.
 fn env_list(name: &str, default: &str) -> Vec<String> {
     std::env::var(name)
         .unwrap_or_else(|_| default.to_string())
@@ -87,6 +96,14 @@ fn env_list(name: &str, default: &str) -> Vec<String> {
 }
 
 /// Gamma-Poisson TFs with log-normal means, targets driven by a few of them.
+///
+/// ### Params
+///
+/// * `n_cells` - Number of cells
+///
+/// ### Returns
+///
+/// The counts and the true drivers of every target.
 fn simulate(n_cells: usize) -> Data {
     let mut rng = SmallRng::seed_from_u64(7);
     let means = LogNormal::new(-1.6f64, 1.1).unwrap();
@@ -140,6 +157,16 @@ fn simulate(n_cells: usize) -> Data {
 }
 
 /// The first `n_cells` cells of a cells x genes mtx.
+///
+/// ### Params
+///
+/// * `path` - The mtx file
+/// * `n_tfs` - Leading genes treated as TFs
+/// * `n_cells` - Cells to keep, at most those in the file
+///
+/// ### Returns
+///
+/// The counts, without known drivers.
 fn load(path: &str, n_tfs: usize, n_cells: usize) -> Data {
     let csr = read_mtx_csr::<_, u32>(path, true).expect("mtx");
     let n_cells = n_cells.min(csr.shape.0);
@@ -156,6 +183,10 @@ fn load(path: &str, n_tfs: usize, n_cells: usize) -> Data {
 }
 
 /// The learners to run, by label.
+///
+/// ### Returns
+///
+/// Label and learner of every row.
 fn learners() -> Vec<(&'static str, RegressionLearner)> {
     let gbm = |n_features_split| {
         RegressionLearner::GradientBoosting(GradientBoostingConfig {
@@ -173,6 +204,15 @@ fn learners() -> Vec<(&'static str, RegressionLearner)> {
 }
 
 /// Share of the known regulators among each target's top TFs.
+///
+/// ### Params
+///
+/// * `rows` - Importances per target, one value per TF
+/// * `drivers` - True regulators per target, empty if unknown
+///
+/// ### Returns
+///
+/// The share to three decimals, or `-` without known drivers.
 fn recovery(rows: &[Vec<f32>], drivers: &[Vec<usize>]) -> String {
     if drivers.is_empty() {
         return "-".to_string();
@@ -190,6 +230,13 @@ fn recovery(rows: &[Vec<f32>], drivers: &[Vec<usize>]) -> String {
 }
 
 /// Print one row and write the importances if asked to.
+///
+/// ### Params
+///
+/// * `label` - Row label, also the dump file name
+/// * `secs` - Wall time
+/// * `rows` - Importances per target
+/// * `drivers` - True regulators per target, empty if unknown
 fn report(label: &str, secs: f64, rows: &[Vec<f32>], drivers: &[Vec<usize>]) {
     println!(
         "{label:<28} {secs:>9.3} s   recovery {}",
@@ -206,6 +253,13 @@ fn report(label: &str, secs: f64, rows: &[Vec<f32>], drivers: &[Vec<usize>]) {
 }
 
 /// Kernel and end-to-end rows for one matrix.
+///
+/// ### Params
+///
+/// * `data` - The matrix
+/// * `only` - Substrings of the rows to run, empty for all
+/// * `reps` - Repeats of a kernel row, the best one counts
+/// * `seed` - Random seed
 fn run(data: &Data, only: &[String], reps: usize, seed: usize) {
     let n_cells = data.indptr.len() - 1;
     let n_tfs = data.n_tfs;
@@ -282,6 +336,7 @@ fn run(data: &Data, only: &[String], reps: usize, seed: usize) {
     }
 }
 
+/// Run every selected row for every cell count; settings are env vars.
 fn main() {
     let only = env_list("SCENIC_CPU_ONLY", "");
     let number = |name: &str, default: usize| {

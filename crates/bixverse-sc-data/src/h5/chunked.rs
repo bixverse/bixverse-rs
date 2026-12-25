@@ -189,6 +189,21 @@ impl H5Elem for i64 {
     }
 }
 
+impl H5Elem for u64 {
+    #[inline]
+    fn from_i64(v: i64) -> Self {
+        v.max(0) as u64
+    }
+    #[inline]
+    fn from_u64(v: u64) -> Self {
+        v
+    }
+    #[inline]
+    fn from_f64(v: f64) -> Self {
+        v as u64
+    }
+}
+
 impl H5Elem for i32 {
     #[inline]
     fn from_i64(v: i64) -> Self {

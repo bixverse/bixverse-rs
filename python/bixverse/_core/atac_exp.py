@@ -229,7 +229,7 @@ class SingleCellsAtac(SingleCells):
     @property
     def atac_dir(self) -> Path:
         """Where the ATAC store lies: the experiment directory itself."""
-        return self.dir
+        return self._live_dir()
 
     @property
     def atac_cache(self) -> ScCache:

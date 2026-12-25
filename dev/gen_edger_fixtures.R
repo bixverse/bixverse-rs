@@ -109,7 +109,11 @@ emit("limma-voom `P.Value`.", "VOOM_P", vtt$P.Value)
 emit("limma-voom `adj.P.Val`.", "VOOM_ADJ_P", vtt$adj.P.Val)
 emit("limma-voom `B`.", "VOOM_B", vtt$B)
 
-emit("limma-trend `logFC` for the group coefficient.", "TREND_LOG_FC", ttt$logFC)
+emit(
+  "limma-trend `logFC` for the group coefficient.",
+  "TREND_LOG_FC",
+  ttt$logFC
+)
 emit("limma-trend `AveExpr`.", "TREND_AVE_EXPR", ttt$AveExpr)
 emit("limma-trend moderated `t`.", "TREND_T", ttt$t)
 emit("limma-trend `P.Value`.", "TREND_P", ttt$P.Value)

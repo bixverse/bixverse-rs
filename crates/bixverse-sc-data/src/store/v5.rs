@@ -1710,6 +1710,7 @@ mod tests {
         assert!(!verify_store(&s[2]).unwrap(), "v4 has no checksums");
     }
 
+    /// A flipped bit in a chunk makes every read path of both files error.
     #[test]
     fn test_reading_a_corrupt_chunk_errors() {
         let (_dir, s) = scratch(2);

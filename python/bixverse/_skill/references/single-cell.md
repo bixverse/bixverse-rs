@@ -119,8 +119,9 @@ and `get_h5ad_dimensions`.
   at least 99 % of cells.
 - The `RawSlot` literal is not exported. Pass the string, e.g. `"raw.X"`.
 - `load_h5ad_norm(directory, h5_path, obs_lib_size_col, target_size)` rebuilds
-  counts assuming `X = log1p(x / lib_size * target_size)`. It cannot invert
-  any other transform.
+  counts assuming `X = log1p(x / lib_size * target_size)`. With size
+  factors in the column pass `target_size=1`. It cannot invert any other
+  transform.
 - `stream_h5ad()` is `load_h5ad(h5ad_streaming=True)`, already the default of
   `load_h5ad()`. It has no `cell_id_col` argument.
 - `read_h5ad_metadata(path)` returns `obs`, `var` (polars, snake_cased, index

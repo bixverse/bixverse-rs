@@ -460,14 +460,23 @@ def test_spectra_score_refuses_to_refit_on_an_ambiguous_gene(tmp_path):
     ids = data.var["gene_id"].to_list()
     var = data.var.with_columns(pl.Series("gene_id", [ids[1], *ids[1:]]))
     sc = bv.io.load_csr(tmp_path / "sc", data.counts, data.obs, var, qc=QC)
-    # both copies fitted, then one of them
-    for genes in (ids[1:4] + ids[1:2], ids[1:4]):
-        res = bvnmf.nmf(sc, 2, gene_ids=genes, nmf_hals_params=HALS)
+    copies = np.flatnonzero(sc.gene_ids() == ids[1])
+    assert copies.size == 2
+    # both copies fitted, then one of them; such genes only come in as HVGs
+    for genes in ([*copies, 5, 6], [copies[0], 5, 6]):
+        sc.map.hvg = np.asarray(genes, dtype=np.uint32)
+        res = bvnmf.nmf(sc, 2, nmf_hals_params=HALS)
         with pytest.raises(ValueError, match="share their id"):
             bvnmf.spectra_score(sc, res)
         assert bvnmf.spectra_score(sc, res, refit_usage=False).usage is None
     res = bvnmf.nmf(sc, 2, gene_ids=ids[2:6], nmf_hals_params=HALS)
     assert bvnmf.spectra_score(sc, res).usage is not None
+
+
+def test_top_genes_leave_out_a_programme_no_cell_uses():
+    scored = _scored(GENES, [GENES[:3], []])
+    scored = replace(scored, top_genes=np.array([[0, 1], [0, 1]]))
+    assert bvnmf.get_top_genes(scored)["component"].to_list() == ["comp_01"] * 2
 
 
 def _scored(genes, tops):
@@ -497,7 +506,7 @@ GENES = [f"g{i:02d}" for i in range(60)]
 SET_A, SET_B = GENES[:10], GENES[20:30]
 
 
-def test_match_programs_on_shared_genes():
+def test_match_programmes_on_shared_genes():
     rng = np.random.default_rng(3)
     a = _scored(GENES, [SET_A, SET_B])
     a = replace(a, score=a.score + rng.uniform(0, 1, a.score.shape))
@@ -508,7 +517,7 @@ def test_match_programs_on_shared_genes():
         score=a.score[:55][order][:, ::-1],
         gene_ids=tuple(GENES[i] for i in order),
     )
-    out = bvnmf.match_programs(a, b)
+    out = bvnmf.match_programmes(a, b)
     assert out.n_shared_genes == 55
     assert out.pairs.columns == ["component_a", "component_b", "similarity"]
     assert out.pairs["component_a"].to_list() == ["comp_01", "comp_02"]
@@ -518,10 +527,10 @@ def test_match_programs_on_shared_genes():
     np.testing.assert_allclose(out.similarity, ref, atol=1e-12)
     other = _scored([f"x{i}" for i in range(60)], [["x1"]])
     with pytest.raises(ValueError, match="share"):
-        bvnmf.match_programs(a, other)
+        bvnmf.match_programmes(a, other)
 
 
-def test_meta_programs_across_samples():
+def test_meta_programmes_across_samples():
     params = {
         "n_top_genes": 10,
         "intra_min": 7,
@@ -536,32 +545,40 @@ def test_meta_programs_across_samples():
         "s2": [_scored(reordered, [SET_B, SET_A]), _scored(GENES, [SET_A, SET_B])],
         "s3": [_scored(GENES, [SET_A, SET_B]), _scored(GENES, [SET_B, SET_A])],
     }
-    out = bvnmf.meta_programs(results, **params)
-    assert out.genes.columns == ["meta_program", "rank", "gene_id"]
+    out = bvnmf.meta_programmes(results, **params)
+    assert out.genes.columns == ["meta_programme", "rank", "gene_id"]
     found = {
         frozenset(frame["gene_id"].to_list())
-        for _, frame in out.genes.group_by("meta_program")
+        for _, frame in out.genes.group_by("meta_programme")
     }
     assert found == {frozenset(SET_A), frozenset(SET_B)}
-    programs = out.programs
-    assert programs.columns == ["sample", "k", "component", "selected", "meta_program"]
-    assert programs.height == 12
-    assert programs["selected"].sum() == 6
-    assert programs["meta_program"].drop_nulls().n_unique() == 2
-    assert programs.filter(~programs["selected"])["meta_program"].null_count() == 6
-    assert repr(out).startswith("MetaProgramsResult(")
+    programmes = out.programmes
+    assert programmes.columns == [
+        "sample",
+        "k",
+        "component",
+        "selected",
+        "meta_programme",
+    ]
+    assert programmes.height == 12
+    assert programmes["selected"].sum() == 6
+    assert programmes["meta_programme"].drop_nulls().n_unique() == 2
+    assert (
+        programmes.filter(~programmes["selected"])["meta_programme"].null_count() == 6
+    )
+    assert repr(out).startswith("MetaProgrammesResult(")
     with pytest.raises(ValueError, match="two samples"):
-        bvnmf.meta_programs({"s1": results["s1"]}, **params)
+        bvnmf.meta_programmes({"s1": results["s1"]}, **params)
     # one fit per sample has nothing to recur in, unless intra_min is 0
     single = {name: fits[0] for name, fits in results.items()}
     with pytest.warns(UserWarning, match="0 programmes of 3 samples"):
-        assert bvnmf.meta_programs(single, **params).programs["selected"].sum() == 0
-    out = bvnmf.meta_programs(single, **{**params, "intra_min": 0})
-    assert out.programs["selected"].sum() == 6
+        assert bvnmf.meta_programmes(single, **params).programmes["selected"].sum() == 0
+    out = bvnmf.meta_programmes(single, **{**params, "intra_min": 0})
+    assert out.programmes["selected"].sum() == 6
     # three samples cannot give a seed its five links
     few = {**params, "intra_min": 0, "min_group_size": 5}
     with pytest.warns(UserWarning, match="min_group_size"):
-        assert bvnmf.meta_programs(single, **few).genes.height == 0
+        assert bvnmf.meta_programmes(single, **few).genes.height == 0
 
 
 def test_nmf_on_a_subset_keeps_the_right_cells(sc):

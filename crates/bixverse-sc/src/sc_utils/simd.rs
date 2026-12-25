@@ -402,303 +402,6 @@ pub fn center_values_simd(vals: &mut [f32], mu: &[f32], var: &[f32]) {
     }
 }
 
-/////////////////////////////////////
-// Element-wise operations (a * b) //
-/////////////////////////////////////
-
-/// SIMD element-wise multiplication (scalar)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `out`: The output array for results.
-#[inline(always)]
-fn elementwise_mul_scalar(a: &[f32], b: &[f32], out: &mut [f32]) {
-    for i in 0..a.len() {
-        out[i] = a[i] * b[i];
-    }
-}
-
-/// SIMD element-wise multiplication (128-bit)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `out`: The output array for results.
-#[inline(always)]
-fn elementwise_mul_sse(a: &[f32], b: &[f32], out: &mut [f32]) {
-    let len = a.len();
-    let chunks = len / 4;
-
-    unsafe {
-        let a_ptr = a.as_ptr();
-        let b_ptr = b.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-
-        for i in 0..chunks {
-            let offset = i * 4;
-            let va = f32x4::from(*(a_ptr.add(offset) as *const [f32; 4]));
-            let vb = f32x4::from(*(b_ptr.add(offset) as *const [f32; 4]));
-            let result = va * vb;
-            *(out_ptr.add(offset) as *mut [f32; 4]) = result.into();
-        }
-    }
-
-    for i in (chunks * 4)..len {
-        out[i] = a[i] * b[i];
-    }
-}
-
-/// SIMD element-wise multiplication (256-bit)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `out`: The output array for results.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn elementwise_mul_avx2(a: &[f32], b: &[f32], out: &mut [f32]) {
-    const W: usize = 8;
-
-    unsafe {
-        let len = a.len();
-        let chunks = len / W;
-        let a_ptr = a.as_ptr();
-        let b_ptr = b.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-
-        for i in 0..chunks {
-            let off = i * W;
-            let va = _mm256_loadu_ps(a_ptr.add(off));
-            let vb = _mm256_loadu_ps(b_ptr.add(off));
-            _mm256_storeu_ps(out_ptr.add(off), _mm256_mul_ps(va, vb));
-        }
-
-        for i in (chunks * W)..len {
-            out[i] = a[i] * b[i];
-        }
-    }
-}
-
-/// SIMD element-wise multiplication (512-bit)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `out`: The output array for results.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn elementwise_mul_avx512(a: &[f32], b: &[f32], out: &mut [f32]) {
-    const W: usize = 16;
-
-    unsafe {
-        let len = a.len();
-        let chunks = len / W;
-        let a_ptr = a.as_ptr();
-        let b_ptr = b.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-
-        for i in 0..chunks {
-            let off = i * W;
-            let va = _mm512_loadu_ps(a_ptr.add(off));
-            let vb = _mm512_loadu_ps(b_ptr.add(off));
-            _mm512_storeu_ps(out_ptr.add(off), _mm512_mul_ps(va, vb));
-        }
-
-        for i in (chunks * W)..len {
-            out[i] = a[i] * b[i];
-        }
-    }
-}
-
-/// SIMD element-wise multiplication (dispatch)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `out`: The output array for results.
-#[inline]
-pub fn elementwise_mul_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: see `fused_mul_square_sum_simd`.
-    unsafe {
-        match detect_simd_level() {
-            SimdLevel::Avx512 => elementwise_mul_avx512(a, b, out),
-            SimdLevel::Avx2 => elementwise_mul_avx2(a, b, out),
-            SimdLevel::Sse => elementwise_mul_sse(a, b, out),
-            SimdLevel::Scalar => elementwise_mul_scalar(a, b, out),
-        }
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    match detect_simd_level() {
-        SimdLevel::Sse => elementwise_mul_sse(a, b, out),
-        _ => elementwise_mul_scalar(a, b, out),
-    }
-}
-
-///////////////////////////////////
-// Fused multiply-add: a * b + c //
-///////////////////////////////////
-
-/// SIMD fused multiply-add (scalar)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `c`: The third input array to add.
-/// * `out`: The output array for results.
-#[inline(always)]
-fn fused_mul_add_scalar(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
-    for i in 0..a.len() {
-        out[i] = a[i] * b[i] + c[i];
-    }
-}
-
-/// SIMD fused multiply-add (128-bit)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `c`: The third input array to add.
-/// * `out`: The output array for results.
-#[inline(always)]
-fn fused_mul_add_sse(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
-    let len = a.len();
-    let chunks = len / 4;
-
-    unsafe {
-        let a_ptr = a.as_ptr();
-        let b_ptr = b.as_ptr();
-        let c_ptr = c.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-
-        for i in 0..chunks {
-            let offset = i * 4;
-            let va = f32x4::from(*(a_ptr.add(offset) as *const [f32; 4]));
-            let vb = f32x4::from(*(b_ptr.add(offset) as *const [f32; 4]));
-            let vc = f32x4::from(*(c_ptr.add(offset) as *const [f32; 4]));
-            let result = va * vb + vc;
-            *(out_ptr.add(offset) as *mut [f32; 4]) = result.into();
-        }
-    }
-
-    for i in (chunks * 4)..len {
-        out[i] = a[i] * b[i] + c[i];
-    }
-}
-
-/// SIMD fused multiply-add (256-bit)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `c`: The third input array to add.
-/// * `out`: The output array for results.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn fused_mul_add_avx2(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
-    const W: usize = 8;
-
-    unsafe {
-        let len = a.len();
-        let chunks = len / W;
-        let a_ptr = a.as_ptr();
-        let b_ptr = b.as_ptr();
-        let c_ptr = c.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-
-        for i in 0..chunks {
-            let off = i * W;
-            let va = _mm256_loadu_ps(a_ptr.add(off));
-            let vb = _mm256_loadu_ps(b_ptr.add(off));
-            let vc = _mm256_loadu_ps(c_ptr.add(off));
-            _mm256_storeu_ps(out_ptr.add(off), _mm256_fmadd_ps(va, vb, vc));
-        }
-
-        for i in (chunks * W)..len {
-            out[i] = a[i] * b[i] + c[i];
-        }
-    }
-}
-
-/// SIMD fused multiply-add (512-bit)
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `c`: The third input array to add.
-/// * `out`: The output array for results.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn fused_mul_add_avx512(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
-    const W: usize = 16;
-
-    unsafe {
-        let len = a.len();
-        let chunks = len / W;
-        let a_ptr = a.as_ptr();
-        let b_ptr = b.as_ptr();
-        let c_ptr = c.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-
-        for i in 0..chunks {
-            let off = i * W;
-            let va = _mm512_loadu_ps(a_ptr.add(off));
-            let vb = _mm512_loadu_ps(b_ptr.add(off));
-            let vc = _mm512_loadu_ps(c_ptr.add(off));
-            _mm512_storeu_ps(out_ptr.add(off), _mm512_fmadd_ps(va, vb, vc));
-        }
-
-        for i in (chunks * W)..len {
-            out[i] = a[i] * b[i] + c[i];
-        }
-    }
-}
-
-/// SIMD fused multiply-add (dispatch)
-///
-/// Only the 256- and 512-bit arms genuinely fuse: they use `fmadd`, which
-/// rounds once. The scalar and 128-bit arms compute `a * b` and add `c` as two
-/// operations, so they round twice and can differ from the wider arms in the
-/// last bit or so. Nothing here depends on that, but do not assume the arms
-/// are bit-identical.
-///
-/// ### Params
-///
-/// * `a`: The first input array.
-/// * `b`: The second input array.
-/// * `c`: The third input array to add.
-/// * `out`: The output array for results.
-#[inline]
-pub fn fused_mul_add_simd(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: see `fused_mul_square_sum_simd`.
-    unsafe {
-        match detect_simd_level() {
-            SimdLevel::Avx512 => fused_mul_add_avx512(a, b, c, out),
-            SimdLevel::Avx2 => fused_mul_add_avx2(a, b, c, out),
-            SimdLevel::Sse => fused_mul_add_sse(a, b, c, out),
-            SimdLevel::Scalar => fused_mul_add_scalar(a, b, c, out),
-        }
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    match detect_simd_level() {
-        SimdLevel::Sse => fused_mul_add_sse(a, b, c, out),
-        _ => fused_mul_add_scalar(a, b, c, out),
-    }
-}
-
 //////////////////
 // Split scores //
 //////////////////
@@ -748,7 +451,19 @@ fn side_deviation_body<const N: usize>(
     acc.iter().sum()
 }
 
-/// [`side_deviation_body`] compiled for AVX2
+/// [`side_deviation_body`] compiled for AVX2.
+///
+/// ### Params
+///
+/// As for [`side_deviation_body`].
+///
+/// ### Returns
+///
+/// As for [`side_deviation_body`].
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn side_deviation_avx2<const N: usize>(
@@ -760,7 +475,19 @@ unsafe fn side_deviation_avx2<const N: usize>(
     side_deviation_body(sums, row, means, n_side)
 }
 
-/// [`side_deviation_body`] compiled for AVX-512F
+/// [`side_deviation_body`] compiled for AVX-512F.
+///
+/// ### Params
+///
+/// As for [`side_deviation_body`].
+///
+/// ### Returns
+///
+/// As for [`side_deviation_body`].
+///
+/// # Safety
+///
+/// The CPU must support AVX-512F.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn side_deviation_avx512<const N: usize>(
@@ -1369,8 +1096,7 @@ unsafe fn ln_dot_avx512(counts: &[f64], p: &[f64], log_eps: f64) -> f64 {
 ///   reachable there.
 /// - The scalar arm goes through libm and is correctly rounded; the vector arms
 ///   carry a few ULP of polynomial error, and the 128-bit x86 arm a little more
-///   again because SSE2 has no FMA. The arms are not bit-identical, in the same
-///   way `fused_mul_add_simd`'s are not.
+///   again because SSE2 has no FMA. The arms are not bit-identical.
 ///
 /// ### Params
 ///
@@ -1531,7 +1257,6 @@ mod tests {
         for n in LENGTHS {
             let a: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
             let b: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
-            let c: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
             // Strictly positive, so the `sqrt` in `center_values` is defined.
             let var: Vec<f32> = (0..n).map(|_| rng.random::<f32>() + 0.5).collect();
 
@@ -1548,18 +1273,6 @@ mod tests {
             let mut got = a.clone();
             center_values_sse(&mut got, &b, &var);
             assert_eq!(got, want, "center_values sse at n {}", n);
-
-            let mut mul_want = vec![0.0f32; n];
-            elementwise_mul_scalar(&a, &b, &mut mul_want);
-            let mut mul_got = vec![0.0f32; n];
-            elementwise_mul_sse(&a, &b, &mut mul_got);
-            assert_eq!(mul_got, mul_want, "elementwise_mul sse at n {}", n);
-
-            let mut fma_want = vec![0.0f32; n];
-            fused_mul_add_scalar(&a, &b, &c, &mut fma_want);
-            let mut fma_got = vec![0.0f32; n];
-            fused_mul_add_sse(&a, &b, &c, &mut fma_got);
-            assert_eq!(fma_got, fma_want, "fused_mul_add sse at n {}", n);
 
             #[cfg(target_arch = "x86_64")]
             unsafe {
@@ -1588,33 +1301,13 @@ mod tests {
                         center_values_avx2(&mut got, &b, &var);
                     }
                     assert_eq!(got, want, "center_values at n {} (512 {:?})", n, is_512);
-
-                    let mut mul_got = vec![0.0f32; n];
-                    if is_512 {
-                        elementwise_mul_avx512(&a, &b, &mut mul_got);
-                    } else {
-                        elementwise_mul_avx2(&a, &b, &mut mul_got);
-                    }
-                    assert_eq!(mul_got, mul_want, "elementwise_mul at n {}", n);
-
-                    // The vector arms contract to a single fused multiply-add
-                    // while the scalar reference rounds twice, so this one is
-                    // approximate where the others are exact.
-                    let mut fma_got = vec![0.0f32; n];
-                    if is_512 {
-                        fused_mul_add_avx512(&a, &b, &c, &mut fma_got);
-                    } else {
-                        fused_mul_add_avx2(&a, &b, &c, &mut fma_got);
-                    }
-                    for (got, want) in fma_got.iter().zip(fma_want.iter()) {
-                        assert_relative_eq!(got, want, epsilon = 1e-6, max_relative = 1e-6);
-                    }
                 }
             }
         }
     }
 
-    /// The dispatched kernel adds the row and matches the formula target by target.
+    /// The dispatched kernel adds the row and matches the formula target by
+    /// target.
     #[test]
     fn side_deviation_matches_the_scalar_formula() {
         let mut rng = StdRng::seed_from_u64(3);
@@ -1630,9 +1323,9 @@ mod tests {
         assert_relative_eq!(got, want, max_relative = 1e-5);
     }
 
-    /// A zero variance standardises to zero rather than `NaN`, on every dispatch
-    /// arm. Upstream `hotspot/utils.py:11-14` does the same, and without it a
-    /// single zero-depth cell drops every gene from a Hotspot run.
+    /// A zero variance standardises to zero rather than `NaN`, on every
+    /// dispatch arm. Upstream `hotspot/utils.py:11-14` does the same, and
+    /// without it a single zero-depth cell drops every gene from a Hotspot run.
     #[test]
     fn center_values_maps_zero_variance_to_zero() {
         // long enough to cover the widest vector body plus a scalar tail

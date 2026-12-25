@@ -20,8 +20,10 @@ use crate::prelude::*;
 /// A decoded h5ad dataframe column (or any 1-D dataset)
 #[derive(Clone, Debug, PartialEq)]
 pub enum ColumnData {
-    /// Integers, `None` for missing or out of `i32` range
+    /// Integers that all fit R's integer type, `None` for missing
     Integer(Vec<Option<i32>>),
+    /// Integers of which at least one does not fit R's integer type
+    BigInt(Vec<Option<i64>>),
     /// Floats widened to `f64`; NaN stays NaN, `None` is NULL
     Double(Vec<Option<f64>>),
     /// Booleans
@@ -46,6 +48,7 @@ impl ColumnData {
     pub(crate) fn len(&self) -> usize {
         match self {
             ColumnData::Integer(v) => v.len(),
+            ColumnData::BigInt(v) => v.len(),
             ColumnData::Double(v) => v.len(),
             ColumnData::Boolean(v) => v.len(),
             ColumnData::String(v) => v.len(),
@@ -79,6 +82,7 @@ impl ColumnData {
         }
         match self {
             ColumnData::Integer(v) => ColumnData::Integer(pick(&v, keep)),
+            ColumnData::BigInt(v) => ColumnData::BigInt(pick(&v, keep)),
             ColumnData::Double(v) => ColumnData::Double(pick(&v, keep)),
             ColumnData::Boolean(v) => ColumnData::Boolean(pick(&v, keep)),
             ColumnData::String(v) => ColumnData::String(pick(&v, keep)),
@@ -98,6 +102,7 @@ impl ColumnData {
         let missing = |i: usize| mask.get(i).copied().flatten().unwrap_or(false);
         match self {
             ColumnData::Integer(v) => mask_vec(v, missing),
+            ColumnData::BigInt(v) => mask_vec(v, missing),
             ColumnData::Double(v) => mask_vec(v, missing),
             ColumnData::Boolean(v) => mask_vec(v, missing),
             ColumnData::String(v) => mask_vec(v, missing),
@@ -135,6 +140,7 @@ impl ColumnData {
         }
         match self {
             ColumnData::Integer(v) => Some(render(v, |x| x.to_string())),
+            ColumnData::BigInt(v) => Some(render(v, |x| x.to_string())),
             ColumnData::Double(v) => Some(render(v, |x| x.to_string())),
             ColumnData::Boolean(v) => {
                 Some(render(v, |x| if x { "TRUE" } else { "FALSE" }.to_string()))
@@ -190,8 +196,8 @@ pub(crate) fn to_r_int<T: TryInto<i32>>(x: T) -> Option<i32> {
     x.try_into().ok().filter(|&v| v != i32::MIN)
 }
 
-/// An integer column as `Integer`, or as `Double` when any value is not an R
-/// integer, so that large values are not lost
+/// An integer column as `Integer`, or as `BigInt` when any value is not an R
+/// integer
 ///
 /// ### Params
 ///
@@ -199,14 +205,17 @@ pub(crate) fn to_r_int<T: TryInto<i32>>(x: T) -> Option<i32> {
 ///
 /// ### Returns
 ///
-/// The column.
-pub(crate) fn int_column<T: Into<i128> + Copy>(v: Vec<T>) -> ColumnData {
+/// The column, or `None` when a value does not fit `i64` either: no column
+/// type holds it exactly, and a rounded identifier is worse than none.
+pub(crate) fn int_column<T: Into<i128> + Copy>(v: Vec<T>) -> Option<ColumnData> {
     let ints: Vec<Option<i32>> = v.iter().map(|&x| to_r_int(x.into())).collect();
-    if ints.contains(&None) {
-        ColumnData::Double(v.into_iter().map(|x| Some(x.into() as f64)).collect())
-    } else {
-        ColumnData::Integer(ints)
+    if !ints.contains(&None) {
+        return Some(ColumnData::Integer(ints));
     }
+    v.into_iter()
+        .map(|x| i64::try_from(x.into()).ok().map(Some))
+        .collect::<Option<_>>()
+        .map(ColumnData::BigInt)
 }
 
 /// Read a plain 1-D array
@@ -244,8 +253,8 @@ fn read_dataset(file: &AnnFile, path: &str) -> Result<Option<ColumnData>, ScData
 /// The values flattened, or `None` for an unsupported dtype.
 fn read_values(ds: &impl Deref<Target = Container>) -> Result<Option<ColumnData>, ScDataErrors> {
     let col = match ds.dtype()?.to_descriptor()? {
-        TypeDescriptor::Integer(_) => int_column(ds.read_raw::<i64>()?),
-        TypeDescriptor::Unsigned(_) => int_column(ds.read_raw::<u64>()?),
+        TypeDescriptor::Integer(_) => return Ok(int_column(ds.read_raw::<i64>()?)),
+        TypeDescriptor::Unsigned(_) => return Ok(int_column(ds.read_raw::<u64>()?)),
         TypeDescriptor::Float(_) => {
             ColumnData::Double(ds.read_raw::<f64>()?.into_iter().map(Some).collect())
         }
@@ -734,7 +743,7 @@ pub enum PlainX<'a> {
 /// ### Returns
 ///
 /// `Ok(())`, or an error for a string that is not valid UTF-8 or a missing
-/// value in a logical column.
+/// value in a logical or 64-bit integer column.
 fn write_column(g: &Group, name: &str, col: &ColumnData) -> Result<(), ScDataErrors> {
     let strings = |v: &[Option<String>]| -> Result<Vec<VarLenUnicode>, ScDataErrors> {
         v.iter()
@@ -747,6 +756,14 @@ fn write_column(g: &Group, name: &str, col: &ColumnData) -> Result<(), ScDataErr
     match col {
         ColumnData::Integer(v) => {
             let v: Vec<i32> = v.iter().map(|x| x.unwrap_or(i32::MIN)).collect();
+            g.new_dataset_builder().with_data(&v).create(name)?;
+        }
+        ColumnData::BigInt(v) => {
+            let v: Vec<i64> = v.iter().copied().collect::<Option<_>>().ok_or_else(|| {
+                ScDataErrors::InvalidArgument(format!(
+                    "{name}: missing values in a 64-bit integer column are not supported"
+                ))
+            })?;
             g.new_dataset_builder().with_data(&v).create(name)?;
         }
         ColumnData::Double(v) => {
@@ -864,6 +881,8 @@ mod tests {
     use crate::h5::scan::get_h5ad_dimensions;
     use tempfile::NamedTempFile;
 
+    /// Dataframe 0.3.0 frames with indexed column keys read back names and
+    /// values.
     #[test]
     fn test_read_frame_indexed_keys_dataframe_0_3_0() {
         let file = NamedTempFile::with_suffix(".h5ad")
@@ -894,7 +913,8 @@ mod tests {
                     .unwrap()
                     .write_scalar(&0)
                     .unwrap();
-                // unnamed index first, then a column whose name no HDF5 child could have
+                // unnamed index first, then a column whose name no HDF5 child
+                // could have
                 g.new_dataset_builder()
                     .with_data(&strings(&["", "a/b"]))
                     .create("columns")

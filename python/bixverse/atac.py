@@ -16,7 +16,7 @@ functions take `modality="atac"` and `embd_to_use="lsi"`; on a
 
 ```python
 # multiome
-mm = bv.SingleCellsMultiModal(sc.dir)
+mm = bv.io.load_existing(sc.dir, multi_modal=True)
 bv.atac.add_atac_tenx(mm, "filtered_feature_bc_matrix.h5")
 bv.atac.fragment_qc(mm, "atac_fragments.tsv.gz", "genes.gtf.gz")
 bv.atac.run_tfidf(mm)

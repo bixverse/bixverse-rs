@@ -87,6 +87,7 @@ class SingleCellsSubset(ScBase):
                 f"No cells found for group '{group}' in column '{grouping_column}'."
             )
         self.dir = sc.dir
+        self._cells_id = sc._cells_id
         self.reader = sc.reader
         self.root_modality = sc.root_modality
         self.grouping_column = grouping_column

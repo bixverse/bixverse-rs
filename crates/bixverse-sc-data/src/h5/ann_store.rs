@@ -437,10 +437,11 @@ impl AnnFile {
             zdt::uint8(),
             zdt::uint16(),
             zdt::uint32(),
-            zdt::uint64(),
         ];
-        Ok(Some(if ints.contains(dt) {
-            int_column(zread::<i64>(&arr, whole(&arr))?)
+        Ok(Some(if *dt == zdt::uint64() {
+            return Ok(int_column(zread::<u64>(&arr, whole(&arr))?));
+        } else if ints.contains(dt) {
+            return Ok(int_column(zread::<i64>(&arr, whole(&arr))?));
         } else if *dt == zdt::float32() || *dt == zdt::float64() {
             ColumnData::Double(
                 zread::<f64>(&arr, whole(&arr))?

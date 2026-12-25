@@ -1,13 +1,15 @@
-//! Weighted gene co-expression network analysis for prepared expression matrices.
+//! Weighted gene co-expression network analysis for prepared expression
+//! matrices.
 //!
-//! Follows WGCNA (Langfelder and Horvath, BMC Bioinformatics 2008) as hdWGCNA calls it: a soft-power
-//! table, an adjacency and topological overlap matrix, average linkage, the dynamic tree cut, module
-//! trimming, an iterative eigengene merge and kME. The WGCNA 1.74 and hdWGCNA 0.4.13 R packages are the
-//! reference the parity fixtures were generated with.
+//! Follows WGCNA (Langfelder and Horvath, BMC Bioinformatics 2008) as hdWGCNA
+//! calls it: a soft-power table, an adjacency and topological overlap matrix,
+//! average linkage, the dynamic tree cut, module trimming, an iterative
+//! eigengene merge and kME. The WGCNA 1.74 and hdWGCNA 0.4.13 R packages are
+//! the reference the parity fixtures were generated with.
 
 use bixverse_core::core::base::cors_similarity::{TomType, calc_tom, column_pairwise_cor};
 use bixverse_core::core::math::matrix_helpers::{
-    col_means, col_sds, mirror_lower_to_upper, scale_matrix_col,
+    col_means, mirror_lower_to_upper, scale_matrix_col,
 };
 use bixverse_core::core::math::pca_svd::dense_covariance_svd;
 use bixverse_core::core::math::vector_helpers::{mad, mean_sd_f64, median, pearson_correlation};
@@ -15,14 +17,15 @@ use bixverse_core::errors::CoreErrors;
 use bixverse_core::ml::clustering::hierarchical::{LinkageMethod, linkage};
 use bixverse_core::utils::faer_parallelism;
 use bixverse_core::utils::gemm::gram;
-use bixverse_core::utils::matrix_utils::faer_mat_to_upper_triangle;
+use bixverse_core::utils::traits::BixverseFloat;
 use bixverse_core::utils::vec_utils::{array_max, array_max_min};
 use faer::linalg::matmul::triangular::BlockStructure;
 use faer::{Accum, Mat, MatRef};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
-use super::dynamic_tree_cut::{TreeCutParams, dynamic_tree_cut_hybrid};
-use super::module_programmes::{MAX_EIGENGENE_DISSIMILARITY, kme_matrix, module_gene_sets};
+use super::dynamic_tree_cut::{MAX_DEEP_SPLIT, TreeCutParams, dynamic_tree_cut_hybrid};
+use super::module_programmes::{eigengene_linkage, kme_matrix, module_gene_sets};
 use crate::errors::MethodsErrors;
 use crate::graph::graph_structures::UnionFind;
 
@@ -30,26 +33,32 @@ use crate::graph::graph_structures::UnionFind;
 // Consts //
 ////////////
 
-/// Auto-selection never returns a power at or below this value, as in hdWGCNA's `ConstructNetwork`.
+/// Auto-selection never returns a power at or below this value, as in hdWGCNA's
+/// `ConstructNetwork`.
 const MIN_POWER: u32 = 3;
 
-/// Largest power WGCNA accepts (`blockwiseConsensusModules`: "power must be between 1 and 50").
+/// Largest power WGCNA accepts (`blockwiseConsensusModules`: "power must be
+/// between 1 and 50").
 const MAX_POWER: u32 = 50;
 
 /// Connectivity bins of WGCNA's `scaleFreeFitIndex`.
 const N_BREAKS: usize = 10;
 
-/// Fraction of the connectivity range by which `cut()` widens the outer bin edges.
+/// Fraction of the connectivity range by which `cut()` widens the outer bin
+/// edges.
 const BIN_EDGE_PAD_FRACTION: f64 = 0.001;
 
-/// Offset added to a bin frequency before the logarithm, as in `scaleFreeFitIndex`.
+/// Offset added to a bin frequency before the logarithm, as in
+/// `scaleFreeFitIndex`.
 const FREQUENCY_OFFSET: f64 = 1e-9;
 
-/// Tuning constant of the biweight midcorrelation (`u = (x - median) / (9 * MAD)`).
+/// Tuning constant of the biweight midcorrelation (`u = (x - median) / (9 *
+/// MAD)`).
 const BICOR_TUNING_CONSTANT: f64 = 9.0;
 
-/// A module is deleted when fewer than `min_module_size / MIN_CORE_SIZE_DIVISOR` genes have a kME above
-/// [`MIN_CORE_KME`] (WGCNA's `minCoreKMESize`).
+/// A module is deleted when fewer than `min_module_size /
+/// MIN_CORE_SIZE_DIVISOR` genes have a kME above [`MIN_CORE_KME`] (WGCNA's
+/// `minCoreKMESize`).
 const MIN_CORE_SIZE_DIVISOR: f64 = 3.0;
 
 /// kME a gene needs to count towards a module's core (WGCNA's `minCoreKME`).
@@ -58,8 +67,8 @@ const MIN_CORE_KME: f64 = 0.5;
 /// kME below which a gene is removed from its module (WGCNA's `minKMEtoStay`).
 const MIN_KME_TO_STAY: f64 = 0.2;
 
-/// Relative variance tolerance of WGCNA's `goodGenes`: a gene is kept when its sample variance
-/// exceeds `(GOOD_GENES_TOLERANCE * max|x|)^2`.
+/// Relative variance tolerance of WGCNA's `goodGenes`: a gene is kept when its
+/// sample variance exceeds `(GOOD_GENES_TOLERANCE * max|x|)^2`.
 const GOOD_GENES_TOLERANCE: f64 = 1e-10;
 
 /// Samples a network needs (`..minNSamples` in WGCNA).
@@ -68,11 +77,8 @@ const MIN_NETWORK_SAMPLES: usize = 4;
 /// Eligible genes a network needs (`..minNGenes` in WGCNA).
 const MIN_NETWORK_GENES: usize = 4;
 
-/// Distance given to a gene pair whose topological overlap is not finite.
-const MAX_TOM_DISSIMILARITY: f64 = 1.0;
-
 ///////////
-// Types //
+// Enums //
 ///////////
 
 /// Adjacency transformation applied to correlation values.
@@ -83,7 +89,8 @@ pub enum NetworkType {
     Signed,
     /// Raise absolute correlation to the selected power.
     Unsigned,
-    /// Raise positive correlation to the selected power and discard negative values.
+    /// Raise positive correlation to the selected power and discard negative
+    /// values.
     SignedHybrid,
 }
 
@@ -99,32 +106,17 @@ pub enum CorrelationMethod {
     Bicor,
 }
 
-/// Scale-free topology and connectivity metrics for one soft-thresholding power.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PowerFit {
-    /// Soft-thresholding power.
-    pub power: u32,
-    /// Coefficient of determination (unsigned) of log connectivity frequencies, as WGCNA reports it.
-    pub scale_free_fit_r_squared: f64,
-    /// Slope of log frequency against log connectivity.
-    pub slope: f64,
-    /// Mean node connectivity after soft-thresholding.
-    pub mean_connectivity: f64,
-    /// Median node connectivity after soft-thresholding.
-    pub median_connectivity: f64,
-    /// Maximum node connectivity after soft-thresholding.
-    pub max_connectivity: f64,
-}
-
 /// How the soft-thresholding power is chosen.
 ///
-/// `Auto` builds the power table with bicor on the whole expression matrix, whatever
-/// `network_correlation` is: hdWGCNA's `TestSoftPowers` defaults to bicor while `ConstructNetwork`
-/// defaults to Pearson, and selecting with Pearson can move the chosen power. The candidate range and
-/// the lower bound are fixed to R's.
+/// `Auto` builds the power table with bicor on the whole expression matrix,
+/// whatever `network_correlation` is: hdWGCNA's `TestSoftPowers` defaults to
+/// bicor while `ConstructNetwork` defaults to Pearson, and selecting with
+/// Pearson can move the chosen power. The candidate range and the lower bound
+/// are fixed to R's.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SoftPower {
-    /// Lowest candidate power above 3 whose scale-free fit R² reaches `scale_free_fit_cut`.
+    /// Lowest candidate power above 3 whose scale-free fit R² reaches
+    /// `scale_free_fit_cut`.
     Auto {
         /// Minimum scale-free fit R² accepted, from -1 to 1.
         scale_free_fit_cut: f64,
@@ -135,12 +127,20 @@ pub enum SoftPower {
 
 impl Default for SoftPower {
     /// Auto selection at hdWGCNA's default fit cut of 0.8.
+    ///
+    /// ### Returns
+    ///
+    /// The default rule.
     fn default() -> Self {
         Self::Auto {
             scale_free_fit_cut: 0.8,
         }
     }
 }
+
+////////////
+// Params //
+////////////
 
 /// Parameters for a single-block hdWGCNA network construction.
 #[derive(Debug, Clone, PartialEq)]
@@ -157,12 +157,18 @@ pub struct HdWgcnaParams {
     pub deep_split: u8,
     /// Absolute dissimilarity height that forces tree branches to split.
     pub detect_cut_height: f64,
-    /// Eigengene dissimilarity cutoff for merging modules, from 0 to 1 as in R's `mergeCloseModules`.
+    /// Eigengene dissimilarity cutoff for merging modules, from 0 to 1 as in
+    /// R's `mergeCloseModules`.
     pub merge_cut_height: f64,
 }
 
 impl Default for HdWgcnaParams {
-    /// hdWGCNA's `ConstructNetwork` defaults: signed network, Pearson, 50 genes per module, deep split 4.
+    /// hdWGCNA's `ConstructNetwork` defaults: signed network, Pearson, 50 genes
+    /// per module, deep split 4.
+    ///
+    /// ### Returns
+    ///
+    /// The defaults.
     fn default() -> Self {
         Self {
             soft_power: SoftPower::default(),
@@ -176,29 +182,53 @@ impl Default for HdWgcnaParams {
     }
 }
 
+/////////////
+// Results //
+/////////////
+
+/// Scale-free topology and connectivity metrics for one soft-thresholding
+/// power.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerFit {
+    /// Soft-thresholding power.
+    pub power: u32,
+    /// Coefficient of determination (unsigned) of log connectivity frequencies,
+    /// as WGCNA reports it.
+    pub scale_free_fit_r_squared: f64,
+    /// Slope of log frequency against log connectivity.
+    pub slope: f64,
+    /// Mean node connectivity after soft-thresholding.
+    pub mean_connectivity: f64,
+    /// Median node connectivity after soft-thresholding.
+    pub median_connectivity: f64,
+    /// Maximum node connectivity after soft-thresholding.
+    pub max_connectivity: f64,
+}
+
 /// Network result with labels, eigengenes and per-gene module membership.
 #[derive(Debug, Clone)]
-pub struct HdWgcnaResult {
+pub struct HdWgcnaResult<T> {
     /// Selected soft-thresholding power.
     pub selected_power: u32,
     /// Power diagnostics; empty when an explicit power was supplied.
     pub power_fits: Vec<PowerFit>,
-    /// Module ID per gene; zero denotes the grey module. Modules are numbered by their lowest gene
-    /// index, not by size as in R.
+    /// Module ID per gene; zero denotes the grey module. Modules are numbered
+    /// by their lowest gene index, not by size as in R.
     pub module_labels: Vec<usize>,
     /// First principal component per module, samples by modules.
-    pub module_eigengenes: Mat<f64>,
-    /// Pearson correlation of each gene to each module eigengene, genes by modules. Column `k` is
-    /// label `k + 1` and there is no grey column, so prepend one before passing it to
-    /// `module_programmes::reassign_modules` or `hub_genes`, which expect column 0 to be grey.
-    pub kme: Mat<f64>,
+    pub module_eigengenes: Mat<T>,
+    /// Pearson correlation of each gene to each module eigengene, genes by
+    /// modules. Column `k` is label `k + 1`, the layout
+    /// `module_programmes::reassign_modules` and `hub_genes` take.
+    pub kme: Mat<T>,
 }
 
-/////////////////
-// Power table //
-/////////////////
+/////////////
+// Helpers //
+/////////////
 
-/// Candidate powers of the auto-selection, hdWGCNA's `TestSoftPowers` default: 1 to 10, then 12 to 30 by 2.
+/// Candidate powers of the auto-selection, hdWGCNA's `TestSoftPowers` default:
+/// 1 to 10, then 12 to 30 by 2.
 ///
 /// ### Returns
 ///
@@ -207,141 +237,20 @@ fn candidate_powers() -> Vec<u32> {
     (1..=10).chain((12..=30).step_by(2)).collect()
 }
 
-/// Evaluate scale-free fit and mean connectivity at each candidate power.
-///
-/// `expr` has samples in rows and genes in columns. Adjacency diagonals are
-/// excluded from connectivity. Constant genes stay in every summary with zero connectivity.
-/// The correlation matrix is built once; each gene's connectivity at every power is then summed in
-/// parallel over genes, in gene order, so the result does not depend on the thread count.
-///
-/// ### Params
-///
-/// * `expr` - Samples x genes, finite values only
-/// * `powers` - Soft-thresholding powers to evaluate, each at least one
-/// * `network_type` - Adjacency transformation
-/// * `correlation` - Gene-pair correlation method
-///
-/// ### Returns
-///
-/// One [`PowerFit`] per requested power, in the order requested.
-pub fn test_soft_powers(
-    expr: MatRef<'_, f64>,
-    powers: &[u32],
-    network_type: NetworkType,
-    correlation: CorrelationMethod,
-) -> Result<Vec<PowerFit>, MethodsErrors> {
-    validate_expression(expr)?;
-    validate_powers(powers)?;
-
-    let correlations = correlation_matrix(expr, correlation);
-    let n_genes = expr.ncols();
-    // WGCNA's pickSoftThreshold keeps constant genes in every summary but their correlation is NA,
-    // which adds no adjacency (not the 0.5^power a zero signed correlation would give).
-    let constant: Vec<bool> = (0..n_genes)
-        .map(|gene| (1..expr.nrows()).all(|s| expr[(s, gene)] == expr[(0, gene)]))
-        .collect();
-
-    // `correlations` is symmetric, so column `i` stands in for row `i` and the reads are contiguous.
-    let connectivity_by_gene: Vec<Vec<f64>> = (0..n_genes)
-        .into_par_iter()
-        .map(|i| {
-            powers
-                .iter()
-                .map(|&power| {
-                    if constant[i] {
-                        return 0.0;
-                    }
-                    (0..n_genes)
-                        .filter(|&j| j != i && !constant[j])
-                        .fold(0.0, |sum, j| {
-                            sum + adjacency(correlations[(j, i)], power, network_type)
-                        })
-                })
-                .collect()
-        })
-        .collect();
-
-    Ok(powers
-        .iter()
-        .enumerate()
-        .map(|(index, &power)| {
-            let connectivity: Vec<f64> = connectivity_by_gene.iter().map(|k| k[index]).collect();
-            let (scale_free_fit_r_squared, slope) = scale_free_fit(&connectivity);
-            PowerFit {
-                power,
-                scale_free_fit_r_squared,
-                slope,
-                mean_connectivity: connectivity.iter().sum::<f64>() / n_genes as f64,
-                median_connectivity: median(&connectivity)
-                    .expect("at least two genes are validated"),
-                max_connectivity: array_max(&connectivity),
-            }
-        })
-        .collect())
-}
-
-/// Lowest power above `min_power` whose scale-free fit reaches `scale_free_fit_cut`.
-///
-/// hdWGCNA's rule in `ConstructNetwork`: `subset(SFT.R.sq >= cut & Power > min_power)`, then the
-/// minimum. When nothing qualifies R takes `min()` of an empty vector (`Inf`, with a warning), prints
-/// "Using soft_power = Inf" and `WGCNA::blockwiseConsensusModules` stops with "power must be between 1
-/// and 50"; this errors at the selection instead, naming the best fit reached above `min_power`.
-///
-/// ### Params
-///
-/// * `fits` - Power table from [`test_soft_powers`]
-/// * `min_power` - Powers at or below this are never selected
-/// * `scale_free_fit_cut` - Minimum scale-free fit R² accepted
-///
-/// ### Returns
-///
-/// The selected power, or an error naming the best fit reached when none qualifies.
-pub fn select_power(
-    fits: &[PowerFit],
-    min_power: u32,
-    scale_free_fit_cut: f64,
-) -> Result<u32, MethodsErrors> {
-    let eligible = || fits.iter().filter(|fit| fit.power > min_power);
-    eligible()
-        .filter(|fit| fit.scale_free_fit_r_squared >= scale_free_fit_cut)
-        .map(|fit| fit.power)
-        .min()
-        .ok_or_else(|| {
-            let best = eligible()
-                .filter(|fit| !fit.scale_free_fit_r_squared.is_nan())
-                .fold(None::<&PowerFit>, |best, fit| match best {
-                    Some(b) if b.scale_free_fit_r_squared >= fit.scale_free_fit_r_squared => best,
-                    _ => Some(fit),
-                });
-            let reached = best.map_or_else(
-                || format!("no power above {min_power} was evaluated"),
-                |b| {
-                    format!(
-                        "the best fit reached was R2 {:.3} at power {}",
-                        b.scale_free_fit_r_squared, b.power
-                    )
-                },
-            );
-            CoreErrors::InvalidArgument(format!(
-                "hdWGCNA found no power above {min_power} with a scale-free fit R2 of at least \
-                 {scale_free_fit_cut}; {reached}"
-            ))
-            .into()
-        })
-}
-
-/// The power to build with, and the power table when it was selected (empty for `Fixed`).
+/// The power to build with, and the power table when it was selected (empty for
+/// `Fixed`).
 ///
 /// ### Params
 ///
 /// * `expr` - Samples x genes
-/// * `params` - Network parameters; only `soft_power` and `network_type` are read
+/// * `params` - Network parameters; only `soft_power` and `network_type` are
+///   read
 ///
 /// ### Returns
 ///
 /// The power and its table.
-fn resolve_soft_power(
-    expr: MatRef<'_, f64>,
+fn resolve_soft_power<T: BixverseFloat>(
+    expr: MatRef<'_, T>,
     params: &HdWgcnaParams,
 ) -> Result<(u32, Vec<PowerFit>), MethodsErrors> {
     match params.soft_power {
@@ -356,7 +265,8 @@ fn resolve_soft_power(
     }
 }
 
-/// Power table by bicor on `powers`, and the lowest power above `min_power` that reaches the cut.
+/// Power table by bicor on `powers`, and the lowest power above `min_power`
+/// that reaches the cut.
 ///
 /// ### Params
 ///
@@ -369,8 +279,8 @@ fn resolve_soft_power(
 /// ### Returns
 ///
 /// The selected power and the table it was selected from.
-fn pick_power(
-    expr: MatRef<'_, f64>,
+fn pick_power<T: BixverseFloat>(
+    expr: MatRef<'_, T>,
     network_type: NetworkType,
     powers: &[u32],
     min_power: u32,
@@ -380,13 +290,14 @@ fn pick_power(
     Ok((select_power(&fits, min_power, scale_free_fit_cut)?, fits))
 }
 
-/// R-squared and slope of `log10(p + 1e-9)` on `log10(mean k)` over ten equal-width
-/// connectivity bins, matching WGCNA's `scaleFreeFitIndex`.
+/// R-squared and slope of `log10(p + 1e-9)` on `log10(mean k)` over ten
+/// equal-width connectivity bins, matching WGCNA's `scaleFreeFitIndex`.
 ///
-/// Bin edges follow R's `cut(k, 10)`: ten equal intervals over the range, closed on the
-/// right, with the outer edges widened by 0.1 % of the range. R-squared is unsigned; the slope
-/// carries the sign. WGCNA keeps every bin: an empty bin, or one whose mean is zero, sits at the
-/// histogram midpoint of the unadjusted breaks, and an empty bin has frequency zero.
+/// Bin edges follow R's `cut(k, 10)`: ten equal intervals over the range,
+/// closed on the right, with the outer edges widened by 0.1 % of the range.
+/// R-squared is unsigned; the slope carries the sign. WGCNA keeps every bin: an
+/// empty bin, or one whose mean is zero, sits at the histogram midpoint of the
+/// unadjusted breaks, and an empty bin has frequency zero.
 ///
 /// ### Params
 ///
@@ -436,7 +347,8 @@ fn scale_free_fit(connectivity: &[f64]) -> (f64, f64) {
     let Some(r) = pearson_correlation(&x, &y) else {
         return (0.0, 0.0);
     };
-    // Centred moments: `linear_regression` uses raw ones, which cancel when the bins lie close together.
+    // Centred moments: `linear_regression` uses raw ones, which cancel when the
+    // bins lie close together.
     (r * r, r * mean_sd_f64(y).1 / mean_sd_f64(x).1)
 }
 
@@ -451,20 +363,18 @@ fn scale_free_fit(connectivity: &[f64]) -> (f64, f64) {
 /// ### Returns
 ///
 /// The adjacency in `[0, 1]`.
-fn adjacency(correlation: f64, power: u32, network_type: NetworkType) -> f64 {
+#[inline]
+fn adjacency<T: BixverseFloat>(correlation: T, power: u32, network_type: NetworkType) -> T {
     let base = match network_type {
-        NetworkType::Signed => (correlation + 1.0) * 0.5,
+        NetworkType::Signed => (correlation + T::one()) * T::from_f64(0.5).unwrap(),
         NetworkType::Unsigned => correlation.abs(),
-        NetworkType::SignedHybrid => correlation.max(0.0),
+        NetworkType::SignedHybrid => correlation.max(T::zero()),
     };
-    base.powf(f64::from(power))
+    base.powi(power as i32)
 }
 
-////////////////
-// Validation //
-////////////////
-
-/// Refuses a matrix with fewer than three samples or two genes, or any non-finite value.
+/// Refuses a matrix with fewer than three samples or two genes, or any
+/// non-finite value.
 ///
 /// ### Params
 ///
@@ -473,7 +383,7 @@ fn adjacency(correlation: f64, power: u32, network_type: NetworkType) -> f64 {
 /// ### Returns
 ///
 /// `Ok(())` when the matrix can be analysed.
-fn validate_expression(expr: MatRef<'_, f64>) -> Result<(), MethodsErrors> {
+fn validate_expression<T: BixverseFloat>(expr: MatRef<'_, T>) -> Result<(), MethodsErrors> {
     if expr.nrows() < 3 || expr.ncols() < 2 {
         return Err(CoreErrors::InvalidArgument(
             "hdWGCNA needs at least three samples and two genes".to_owned(),
@@ -540,7 +450,7 @@ fn validate_params(params: &HdWgcnaParams) -> Result<(), MethodsErrors> {
         )
         .into());
     }
-    if params.deep_split > 4 {
+    if params.deep_split > MAX_DEEP_SPLIT {
         return Err(CoreErrors::InvalidArgument(
             "hdWGCNA deep_split must be between zero and four".to_owned(),
         )
@@ -561,12 +471,8 @@ fn validate_params(params: &HdWgcnaParams) -> Result<(), MethodsErrors> {
     Ok(())
 }
 
-//////////////////
-// Correlations //
-//////////////////
-
-/// Gene-gene correlation matrix with a unit diagonal, entries clamped to `[-1, 1]` and non-finite
-/// entries (a constant gene) set to zero.
+/// Gene-gene correlation matrix with a unit diagonal, entries clamped to `[-1,
+/// 1]` and non-finite entries (a constant gene) set to zero.
 ///
 /// ### Params
 ///
@@ -576,14 +482,15 @@ fn validate_params(params: &HdWgcnaParams) -> Result<(), MethodsErrors> {
 /// ### Returns
 ///
 /// The symmetric genes x genes matrix.
-fn correlation_matrix(expr: MatRef<'_, f64>, method: CorrelationMethod) -> Mat<f64> {
+fn correlation_matrix<T: BixverseFloat>(expr: MatRef<'_, T>, method: CorrelationMethod) -> Mat<T> {
     let mut result = match method {
         CorrelationMethod::Pearson => column_pairwise_cor(&expr, false),
         CorrelationMethod::Spearman => column_pairwise_cor(&expr, true),
         CorrelationMethod::Bicor => biweight_correlation_matrix(expr),
     };
 
-    // Both sources are exactly symmetric, so cleaning each entry keeps the matrix symmetric.
+    // Both sources are exactly symmetric, so cleaning each entry keeps the
+    // matrix symmetric.
     result
         .par_col_iter_mut()
         .enumerate()
@@ -591,11 +498,11 @@ fn correlation_matrix(expr: MatRef<'_, f64>, method: CorrelationMethod) -> Mat<f
             for i in 0..column.nrows() {
                 let value = column[i];
                 column[i] = if i == j {
-                    1.0
+                    T::one()
                 } else if value.is_finite() {
-                    value.clamp(-1.0, 1.0)
+                    value.clamp(-T::one(), T::one())
                 } else {
-                    0.0
+                    T::zero()
                 };
             }
         });
@@ -604,10 +511,10 @@ fn correlation_matrix(expr: MatRef<'_, f64>, method: CorrelationMethod) -> Mat<f
 
 /// Biweight vector of one gene, scaled to unit norm.
 ///
-/// A column with zero MAD has no biweight scale, so it falls back to its own mean-centred
-/// values (WGCNA's `pearsonFallback = "individual"`, confirmed against the R oracle). A constant
-/// column (all values equal) has no direction and returns zeros, so its correlation with anything is
-/// zero.
+/// A column with zero MAD has no biweight scale, so it falls back to its own
+/// mean-centred values (WGCNA's `pearsonFallback = "individual"`, confirmed
+/// against the R oracle). A constant column (all values equal) has no direction
+/// and returns zeros, so its correlation with anything is zero.
 ///
 /// ### Params
 ///
@@ -616,37 +523,43 @@ fn correlation_matrix(expr: MatRef<'_, f64>, method: CorrelationMethod) -> Mat<f
 /// ### Returns
 ///
 /// The unit-norm biweight vector, or zeros for a constant column.
-fn biweight_vector(values: &[f64]) -> Vec<f64> {
+fn biweight_vector<T: BixverseFloat>(values: &[T]) -> Vec<T> {
     let centre = median(values).expect("at least three samples are validated");
     let scale = mad(values, None).expect("at least three samples are validated");
-    let mut vector: Vec<f64> = if scale == 0.0 {
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        values.iter().map(|value| value - mean).collect()
+    let mut vector: Vec<T> = if scale == T::zero() {
+        let mean = T::from_f64(mean_sd_f64(values.iter().map(|v| v.to_f64().unwrap())).0).unwrap();
+        values.iter().map(|&value| value - mean).collect()
     } else {
+        let width = T::from_f64(BICOR_TUNING_CONSTANT).unwrap() * scale;
         values
             .iter()
-            .map(|value| {
-                let u = (value - centre) / (BICOR_TUNING_CONSTANT * scale);
-                if u.abs() < 1.0 {
-                    (value - centre) * (1.0 - u * u).powi(2)
+            .map(|&value| {
+                let u = (value - centre) / width;
+                if u.abs() < T::one() {
+                    (value - centre) * (T::one() - u * u).powi(2)
                 } else {
-                    0.0
+                    T::zero()
                 }
             })
             .collect()
     };
-    let norm = vector.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if norm > 0.0 {
+    let norm = vector
+        .iter()
+        .fold(T::zero(), |sum, &value| sum + value * value)
+        .sqrt();
+    if norm > T::zero() {
         vector.iter_mut().for_each(|value| *value /= norm);
     }
     vector
 }
 
-/// Biweight midcorrelation (`maxPOutliers = 1`, as hdWGCNA calls it) of every gene pair.
+/// Biweight midcorrelation (`maxPOutliers = 1`, as hdWGCNA calls it) of every
+/// gene pair.
 ///
-/// The unit-norm biweight vectors form the columns of one samples x genes matrix `W`, and the
-/// correlation matrix is `WᵀW`, a single symmetric GEMM instead of a scalar loop over gene pairs.
-/// Two zero-MAD columns therefore give plain Pearson, as in WGCNA.
+/// The unit-norm biweight vectors form the columns of one samples x genes
+/// matrix `W`, and the correlation matrix is `WᵀW`, a single symmetric GEMM
+/// instead of a scalar loop over gene pairs. Two zero-MAD columns therefore
+/// give plain Pearson, as in WGCNA.
 ///
 /// ### Params
 ///
@@ -654,110 +567,79 @@ fn biweight_vector(values: &[f64]) -> Vec<f64> {
 ///
 /// ### Returns
 ///
-/// The symmetric genes x genes matrix with the diagonal left as the product gives it.
-fn biweight_correlation_matrix(expr: MatRef<'_, f64>) -> Mat<f64> {
+/// The symmetric genes x genes matrix with the diagonal left as the product
+/// gives it.
+fn biweight_correlation_matrix<T: BixverseFloat>(expr: MatRef<'_, T>) -> Mat<T> {
     let n_genes = expr.ncols();
-    let columns: Vec<Vec<f64>> = (0..n_genes)
+    let columns: Vec<Vec<T>> = (0..n_genes)
         .into_par_iter()
         .map(|gene| biweight_vector(&expr.col(gene).iter().copied().collect::<Vec<_>>()))
         .collect();
     let weighted = Mat::from_fn(expr.nrows(), n_genes, |sample, gene| columns[gene][sample]);
     drop(columns);
 
-    let mut result = Mat::<f64>::zeros(n_genes, n_genes);
+    let mut result = Mat::<T>::zeros(n_genes, n_genes);
     gram(
         result.as_mut(),
         BlockStructure::TriangularLower,
         Accum::Replace,
         weighted.transpose(),
         weighted.as_ref(),
-        1.0,
+        T::one(),
         faer_parallelism(),
     );
     mirror_lower_to_upper(result.as_mut());
     result
 }
 
-/////////////////////////
-// Network construction //
-/////////////////////////
-
-/// Construct a one-block gene network and summarise its retained modules.
-///
-/// Follows hdWGCNA's call to WGCNA's single-set `blockwiseConsensusModules`: eligible genes
-/// (see [`eligible_genes`]) are clustered on TOM v1 dissimilarity with average linkage, cut
-/// with the hybrid tree cut, trimmed by kME (`minCoreKME = 0.5`, `minCoreKMESize =
-/// min_module_size / 3`, `minKMEtoStay = 0.2`), then merged by eigengene dissimilarity.
-/// Ineligible and trimmed genes receive label zero and, if ineligible, a zero kME row.
-///
-/// WGCNA's consensus kME reassignment (`reassignThresholdPS`) is not ported: at every
-/// threshold up to 1, including hdWGCNA's default `1e-4`, it cannot move a gene (a candidate scores
-/// higher in another module, so its log-p difference is at least 0 and never below
-/// `log(threshold)`). The trimming kME is
-/// Pearson for every `network_correlation`, which matches WGCNA only for `corType = "pearson"`,
-/// hdWGCNA's default.
+/// Indices of genes WGCNA's `goodGenes` would keep for complete data: sample
+/// variance above `(1e-10 * max|x|)^2`.
 ///
 /// ### Params
 ///
-/// * `expr` - Samples x genes, finite values only
-/// * `params` - Network parameters
+/// * `expr` - Samples x genes
 ///
 /// ### Returns
 ///
-/// Labels, eigengenes and kME for every gene, with the power table when the power was selected.
-pub fn construct_network(
-    expr: MatRef<'_, f64>,
-    params: &HdWgcnaParams,
-) -> Result<HdWgcnaResult, MethodsErrors> {
-    validate_expression(expr)?;
-    validate_params(params)?;
-
-    let kept = eligible_genes(expr);
-    if expr.nrows() < MIN_NETWORK_SAMPLES || kept.len() < MIN_NETWORK_GENES {
-        return Err(CoreErrors::InvalidArgument(
-            "hdWGCNA needs at least four samples and four genes with non-constant expression"
-                .to_owned(),
-        )
-        .into());
-    }
-    // The power is chosen on the whole matrix, as hdWGCNA's TestSoftPowers sees datExpr before
-    // WGCNA drops constant genes.
-    let (selected_power, power_fits) = resolve_soft_power(expr, params)?;
-    let params = &HdWgcnaParams {
-        soft_power: SoftPower::Fixed(selected_power),
-        ..params.clone()
-    };
-    let mut result = if kept.len() == expr.ncols() {
-        build_network(expr, params)?
-    } else {
-        build_filtered_network(expr, &kept, params)?
-    };
-    result.power_fits = power_fits;
-    Ok(result)
+/// The eligible gene indices in increasing order.
+fn eligible_genes<T: BixverseFloat>(expr: MatRef<'_, T>) -> Vec<usize> {
+    let tolerance = GOOD_GENES_TOLERANCE * expr.norm_max().to_f64().unwrap();
+    (0..expr.ncols())
+        .into_par_iter()
+        .filter(|&gene| {
+            let values: Vec<f64> = expr.col(gene).iter().map(|v| v.to_f64().unwrap()).collect();
+            let (_, sd) = mean_sd_f64(values);
+            sd * sd > tolerance * tolerance
+        })
+        .collect()
 }
 
-/// Builds the network on the eligible genes and expands labels and kME back to every gene.
+/// Builds the network on the eligible genes and expands labels and kME back to
+/// every gene.
 ///
 /// ### Params
 ///
 /// * `expr` - Samples x all genes
 /// * `kept` - Indices of the eligible genes
-/// * `params` - Network parameters with a fixed power
+/// * `params` - Network parameters
+/// * `selected_power` - Soft-thresholding power to build with
 ///
 /// ### Returns
 ///
-/// The result over all genes; ineligible genes have label zero and a zero kME row.
-fn build_filtered_network(
-    expr: MatRef<'_, f64>,
+/// The result over all genes; ineligible genes have label zero and a zero kME
+/// row.
+fn build_filtered_network<T: BixverseFloat + std::iter::Sum>(
+    expr: MatRef<'_, T>,
     kept: &[usize],
     params: &HdWgcnaParams,
-) -> Result<HdWgcnaResult, MethodsErrors> {
+    selected_power: u32,
+) -> Result<HdWgcnaResult<T>, MethodsErrors> {
     let subset = Mat::from_fn(expr.nrows(), kept.len(), |sample, index| {
         expr[(sample, kept[index])]
     });
-    let mut result = build_network(subset.as_ref(), params)?;
+    let mut result = build_network(subset.as_ref(), params, selected_power)?;
     let mut labels = vec![0; expr.ncols()];
-    let mut kme = Mat::<f64>::zeros(expr.ncols(), result.kme.ncols());
+    let mut kme = Mat::<T>::zeros(expr.ncols(), result.kme.ncols());
     for (index, &gene) in kept.iter().enumerate() {
         labels[gene] = result.module_labels[index];
         for module in 0..kme.ncols() {
@@ -769,46 +651,27 @@ fn build_filtered_network(
     Ok(result)
 }
 
-/// Indices of genes WGCNA's `goodGenes` would keep for complete data: sample variance above
-/// `(1e-10 * max|x|)^2`.
-///
-/// ### Params
-///
-/// * `expr` - Samples x genes
-///
-/// ### Returns
-///
-/// The eligible gene indices in increasing order.
-fn eligible_genes(expr: MatRef<'_, f64>) -> Vec<usize> {
-    let tolerance = GOOD_GENES_TOLERANCE * expr.norm_max();
-    col_sds(expr)
-        .into_iter()
-        .enumerate()
-        .filter(|&(_, sd)| sd * sd > tolerance * tolerance)
-        .map(|(gene, _)| gene)
-        .collect()
-}
-
 /// Builds the network on a matrix whose genes are all eligible.
 ///
-/// Correlation, adjacency, TOM, dissimilarity, average linkage, tree cut, trimming and the
-/// iterative merge, in that order. The correlation buffer is turned into the adjacency in place,
-/// and each large matrix is dropped as soon as the next stage no longer needs it.
+/// Correlation, adjacency, TOM, dissimilarity, average linkage, tree cut,
+/// trimming and the iterative merge, in that order. The correlation buffer is
+/// turned into the adjacency in place, and each large matrix is dropped as soon
+/// as the next stage no longer needs it.
 ///
 /// ### Params
 ///
 /// * `expr` - Samples x eligible genes
-/// * `params` - Network parameters; `soft_power` is resolved here if it is still `Auto`
+/// * `params` - Network parameters; `soft_power` is not read
+/// * `selected_power` - Soft-thresholding power to build with
 ///
 /// ### Returns
 ///
-/// Labels, eigengenes and kME for the given genes.
-fn build_network(
-    expr: MatRef<'_, f64>,
+/// Labels, eigengenes and kME for the given genes; `power_fits` is left empty.
+fn build_network<T: BixverseFloat + std::iter::Sum>(
+    expr: MatRef<'_, T>,
     params: &HdWgcnaParams,
-) -> Result<HdWgcnaResult, MethodsErrors> {
-    let (selected_power, power_fits) = resolve_soft_power(expr, params)?;
-
+    selected_power: u32,
+) -> Result<HdWgcnaResult<T>, MethodsErrors> {
     let n_genes = expr.ncols();
     let mut adjacency_matrix = correlation_matrix(expr, params.network_correlation);
     adjacency_matrix
@@ -817,30 +680,18 @@ fn build_network(
         .for_each(|(j, mut column)| {
             for i in 0..column.nrows() {
                 column[i] = if i == j {
-                    0.0
+                    T::zero()
                 } else {
                     adjacency(column[i], selected_power, params.network_type)
                 };
             }
         });
 
-    // `signed` only changes the denominator for negative adjacency; a signed network has none, so this equals R's TOMType = "signed".
+    // `signed` only changes the denominator for negative adjacency; a signed
+    // network has none, so this equals R's TOMType = "signed".
     let tom = calc_tom(adjacency_matrix.as_ref(), false, TomType::Version1);
     drop(adjacency_matrix);
-    let distances: Vec<f64> = (0..n_genes - 1)
-        .into_par_iter()
-        .flat_map_iter(|i| {
-            let tom = &tom;
-            ((i + 1)..n_genes).map(move |j| {
-                let distance = 1.0 - tom[(i, j)];
-                if distance.is_finite() {
-                    distance.clamp(0.0, 1.0)
-                } else {
-                    MAX_TOM_DISSIMILARITY
-                }
-            })
-        })
-        .collect();
+    let distances = tom_dissimilarity(tom.as_ref());
     drop(tom);
 
     let steps = linkage(&distances, n_genes, LinkageMethod::Average)?;
@@ -866,29 +717,65 @@ fn build_network(
 
     Ok(HdWgcnaResult {
         selected_power,
-        power_fits,
+        power_fits: Vec::new(),
         module_labels,
         module_eigengenes,
         kme,
     })
 }
 
-/// WGCNA's module trimming. A module is deleted when fewer than `min_module_size / 3` genes
-/// (a real-valued bound) have kME above 0.5; otherwise genes with kME below 0.2 are removed and
-/// the module is deleted if fewer than `min_module_size` genes remain. kME is taken against the
+/// Condensed `1 - TOM`, clamped to `[0, 1]`; a pair whose overlap is not finite
+/// gets the largest distance.
+///
+/// ### Params
+///
+/// * `tom` - Symmetric genes x genes overlap
+///
+/// ### Returns
+///
+/// The pairs `(i, j)`, `i < j`, in row order, as [`linkage`] takes them.
+fn tom_dissimilarity<T: BixverseFloat>(tom: MatRef<'_, T>) -> Vec<T> {
+    let n = tom.ncols();
+    // filled in place: collecting from rayon would hold the values twice
+    let mut distances = vec![T::one(); n * (n - 1) / 2];
+    let mut rows = Vec::with_capacity(n - 1);
+    let mut rest = distances.as_mut_slice();
+    for i in 0..n - 1 {
+        let (row, tail) = rest.split_at_mut(n - 1 - i);
+        rows.push((i, row));
+        rest = tail;
+    }
+    rows.into_par_iter().for_each(|(i, row)| {
+        // symmetric, so column `i` stands in for row `i`
+        let overlaps = tom.col(i).subrows(i + 1, n - 1 - i);
+        for (distance, &overlap) in row.iter_mut().zip(overlaps.iter()) {
+            let d = T::one() - overlap;
+            if d.is_finite() {
+                *distance = d.clamp(T::zero(), T::one());
+            }
+        }
+    });
+    distances
+}
+
+/// WGCNA's module trimming. A module is deleted when fewer than
+/// `min_module_size / 3` genes (a real-valued bound) have kME above 0.5;
+/// otherwise genes with kME below 0.2 are removed and the module is deleted if
+/// fewer than `min_module_size` genes remain. kME is taken against the
 /// untrimmed eigengene, and is absolute only for unsigned networks.
 ///
 /// ### Params
 ///
 /// * `expr` - Samples x genes
 /// * `modules` - Gene indices of every module
-/// * `params` - Network parameters; `min_module_size` and `network_type` are read
+/// * `params` - Network parameters; `min_module_size` and `network_type` are
+///   read
 ///
 /// ### Returns
 ///
 /// The surviving modules with their trimmed gene lists.
-fn trim_modules(
-    expr: MatRef<'_, f64>,
+fn trim_modules<T: BixverseFloat>(
+    expr: MatRef<'_, T>,
     modules: Vec<Vec<usize>>,
     params: &HdWgcnaParams,
 ) -> Result<Vec<Vec<usize>>, MethodsErrors> {
@@ -900,7 +787,7 @@ fn trim_modules(
         .enumerate()
         .filter_map(|(module, genes)| {
             let strength = |gene: usize| {
-                let value = kme[(gene, module)];
+                let value = kme[(gene, module)].to_f64().unwrap();
                 if unsigned { value.abs() } else { value }
             };
             let core = genes
@@ -921,10 +808,13 @@ fn trim_modules(
         .collect())
 }
 
-/// The eigengene of one module: the first left singular vector of its standardised expression.
+/// The eigengene of one module: the first left singular vector of its
+/// standardised expression.
 ///
-/// Unit norm, as WGCNA's `moduleEigengenes` returns it; its sign is fixed against the mean of the
-/// standardised module expression.
+/// The SVD runs in `f64` whatever `T` is: it goes through the cross-product,
+/// which squares the condition number. Unit norm, as WGCNA's `moduleEigengenes`
+/// returns it; its sign is fixed against the mean of the standardised module
+/// expression.
 ///
 /// ### Params
 ///
@@ -934,10 +824,13 @@ fn trim_modules(
 /// ### Returns
 ///
 /// One value per sample.
-fn module_eigengene(expr: MatRef<'_, f64>, genes: &[usize]) -> Result<Vec<f64>, MethodsErrors> {
+fn module_eigengene<T: BixverseFloat>(
+    expr: MatRef<'_, T>,
+    genes: &[usize],
+) -> Result<Vec<T>, MethodsErrors> {
     let n_samples = expr.nrows();
     let module_expr = Mat::from_fn(n_samples, genes.len(), |sample, index| {
-        expr[(sample, genes[index])]
+        expr[(sample, genes[index])].to_f64().unwrap()
     });
     let standardised = scale_matrix_col(&module_expr.as_ref(), true);
     let decomposition = dense_covariance_svd(standardised.as_ref(), 1)?;
@@ -948,7 +841,10 @@ fn module_eigengene(expr: MatRef<'_, f64>, genes: &[usize]) -> Result<Vec<f64>, 
     if pearson_correlation(&eigengene, &mean_expression).unwrap_or(0.0) < 0.0 {
         eigengene.iter_mut().for_each(|value| *value = -*value);
     }
-    Ok(eigengene)
+    Ok(eigengene
+        .into_iter()
+        .map(|value| T::from_f64(value).unwrap())
+        .collect())
 }
 
 /// Eigengenes of every module, one SVD per module, in parallel over modules.
@@ -961,11 +857,11 @@ fn module_eigengene(expr: MatRef<'_, f64>, genes: &[usize]) -> Result<Vec<f64>, 
 /// ### Returns
 ///
 /// Samples x modules.
-fn module_eigengenes(
-    expr: MatRef<'_, f64>,
+fn module_eigengenes<T: BixverseFloat>(
+    expr: MatRef<'_, T>,
     modules: &[Vec<usize>],
-) -> Result<Mat<f64>, MethodsErrors> {
-    let eigengenes: Vec<Vec<f64>> = modules
+) -> Result<Mat<T>, MethodsErrors> {
+    let eigengenes: Vec<Vec<T>> = modules
         .par_iter()
         .map(|genes| module_eigengene(expr, genes))
         .collect::<Result<_, _>>()?;
@@ -976,23 +872,24 @@ fn module_eigengenes(
     ))
 }
 
-/// WGCNA's iterative module merge: merge modules whose eigengenes are closer than
-/// `cut_height`, recompute the eigengenes, and repeat until nothing merges.
+/// WGCNA's iterative module merge: merge modules whose eigengene dissimilarity
+/// is at most `cut_height`, recompute the eigengenes, and repeat until nothing
+/// merges.
 ///
 /// ### Params
 ///
 /// * `expr` - Samples x genes
 /// * `modules` - Gene indices of every module
-/// * `cut_height` - Eigengene dissimilarity below which modules merge
+/// * `cut_height` - Eigengene dissimilarity up to which modules merge
 ///
 /// ### Returns
 ///
 /// The merged modules and their eigengenes.
-fn merge_modules(
-    expr: MatRef<'_, f64>,
+fn merge_modules<T: BixverseFloat>(
+    expr: MatRef<'_, T>,
     mut modules: Vec<Vec<usize>>,
     cut_height: f64,
-) -> Result<(Vec<Vec<usize>>, Mat<f64>), MethodsErrors> {
+) -> Result<(Vec<Vec<usize>>, Mat<T>), MethodsErrors> {
     loop {
         let eigengenes = module_eigengenes(expr, &modules)?;
         if modules.len() < 2 {
@@ -1006,28 +903,25 @@ fn merge_modules(
     }
 }
 
-/// One merge round: average linkage on `1 - cor` of the eigengenes, cut at `merge_cut_height`.
+/// One merge round: average linkage on `1 - cor` of the eigengenes, cut at
+/// `merge_cut_height`.
 ///
 /// ### Params
 ///
 /// * `modules` - Gene indices of every module
 /// * `eigengenes` - Samples x modules
-/// * `merge_cut_height` - Eigengene dissimilarity below which modules merge
+/// * `merge_cut_height` - Eigengene dissimilarity up to which modules merge
 ///
 /// ### Returns
 ///
-/// The modules after one round, each sorted by gene index and ordered by first gene.
-fn merge_modules_once(
+/// The modules after one round, each sorted by gene index and ordered by first
+/// gene.
+fn merge_modules_once<T: BixverseFloat>(
     modules: &[Vec<usize>],
-    eigengenes: MatRef<'_, f64>,
+    eigengenes: MatRef<'_, T>,
     merge_cut_height: f64,
 ) -> Result<Vec<Vec<usize>>, MethodsErrors> {
-    let correlations = correlation_matrix(eigengenes, CorrelationMethod::Pearson);
-    let distances: Vec<f64> = faer_mat_to_upper_triangle(correlations.as_ref(), 1)
-        .into_iter()
-        .map(|c| (1.0 - c).clamp(0.0, MAX_EIGENGENE_DISSIMILARITY))
-        .collect();
-    let steps = linkage(&distances, modules.len(), LinkageMethod::Average)?;
+    let steps = eigengene_linkage(eigengenes)?;
     let n_modules = modules.len();
     let mut sets = UnionFind::new(n_modules);
     let mut first_leaf: Vec<_> = (0..(2 * n_modules - 1))
@@ -1037,12 +931,12 @@ fn merge_modules_once(
         let left = first_leaf[step.left];
         let right = first_leaf[step.right];
         first_leaf[n_modules + index] = left.min(right);
-        if step.distance <= merge_cut_height {
+        if step.distance.to_f64().unwrap() <= merge_cut_height {
             sets.union(left as u32, right as u32);
         }
     }
 
-    let mut merged = std::collections::BTreeMap::<u32, Vec<usize>>::new();
+    let mut merged = FxHashMap::<u32, Vec<usize>>::default();
     for (module_index, genes) in modules.iter().enumerate() {
         let root = sets.find(module_index as u32);
         merged.entry(root).or_default().extend_from_slice(genes);
@@ -1075,6 +969,194 @@ fn module_labels(n_genes: usize, modules: &[Vec<usize>]) -> Vec<usize> {
     labels
 }
 
+//////////
+// Main //
+//////////
+
+/// Evaluate scale-free fit and mean connectivity at each candidate power.
+///
+/// `expr` has samples in rows and genes in columns. Adjacency diagonals are
+/// excluded from connectivity. Constant genes stay in every summary with zero
+/// connectivity. The correlation matrix is built once; each gene's connectivity
+/// at every power is then summed in parallel over genes, in gene order, so the
+/// result does not depend on the thread count.
+///
+/// ### Params
+///
+/// * `expr` - Samples x genes, finite values only
+/// * `powers` - Soft-thresholding powers to evaluate, each at least one
+/// * `network_type` - Adjacency transformation
+/// * `correlation` - Gene-pair correlation method
+///
+/// ### Returns
+///
+/// One [`PowerFit`] per requested power, in the order requested.
+pub fn test_soft_powers<T: BixverseFloat>(
+    expr: MatRef<'_, T>,
+    powers: &[u32],
+    network_type: NetworkType,
+    correlation: CorrelationMethod,
+) -> Result<Vec<PowerFit>, MethodsErrors> {
+    validate_expression(expr)?;
+    validate_powers(powers)?;
+
+    let correlations = correlation_matrix(expr, correlation);
+    let n_genes = expr.ncols();
+    // WGCNA's pickSoftThreshold keeps constant genes in every summary but their
+    // correlation is NA, which adds no adjacency (not the 0.5^power a zero
+    // signed correlation would give).
+    let constant: Vec<bool> = (0..n_genes)
+        .map(|gene| (1..expr.nrows()).all(|s| expr[(s, gene)] == expr[(0, gene)]))
+        .collect();
+
+    // `correlations` is symmetric, so column `i` stands in for row `i` and the
+    // reads are contiguous.
+    let connectivity_by_gene: Vec<Vec<f64>> = (0..n_genes)
+        .into_par_iter()
+        .map(|i| {
+            powers
+                .iter()
+                .map(|&power| {
+                    if constant[i] {
+                        return 0.0;
+                    }
+                    (0..n_genes)
+                        .filter(|&j| j != i && !constant[j])
+                        .fold(0.0, |sum, j| {
+                            sum + adjacency(correlations[(j, i)], power, network_type)
+                                .to_f64()
+                                .unwrap()
+                        })
+                })
+                .collect()
+        })
+        .collect();
+
+    Ok(powers
+        .iter()
+        .enumerate()
+        .map(|(index, &power)| {
+            let connectivity: Vec<f64> = connectivity_by_gene.iter().map(|k| k[index]).collect();
+            let (scale_free_fit_r_squared, slope) = scale_free_fit(&connectivity);
+            PowerFit {
+                power,
+                scale_free_fit_r_squared,
+                slope,
+                mean_connectivity: connectivity.iter().sum::<f64>() / n_genes as f64,
+                median_connectivity: median(&connectivity)
+                    .expect("at least two genes are validated"),
+                max_connectivity: array_max(&connectivity),
+            }
+        })
+        .collect())
+}
+
+/// Lowest power above `min_power` whose scale-free fit reaches
+/// `scale_free_fit_cut`.
+///
+/// hdWGCNA's rule in `ConstructNetwork`: `subset(SFT.R.sq >= cut & Power >
+/// min_power)`, then the minimum. When nothing qualifies R takes `min()` of an
+/// empty vector (`Inf`, with a warning), prints "Using soft_power = Inf" and
+/// `WGCNA::blockwiseConsensusModules` stops with "power must be between 1 and
+/// 50"; this errors at the selection instead, naming the best fit reached above
+/// `min_power`.
+///
+/// ### Params
+///
+/// * `fits` - Power table from [`test_soft_powers`]
+/// * `min_power` - Powers at or below this are never selected
+/// * `scale_free_fit_cut` - Minimum scale-free fit R² accepted
+///
+/// ### Returns
+///
+/// The selected power, or an error naming the best fit reached when none
+/// qualifies.
+pub fn select_power(
+    fits: &[PowerFit],
+    min_power: u32,
+    scale_free_fit_cut: f64,
+) -> Result<u32, MethodsErrors> {
+    let eligible = || fits.iter().filter(|fit| fit.power > min_power);
+    eligible()
+        .filter(|fit| fit.scale_free_fit_r_squared >= scale_free_fit_cut)
+        .map(|fit| fit.power)
+        .min()
+        .ok_or_else(|| {
+            let best = eligible()
+                .filter(|fit| !fit.scale_free_fit_r_squared.is_nan())
+                .fold(None::<&PowerFit>, |best, fit| match best {
+                    Some(b) if b.scale_free_fit_r_squared >= fit.scale_free_fit_r_squared => best,
+                    _ => Some(fit),
+                });
+            let reached = best.map_or_else(
+                || format!("no power above {min_power} was evaluated"),
+                |b| {
+                    format!(
+                        "the best fit reached was R2 {:.3} at power {}",
+                        b.scale_free_fit_r_squared, b.power
+                    )
+                },
+            );
+            CoreErrors::InvalidArgument(format!(
+                "hdWGCNA found no power above {min_power} with a scale-free fit R2 of at least \
+                 {scale_free_fit_cut}; {reached}"
+            ))
+            .into()
+        })
+}
+
+/// Construct a one-block gene network and summarise its retained modules.
+///
+/// Follows hdWGCNA's call to WGCNA's single-set `blockwiseConsensusModules`:
+/// eligible genes (see [`eligible_genes`]) are clustered on TOM v1
+/// dissimilarity with average linkage, cut with the hybrid tree cut, trimmed by
+/// kME (`minCoreKME = 0.5`, `minCoreKMESize = min_module_size / 3`,
+/// `minKMEtoStay = 0.2`), then merged by eigengene dissimilarity. Ineligible
+/// and trimmed genes receive label zero and, if ineligible, a zero kME row.
+///
+/// WGCNA's consensus kME reassignment (`reassignThresholdPS`) is not ported: at
+/// every threshold up to 1, including hdWGCNA's default `1e-4`, it cannot move
+/// a gene (a candidate scores higher in another module, so its log-p difference
+/// is at least 0 and never below `log(threshold)`). The trimming kME is Pearson
+/// for every `network_correlation`, which matches WGCNA only for `corType =
+/// "pearson"`, hdWGCNA's default.
+///
+/// ### Params
+///
+/// * `expr` - Samples x genes, finite values only
+/// * `params` - Network parameters
+///
+/// ### Returns
+///
+/// Labels, eigengenes and kME for every gene, with the power table when the
+/// power was selected.
+pub fn construct_network<T: BixverseFloat + std::iter::Sum>(
+    expr: MatRef<'_, T>,
+    params: &HdWgcnaParams,
+) -> Result<HdWgcnaResult<T>, MethodsErrors> {
+    validate_expression(expr)?;
+    validate_params(params)?;
+
+    let kept = eligible_genes(expr);
+    if expr.nrows() < MIN_NETWORK_SAMPLES || kept.len() < MIN_NETWORK_GENES {
+        return Err(CoreErrors::InvalidArgument(
+            "hdWGCNA needs at least four samples and four genes with non-constant expression"
+                .to_owned(),
+        )
+        .into());
+    }
+    // The power is chosen on the whole matrix, as hdWGCNA's TestSoftPowers sees
+    // datExpr before WGCNA drops constant genes.
+    let (selected_power, power_fits) = resolve_soft_power(expr, params)?;
+    let mut result = if kept.len() == expr.ncols() {
+        build_network(expr, params, selected_power)?
+    } else {
+        build_filtered_network(expr, &kept, params, selected_power)?
+    };
+    result.power_fits = power_fits;
+    Ok(result)
+}
+
 ///////////
 // Tests //
 ///////////
@@ -1084,6 +1166,8 @@ mod tests {
     use super::*;
     use faer::Mat;
 
+    /// Identical genes all reach the maximum connectivity and give no
+    /// scale-free fit.
     #[test]
     fn test_soft_powers_reports_uniform_connectivity() {
         let expression = Mat::from_fn(4, 4, |i, _| (i + 1) as f64);
@@ -1102,6 +1186,7 @@ mod tests {
         assert_eq!(fits[0].slope, 0.0);
     }
 
+    /// An empty connectivity bin stays in the fit, as in `scaleFreeFitIndex`.
     #[test]
     fn test_scale_free_fit_keeps_empty_bins_like_scale_free_fit_index() {
         let mut connectivity = Vec::new();
@@ -1121,12 +1206,14 @@ mod tests {
 
         let (r_squared, slope) = scale_free_fit(&connectivity);
 
-        // Nine integer degrees in ten bins leave one empty bin that scaleFreeFitIndex keeps
-        // (R: Rsquared.SFT 0.125942998607081, slope.SFT -2.95184217914314).
+        // Nine integer degrees in ten bins leave one empty bin that
+        // scaleFreeFitIndex keeps (R: Rsquared.SFT 0.125942998607081, slope.SFT
+        // -2.95184217914314).
         assert!((r_squared - 0.12594299860708094).abs() < 1e-12);
         assert!((slope + 2.951842179143143).abs() < 1e-12);
     }
 
+    /// Each network type treats an anti-correlated pair its own way.
     #[test]
     fn test_soft_powers_applies_network_type_transform() {
         let expression = Mat::from_fn(4, 2, |i, j| if j == 0 { i as f64 } else { (3 - i) as f64 });
@@ -1151,6 +1238,7 @@ mod tests {
         assert_eq!(fits[2], 0.0);
     }
 
+    /// The table follows the order of the requested powers.
     #[test]
     fn test_soft_powers_preserves_requested_power_order() {
         let expression = Mat::from_fn(4, 3, |i, _| (i + 1) as f64);
@@ -1165,6 +1253,7 @@ mod tests {
         assert_eq!(fits.iter().map(|fit| fit.power).collect::<Vec<_>>(), [2, 1]);
     }
 
+    /// One outlier flips the sign of Pearson but not of bicor.
     #[test]
     fn test_bicor_resists_an_outlier_that_reverses_pearson() {
         let x: Vec<_> = (0..100).map(f64::from).chain([10_000.0]).collect();
@@ -1177,6 +1266,7 @@ mod tests {
         assert!(bicor[(0, 1)] > 0.99);
     }
 
+    /// A constant gene adds no adjacency.
     #[test]
     fn test_soft_powers_constant_gene_has_zero_connectivity() {
         let expression = Mat::from_fn(4, 2, |i, j| if j == 0 { 5.0 } else { i as f64 });
@@ -1192,6 +1282,7 @@ mod tests {
         assert_eq!(fits[0].scale_free_fit_r_squared, 0.0);
     }
 
+    /// A NaN in the expression is an error.
     #[test]
     fn test_soft_powers_rejects_nonfinite_expression() {
         let expression = Mat::from_fn(
@@ -1213,6 +1304,7 @@ mod tests {
         );
     }
 
+    /// Too few samples or genes is an error.
     #[test]
     fn test_soft_powers_requires_three_samples_and_two_genes() {
         let too_few_samples = Mat::from_fn(2, 2, |i, j| (i + j) as f64);
@@ -1238,6 +1330,7 @@ mod tests {
         );
     }
 
+    /// An empty power list or a zero power is an error.
     #[test]
     fn test_soft_powers_rejects_empty_and_zero_powers() {
         let expression = Mat::from_fn(3, 2, |i, j| (i + j) as f64);
@@ -1262,6 +1355,7 @@ mod tests {
         );
     }
 
+    /// Selection takes the lowest qualifying power strictly above the minimum.
     #[test]
     fn test_auto_power_selects_lowest_qualifying_power_above_minimum() {
         let fits = [
@@ -1302,6 +1396,7 @@ mod tests {
         assert_eq!(select_power(&fits, 3, 0.8).unwrap(), 6);
     }
 
+    /// The error names the best fit reached above the minimum power.
     #[test]
     fn test_auto_power_errors_when_no_candidate_meets_fit_cutoff() {
         let fit = |power, r2| PowerFit {
@@ -1312,7 +1407,8 @@ mod tests {
             median_connectivity: 1.5,
             max_connectivity: 1.5,
         };
-        // power 3 is not above the minimum, so its R2 of 0.95 must not count as reached
+        // power 3 is not above the minimum, so its R2 of 0.95 must not count as
+        // reached
         let fits = [fit(3, 0.95), fit(4, 0.79), fit(5, 0.6), fit(6, f64::NAN)];
 
         let message = select_power(&fits, 3, 0.8).unwrap_err().to_string();
@@ -1326,6 +1422,7 @@ mod tests {
         assert_eq!(select_power(&fits, 2, 0.8).unwrap(), 3);
     }
 
+    /// A fixed power outside 1 to 50 is an error.
     #[test]
     fn test_fixed_power_above_fifty_is_rejected_like_wgcna() {
         // WGCNA: "power must be between 1 and 50."
@@ -1351,9 +1448,11 @@ mod tests {
         }
     }
 
+    /// An unreachable fit cut is an error.
     #[test]
     fn test_auto_power_without_a_qualifying_power_is_an_error_not_a_fallback() {
-        // R would continue with power Inf and fail later; an unreachable cut must not pick a power
+        // R would continue with power Inf and fail later; an unreachable cut
+        // must not pick a power
         let expression = two_block_expression();
         let params = HdWgcnaParams {
             soft_power: SoftPower::Auto {
@@ -1368,7 +1467,8 @@ mod tests {
         assert!(message.contains("best fit reached"), "{message}");
     }
 
-    /// Eight samples, three genes on a cosine and three on a sine: two perfectly separated blocks.
+    /// Eight samples, three genes on a cosine and three on a sine: two
+    /// perfectly separated blocks.
     ///
     /// ### Returns
     ///
@@ -1380,6 +1480,7 @@ mod tests {
         })
     }
 
+    /// Two uncorrelated gene blocks come out as two modules.
     #[test]
     fn test_construct_network_separates_correlated_gene_blocks() {
         let expression = two_block_expression();
@@ -1414,10 +1515,12 @@ mod tests {
         assert!(result.power_fits.is_empty());
     }
 
+    /// A constant gene is grey and does not shift the other genes.
     #[test]
     fn test_construct_network_excludes_constant_genes_and_keeps_alignment() {
         let base = two_block_expression();
-        // A constant gene is spliced in at position 2, shifting later genes by one.
+        // A constant gene is spliced in at position 2, shifting later genes by
+        // one.
         let expression = Mat::from_fn(8, 7, |i, j| match j {
             0..=1 => base[(i, j)],
             2 => 3.0,
@@ -1447,6 +1550,7 @@ mod tests {
         );
     }
 
+    /// Modules below the minimum size leave every gene grey.
     #[test]
     fn test_construct_network_filters_undersized_modules_to_grey() {
         let expression = two_block_expression();
@@ -1465,6 +1569,7 @@ mod tests {
         assert_eq!(result.kme.ncols(), 0);
     }
 
+    /// A merge height of one merges both modules.
     #[test]
     fn test_construct_network_merges_modules_at_me_distance_cutoff() {
         let expression = two_block_expression();
@@ -1481,6 +1586,8 @@ mod tests {
         assert_eq!(result.module_eigengenes.ncols(), 1);
     }
 
+    /// Eigengenes correlate positively with their genes and kME columns follow
+    /// the labels.
     #[test]
     fn test_construct_network_orients_eigengene_and_aligns_kme() {
         let expression = two_block_expression();
@@ -1503,6 +1610,7 @@ mod tests {
         assert!(result.kme[(3, 1)] > 0.9);
     }
 
+    /// Auto selection uses the bicor table whatever the network correlation.
     #[test]
     fn test_construct_network_selects_power_from_diagnostics() {
         let expression = two_block_expression();
@@ -1518,7 +1626,8 @@ mod tests {
         };
         let result = construct_network(expression.as_ref(), &params).unwrap();
 
-        // every candidate meets a cut of -1, so the answer is the first one above the fixed minimum
+        // every candidate meets a cut of -1, so the answer is the first one
+        // above the fixed minimum
         assert_eq!(result.selected_power, MIN_POWER + 1);
         assert_eq!(result.power_fits.len(), candidate_powers().len());
         // the table is bicor's although the network correlation is Pearson
@@ -1532,6 +1641,7 @@ mod tests {
         assert_eq!(result.power_fits, bicor);
     }
 
+    /// Every out-of-range parameter is an error.
     #[test]
     fn test_construct_network_rejects_invalid_parameters() {
         let expression = two_block_expression();
@@ -1575,6 +1685,7 @@ mod tests {
         }
     }
 
+    /// A merge height of exactly one is valid, anything above is not.
     #[test]
     fn test_construct_network_merge_cut_height_accepts_one_and_rejects_above() {
         let expression = two_block_expression();
@@ -1590,6 +1701,7 @@ mod tests {
         assert!(construct_network(expression.as_ref(), &params(1.0 + f64::EPSILON)).is_err());
     }
 
+    /// A single gene joining a branch below the cut stays in its module.
     #[test]
     fn test_construct_network_keeps_singleton_joining_basic_branch_below_cut() {
         let expression = Mat::from_fn(8, 11, |sample, gene| {
@@ -1613,8 +1725,8 @@ mod tests {
     }
 }
 
-/// Parity against R WGCNA 1.74 (`dev/gen_hdwgcna_fixtures.R`). Each stage is checked
-/// on its own so a mismatch points at one component.
+/// Parity against R WGCNA 1.74 (`dev/gen_hdwgcna_fixtures.R`). Each stage is
+/// checked on its own so a mismatch points at one component.
 #[cfg(test)]
 mod oracle_parity {
     use super::*;
@@ -1625,7 +1737,8 @@ mod oracle_parity {
         include!("../../tests/hdwgcna_fixtures/mod.rs");
     }
 
-    /// Rebuilds the seeded planted-module matrix of `dev/gen_hdwgcna_fixtures.R`.
+    /// Rebuilds the seeded planted-module matrix of
+    /// `dev/gen_hdwgcna_fixtures.R`.
     ///
     /// ### Returns
     ///
@@ -1667,7 +1780,8 @@ mod oracle_parity {
             .collect()
     }
 
-    /// Asserts `actual` is within `tolerance` of the R value, relative above one and absolute below.
+    /// Asserts `actual` is within `tolerance` of the R value, relative above
+    /// one and absolute below.
     ///
     /// ### Params
     ///
@@ -1688,7 +1802,21 @@ mod oracle_parity {
         include!("../../tests/hdwgcna_trimming_fixtures/mod.rs");
     }
 
-    /// Rebuilds the seeded planted-module data of `dev/gen_hdwgcna_trimming_fixtures.R`.
+    /// Rebuilds the seeded planted-module data of
+    /// `dev/gen_hdwgcna_trimming_fixtures.R`.
+    ///
+    /// ### Params
+    ///
+    /// * `seed` - Seed of the generator
+    /// * `n_samples` - Number of samples
+    /// * `sizes` - Genes per planted module
+    /// * `lo` - Smallest factor loading
+    /// * `hi` - Upper bound of the factor loading
+    /// * `n_noise` - Genes without a factor, appended last
+    ///
+    /// ### Returns
+    ///
+    /// Samples x genes.
     fn trimming_expression(
         (seed, n_samples, sizes, lo, hi, n_noise): (u64, usize, [usize; 3], f64, f64, usize),
     ) -> Mat<f64> {
@@ -1717,7 +1845,8 @@ mod oracle_parity {
         x
     }
 
-    /// Asserts two labellings group the genes identically, whatever the label numbers.
+    /// Asserts two labellings group the genes identically, whatever the label
+    /// numbers.
     ///
     /// ### Params
     ///
@@ -1732,11 +1861,13 @@ mod oracle_parity {
         }
     }
 
-    /// Builds one trimming scenario, runs the network and checks the partition against R.
+    /// Builds one trimming scenario, runs the network and checks the partition
+    /// against R.
     ///
     /// ### Params
     ///
-    /// * `spec` - Seed, samples, module sizes, loading range and noise genes of the scenario
+    /// * `spec` - Seed, samples, module sizes, loading range and noise genes of
+    ///   the scenario
     /// * `trimmed` - R's labels after trimming
     ///
     /// ### Returns
@@ -1760,6 +1891,7 @@ mod oracle_parity {
         labels
     }
 
+    /// kME trimming removes the same genes as WGCNA.
     #[test]
     fn test_trimming_removes_genes_like_wgcna() {
         let labels = trimming_case(
@@ -1769,6 +1901,7 @@ mod oracle_parity {
         assert_eq!(labels.iter().filter(|&&l| l > 0).max(), Some(&2));
     }
 
+    /// kME trimming dissolves the same module as WGCNA.
     #[test]
     fn test_trimming_dissolves_module_like_wgcna() {
         let labels = trimming_case(
@@ -1778,6 +1911,7 @@ mod oracle_parity {
         assert_eq!(labels.iter().filter(|&&l| l > 0).max(), Some(&2));
     }
 
+    /// The power table matches WGCNA for Pearson and bicor.
     #[test]
     fn test_power_table_matches_wgcna() {
         let x = planted_expression();
@@ -1816,8 +1950,9 @@ mod oracle_parity {
         include!("../../tests/hdwgcna_softpower_fixtures/mod.rs");
     }
 
-    /// Rebuilds the seeded matrix of `dev/gen_hdwgcna_softpower_fixtures.R`: one factor on 25 of 40
-    /// genes, three constant genes and one zero-MAD gene.
+    /// Rebuilds the seeded matrix of `dev/gen_hdwgcna_softpower_fixtures.R`:
+    /// one factor on 25 of 40 genes, three constant genes and one zero-MAD
+    /// gene.
     ///
     /// ### Returns
     ///
@@ -1847,6 +1982,7 @@ mod oracle_parity {
         x
     }
 
+    /// The power table matches WGCNA with constant and zero-MAD genes.
     #[test]
     fn test_power_table_with_constant_genes_matches_wgcna() {
         let x = softpower_expression();
@@ -1880,12 +2016,15 @@ mod oracle_parity {
         }
     }
 
+    /// Selection sees every gene, constant ones included.
     #[test]
     fn test_auto_power_is_selected_on_all_genes_like_hdwgcna() {
-        // hdWGCNA runs TestSoftPowers on the whole datExpr; WGCNA drops constant genes only afterwards.
+        // hdWGCNA runs TestSoftPowers on the whole datExpr; WGCNA drops
+        // constant genes only afterwards.
         let x = softpower_expression();
-        // bicor table on the fixture powers, whatever the network correlation; the first power
-        // above the minimum that reaches the cut is 2 (R2 0.151)
+        // bicor table on the fixture powers, whatever the network correlation;
+        // the first power above the minimum that reaches the cut is 2 (R2
+        // 0.151)
         let (power, fits) =
             pick_power(x.as_ref(), NetworkType::Signed, &[1, 2, 3, 6, 10], 0, 0.15).unwrap();
         assert_eq!(power, 2);
@@ -1898,6 +2037,7 @@ mod oracle_parity {
         );
     }
 
+    /// Bicor matches WGCNA with outliers and a zero-MAD column.
     #[test]
     fn test_bicor_with_outliers_and_zero_mad_matches_wgcna() {
         let mut rng = Lcg(fx::EDGE_SEED);
@@ -1931,6 +2071,7 @@ mod oracle_parity {
         }
     }
 
+    /// TOM, linkage heights and tree cut match R stage by stage.
     #[test]
     fn test_tom_and_average_linkage_match_wgcna() {
         let x = planted_expression();
@@ -1970,7 +2111,8 @@ mod oracle_parity {
         .unwrap();
         assert_tom_cut_partition(&labels);
 
-        // Heights, not merge order: tied distances may merge in a different order.
+        // Heights, not merge order: tied distances may merge in a different
+        // order.
         let mut heights: Vec<f64> = steps.iter().map(|step| step.distance).collect();
         heights.sort_by(f64::total_cmp);
         for (height, expected) in heights.iter().zip(fx::HCLUST_HEIGHTS_SORTED) {
@@ -1978,6 +2120,7 @@ mod oracle_parity {
         }
     }
 
+    /// The iterative merge matches `mergeCloseModules` from a fixed partition.
     #[test]
     #[allow(clippy::excessive_precision)]
     fn test_fixed_partition_iterative_merge_matches_wgcna() {
@@ -2020,6 +2163,7 @@ mod oracle_parity {
         assert_eq!(module_labels(5, &modules), [1, 1, 1, 1, 0]);
     }
 
+    /// Without merging the network gives R's tree cut.
     #[test]
     fn test_construct_network_matches_cut_only_oracle_without_merging() {
         let x = planted_expression();
@@ -2036,7 +2180,8 @@ mod oracle_parity {
         assert_tom_cut_partition(&result.module_labels);
     }
 
-    /// Asserts `labels` match R's tree cut of the TOM, up to label numbering, grey genes included.
+    /// Asserts `labels` match R's tree cut of the TOM, up to label numbering,
+    /// grey genes included.
     ///
     /// ### Params
     ///
@@ -2055,6 +2200,7 @@ mod oracle_parity {
         }
     }
 
+    /// Eigengenes and kME match WGCNA for the planted labels.
     #[test]
     fn test_eigengenes_and_kme_match_wgcna_for_given_labels() {
         let x = planted_expression();
@@ -2083,6 +2229,7 @@ mod oracle_parity {
         }
     }
 
+    /// The full network partition matches R's.
     #[test]
     fn test_construct_network_partition_matches_wgcna() {
         let x = planted_expression();

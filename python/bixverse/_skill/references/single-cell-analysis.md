@@ -443,8 +443,8 @@ bv.nmf.get_w(res)
   `get_scores`, `get_top_genes`, and `get_data` for the refitted usages.
 - `usage_test(sc, res, sample_col, group_col)` compares usage between two groups
   of samples; at least four per group, or six pairs with `paired=True`.
-- `match_programs(a, b)` pairs the programmes of two `spectra_score` results;
-  `meta_programs({sample: [scores, ...]})` finds those recurring across samples.
+- `match_programmes(a, b)` pairs the programmes of two `spectra_score` results;
+  `meta_programmes({sample: [scores, ...]})` finds those recurring across samples.
 - No LDA / topic model.
 
 ## DIALOGUE
@@ -670,7 +670,7 @@ mc = bv.metacells.meta_cells_per_group(
 
 ```python
 bv.io.load_tenx_h5(rna_dir, h5_path)
-mm = bv.SingleCellsMultiModal(rna_dir)
+mm = bv.io.load_existing(rna_dir, multi_modal=True)
 # ... RNA QC, mm.set_cells_to_keep(...) ...
 adt_sc = bv.io.load_tenx_h5(
     adt_dir,
@@ -727,7 +727,7 @@ gtf = d / "gencode.v32.primary_assembly.annotation.gtf.gz"
 black = d / "hg38-blacklist.v2.bed.gz"
 
 bv.io.load_tenx_h5("exp/multiome", h5)  # RNA
-mm = bv.SingleCellsMultiModal("exp/multiome")
+mm = bv.io.load_existing("exp/multiome", multi_modal=True)
 bv.atac.add_atac_tenx(mm, h5)  # Cell Ranger's peaks
 bv.atac.fragment_qc(mm, frags, gtf)  # atac_* obs columns
 bv.atac.amulet(mm, frags, restrict_beds=[black])  # amulet_* obs columns

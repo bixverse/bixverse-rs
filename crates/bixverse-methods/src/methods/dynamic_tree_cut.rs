@@ -1,134 +1,56 @@
-//! Dynamic hybrid tree cut (stage 1, no PAM stage) for average-linkage dendrograms.
+//! Dynamic hybrid tree cut (stage 1, no PAM stage) for average-linkage
+//! dendrograms.
 //!
-//! Implements the method of Langfelder, Zhang and Horvath, Bioinformatics 24(5):719-720 (2008). The
-//! R package dynamicTreeCut 1.63-1 is the reference the partitions are checked against.
+//! Implements the method of Langfelder, Zhang and Horvath, Bioinformatics
+//! 24(5):719-720 (2008). The R package dynamicTreeCut 1.63-1 is the reference
+//! the partitions are checked against.
 
-use bixverse_core::ml::clustering::hierarchical::LinkageStep;
+use bixverse_core::ml::clustering::hierarchical::{LinkageStep, condensed_index};
+use bixverse_core::utils::traits::BixverseFloat;
 
 use crate::errors::MethodsErrors;
 use bixverse_core::errors::CoreErrors;
 
-/// Parameters of the hybrid cut; the other thresholds follow from `deep_split` as in R.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TreeCutParams {
-    /// Minimum number of objects on a branch for it to be a cluster.
-    pub min_cluster_size: usize,
-    /// Sensitivity from 0 (few, large clusters) to 4 (many, small clusters).
-    pub deep_split: u8,
-    /// Maximum joining height considered; default is 99 % of the range above the 5th percentile.
-    pub cut_height: Option<f64>,
-}
+////////////
+// Consts //
+////////////
 
-impl Default for TreeCutParams {
-    /// R's `cutreeHybrid` defaults: minimum cluster size 20, deep split 1, automatic cut height.
-    fn default() -> Self {
-        Self {
-            min_cluster_size: 20,
-            deep_split: 1,
-            cut_height: None,
-        }
-    }
-}
+/// Largest `deep_split` level.
+pub(crate) const MAX_DEEP_SPLIT: u8 = 4;
 
-/// Thresholds a cut resolved to, for diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TreeCutCriteria {
-    /// Reference height, the 5th percentile of the joining heights.
-    pub ref_height: f64,
-    /// Cut height in use.
-    pub cut_height: f64,
-    /// Absolute maximum core scatter.
-    pub max_abs_core_scatter: f64,
-    /// Absolute minimum gap.
-    pub min_abs_gap: f64,
-    /// Absolute minimum split height.
-    pub min_abs_split_height: f64,
-}
+/// Relative core scatter allowed at each `deep_split` level; the minimum gap
+/// follows as [`GAP_FACTOR`]` * (1 - x)`. Values are those the R package
+/// reports as its resolved criteria.
+const DEEP_SPLIT_CORE_SCATTER: [f64; MAX_DEEP_SPLIT as usize + 1] = [0.64, 0.73, 0.82, 0.91, 0.95];
 
-/// Relative core scatter allowed at each `deep_split` level; the minimum gap follows as
-/// [`GAP_FACTOR`]` * (1 - x)`. Values are those the R package reports as its resolved criteria.
-const DEEP_SPLIT_CORE_SCATTER: [f64; 5] = [0.64, 0.73, 0.82, 0.91, 0.95];
-
-/// Share of the cut-height span, scaled by `1 - core scatter`, that a branch must be separated by.
+/// Share of the cut-height span, scaled by `1 - core scatter`, that a branch
+/// must be separated by.
 const GAP_FACTOR: f64 = 0.75;
 
 /// Quantile of the joining heights that R reports as the reference height.
 const REFERENCE_HEIGHT_QUANTILE: f64 = 0.05;
 
-/// Default cut height as a fraction of the span from the reference to the maximum height.
+/// Default cut height as a fraction of the span from the reference to the
+/// maximum height.
 const DEFAULT_CUT_FRACTION: f64 = 0.99;
 
-/// Fraction of `min_cluster_size` that R takes as the base size of a branch's core.
+/// Fraction of `min_cluster_size` that R takes as the base size of a branch's
+/// core.
 const CORE_BASE_FRACTION: f64 = 0.5;
 
-/// The `round(p * k)`-th smallest value (half-way cases to even, 1-based, at least the first).
-/// Determined against the R package, which reports this as its reference height.
-///
-/// ### Params
-///
-/// * `sorted` - Values in increasing order, not empty
-/// * `p` - Quantile in `[0, 1]`
-///
-/// ### Returns
-///
-/// The selected value.
-fn lower_quantile(sorted: &[f64], p: f64) -> f64 {
-    let rank = (p * sorted.len() as f64).round_ties_even() as usize;
-    sorted[rank.clamp(1, sorted.len()) - 1]
-}
-
-/// Resolve every threshold from the joining heights and the parameters.
-///
-/// ### Params
-///
-/// * `heights` - Joining height of every merge
-/// * `params` - Cut parameters
-///
-/// ### Returns
-///
-/// The absolute thresholds, or an error for `deep_split` above four, a NaN `cut_height` or empty
-/// `heights`.
-pub fn resolve_criteria(
-    heights: &[f64],
-    params: &TreeCutParams,
-) -> Result<TreeCutCriteria, MethodsErrors> {
-    if params.deep_split > 4 {
-        return Err(
-            CoreErrors::InvalidArgument("deep_split must be between 0 and 4".to_owned()).into(),
-        );
-    }
-    if params.cut_height.is_some_and(f64::is_nan) {
-        return Err(CoreErrors::InvalidArgument("cut_height must not be NaN".to_owned()).into());
-    }
-    if heights.is_empty() {
-        return Err(CoreErrors::InvalidArgument("heights must not be empty".to_owned()).into());
-    }
-    let mut sorted = heights.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let ref_height = lower_quantile(&sorted, REFERENCE_HEIGHT_QUANTILE);
-    let max_height = sorted[sorted.len() - 1];
-    let cut_height = params.cut_height.map_or_else(
-        || DEFAULT_CUT_FRACTION * (max_height - ref_height) + ref_height,
-        |height| height.min(max_height),
-    );
-    let span = cut_height - ref_height;
-    let x = DEEP_SPLIT_CORE_SCATTER[usize::from(params.deep_split)];
-    Ok(TreeCutCriteria {
-        ref_height,
-        cut_height,
-        max_abs_core_scatter: x * span + ref_height,
-        min_abs_gap: GAP_FACTOR * (1.0 - x) * span,
-        min_abs_split_height: ref_height,
-    })
-}
+///////////
+// Enums //
+///////////
 
 /// A branch of the dendrogram under construction.
 ///
-/// A basic branch preserves absorption order. A composite only needs its total size.
+/// A basic branch preserves absorption order. A composite only needs its total
+/// size.
 enum Branch {
     /// Objects in the order the branch absorbed them.
     Basic(Vec<usize>),
-    /// A branch that already holds two retained clusters; only its size matters from here on.
+    /// A branch that already holds two retained clusters; only its size matters
+    /// from here on.
     Composite(usize),
 }
 
@@ -145,7 +67,8 @@ impl Branch {
         }
     }
 
-    /// Merge `other` into this branch; the result stays basic only when both are.
+    /// Merge `other` into this branch; the result stays basic only when both
+    /// are.
     ///
     /// ### Params
     ///
@@ -164,7 +87,8 @@ impl Branch {
         }
     }
 
-    /// Emit the branch as a cluster; a composite holds no single cluster and is dropped.
+    /// Emit the branch as a cluster; a composite holds no single cluster and is
+    /// dropped.
     ///
     /// ### Params
     ///
@@ -184,44 +108,97 @@ enum Node {
     Open(Branch),
 }
 
-/// Cut an average-linkage tree.
-///
-/// `steps` use the SciPy convention (leaves `0..n`, merge `k` is node `n + k`); `distances` is
-/// the condensed distance vector the tree was built from.
-///
-/// Returns one label per object: `0` is unassigned, clusters are numbered `1..` by decreasing
-/// size (ties by the lowest object index).
+////////////
+// Params //
+////////////
+
+/// Parameters of the hybrid cut; the other thresholds follow from `deep_split`
+/// as in R.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeCutParams {
+    /// Minimum number of objects on a branch for it to be a cluster.
+    pub min_cluster_size: usize,
+    /// Sensitivity from 0 (few, large clusters) to 4 (many, small clusters).
+    pub deep_split: u8,
+    /// Maximum joining height considered; default is 99 % of the range above
+    /// the 5th percentile.
+    pub cut_height: Option<f64>,
+}
+
+impl Default for TreeCutParams {
+    /// R's `cutreeHybrid` defaults: minimum cluster size 20, deep split 1,
+    /// automatic cut height.
+    ///
+    /// ### Returns
+    ///
+    /// The defaults.
+    fn default() -> Self {
+        Self {
+            min_cluster_size: 20,
+            deep_split: 1,
+            cut_height: None,
+        }
+    }
+}
+
+/////////////
+// Results //
+/////////////
+
+/// Thresholds a cut resolved to, for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TreeCutCriteria {
+    /// Reference height, the 5th percentile of the joining heights.
+    pub ref_height: f64,
+    /// Cut height in use.
+    pub cut_height: f64,
+    /// Absolute maximum core scatter.
+    pub max_abs_core_scatter: f64,
+    /// Absolute minimum gap.
+    pub min_abs_gap: f64,
+    /// Absolute minimum split height.
+    pub min_abs_split_height: f64,
+}
+
+/////////////
+// Helpers //
+/////////////
+
+/// The `round(p * k)`-th smallest value (half-way cases to even, 1-based, at
+/// least the first). Determined against the R package, which reports this as
+/// its reference height.
 ///
 /// ### Params
 ///
-/// * `steps` - The `n - 1` merges of a valid average-linkage tree, heights non-decreasing (as
-///   `linkage` returns them); only the counts are checked, a malformed tree can panic
-/// * `n` - Number of objects
-/// * `distances` - Condensed distances, `n * (n - 1) / 2` values
-/// * `params` - Cut parameters
+/// * `sorted` - Values in increasing order, not empty
+/// * `p` - Quantile in `[0, 1]`
 ///
 /// ### Returns
 ///
-/// The cluster label of every object.
-pub fn dynamic_tree_cut_hybrid(
-    steps: &[LinkageStep<f64>],
-    n: usize,
-    distances: &[f64],
-    params: &TreeCutParams,
-) -> Result<Vec<usize>, MethodsErrors> {
-    if n < 2 || steps.len() != n - 1 || distances.len() != n * (n - 1) / 2 {
-        return Err(CoreErrors::InvalidArgument(
-            "tree cut needs n >= 2 objects, n - 1 merges and a condensed distance vector"
-                .to_owned(),
-        )
-        .into());
-    }
-    let heights: Vec<f64> = steps.iter().map(|step| step.distance).collect();
-    let criteria = resolve_criteria(&heights, params)?;
-    cut_with_criteria(steps, n, distances, params.min_cluster_size, &criteria)
+/// The selected value.
+fn lower_quantile(sorted: &[f64], p: f64) -> f64 {
+    let rank = (p * sorted.len() as f64).round_ties_even() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-/// The cut itself, with the thresholds already resolved (unit tests drive it with their own).
+/// Joining heights in `f64`, whatever the precision of the tree.
+///
+/// ### Params
+///
+/// * `steps` - The merges
+///
+/// ### Returns
+///
+/// One height per merge.
+fn merge_heights<T: BixverseFloat>(steps: &[LinkageStep<T>]) -> Vec<f64> {
+    steps
+        .iter()
+        .map(|step| step.distance.to_f64().unwrap())
+        .collect()
+}
+
+/// The cut itself, with the thresholds already resolved (unit tests drive it
+/// with their own).
 ///
 /// ### Params
 ///
@@ -234,15 +211,16 @@ pub fn dynamic_tree_cut_hybrid(
 /// ### Returns
 ///
 /// The cluster label of every object, `0` for unassigned.
-fn cut_with_criteria(
-    steps: &[LinkageStep<f64>],
+fn cut_with_criteria<T: BixverseFloat>(
+    steps: &[LinkageStep<T>],
     n: usize,
-    distances: &[f64],
+    distances: &[T],
     min_cluster_size: usize,
     criteria: &TreeCutCriteria,
 ) -> Result<Vec<usize>, MethodsErrors> {
-    let heights: Vec<f64> = steps.iter().map(|step| step.distance).collect();
-    // R gives up before building any branch when fewer merges than `min_cluster_size` lie at or below the cut.
+    let heights = merge_heights(steps);
+    // R gives up before building any branch when fewer merges than
+    // `min_cluster_size` lie at or below the cut.
     if heights
         .iter()
         .filter(|&&h| h <= criteria.cut_height)
@@ -251,14 +229,10 @@ fn cut_with_criteria(
     {
         return Ok(vec![0; n]);
     }
-    let distance = |i: usize, j: usize| {
-        let (a, b) = if i < j { (i, j) } else { (j, i) };
-        distances[n * a - a * (a + 1) / 2 + (b - a - 1)]
-    };
-
-    // Core size inferred from R merge diagnostics using known prefix scatters.
+    // Core size as R's `cutreeHybrid` defines it.
     let core_scatter = |branch: &Branch| -> f64 {
-        // A composite contributes zero scatter and is never emitted as a cluster.
+        // A composite contributes zero scatter and is never emitted as a
+        // cluster.
         let Branch::Basic(members) = branch else {
             return 0.0;
         };
@@ -278,13 +252,14 @@ fn cut_with_criteria(
         let mut total = 0.0;
         for (a, &i) in objects.iter().enumerate() {
             for &j in &objects[..a] {
-                total += distance(i, j);
+                total += distances[condensed_index(n, i, j)].to_f64().unwrap();
             }
         }
         total / pairs as f64
     };
 
-    // R keeps branches at equality separate, but labels only strict scatter/gap passes.
+    // R keeps branches at equality separate, but labels only strict scatter/gap
+    // passes.
     let classify = |branch: &Branch, attach: f64| -> Option<bool> {
         if branch.len() < min_cluster_size {
             return None;
@@ -299,8 +274,7 @@ fn cut_with_criteria(
     nodes.resize_with(2 * n - 1, || None);
     let mut clusters: Vec<Vec<usize>> = Vec::new();
 
-    for (k, step) in steps.iter().enumerate() {
-        let height = step.distance;
+    for (k, (step, &height)) in steps.iter().zip(&heights).enumerate() {
         if height > criteria.cut_height {
             break;
         }
@@ -316,7 +290,8 @@ fn cut_with_criteria(
                 branch
             }
             (Node::Open(mut larger), Node::Open(mut smaller)) => {
-                // The right child is treated as the larger branch when sizes tie.
+                // The right child is treated as the larger branch when sizes
+                // tie.
                 if smaller.len() >= larger.len() {
                     std::mem::swap(&mut larger, &mut smaller);
                 }
@@ -343,7 +318,8 @@ fn cut_with_criteria(
         nodes[n + k] = Some(Node::Open(branch));
     }
 
-    // Above-cut joins never occur. Test every surviving branch at the cut height.
+    // Above-cut joins never occur. Test every surviving branch at the cut
+    // height.
     for node in nodes.into_iter().flatten() {
         if let Node::Open(branch) = node
             && classify(&branch, criteria.cut_height) == Some(true)
@@ -368,6 +344,98 @@ fn cut_with_criteria(
     Ok(labels)
 }
 
+//////////
+// Main //
+//////////
+
+/// Resolve every threshold from the joining heights and the parameters.
+///
+/// ### Params
+///
+/// * `heights` - Joining height of every merge
+/// * `params` - Cut parameters
+///
+/// ### Returns
+///
+/// The absolute thresholds, or an error for `deep_split` above four, a NaN
+/// `cut_height` or empty `heights`.
+pub fn resolve_criteria(
+    heights: &[f64],
+    params: &TreeCutParams,
+) -> Result<TreeCutCriteria, MethodsErrors> {
+    if params.deep_split > MAX_DEEP_SPLIT {
+        return Err(CoreErrors::InvalidArgument(format!(
+            "deep_split must be between 0 and {MAX_DEEP_SPLIT}"
+        ))
+        .into());
+    }
+    if params.cut_height.is_some_and(f64::is_nan) {
+        return Err(CoreErrors::InvalidArgument("cut_height must not be NaN".to_owned()).into());
+    }
+    if heights.is_empty() {
+        return Err(CoreErrors::InvalidArgument("heights must not be empty".to_owned()).into());
+    }
+    let mut sorted = heights.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let ref_height = lower_quantile(&sorted, REFERENCE_HEIGHT_QUANTILE);
+    let max_height = sorted[sorted.len() - 1];
+    let cut_height = params.cut_height.map_or_else(
+        || DEFAULT_CUT_FRACTION * (max_height - ref_height) + ref_height,
+        |height| height.min(max_height),
+    );
+    let span = cut_height - ref_height;
+    let x = DEEP_SPLIT_CORE_SCATTER[usize::from(params.deep_split)];
+    Ok(TreeCutCriteria {
+        ref_height,
+        cut_height,
+        max_abs_core_scatter: x * span + ref_height,
+        min_abs_gap: GAP_FACTOR * (1.0 - x) * span,
+        min_abs_split_height: ref_height,
+    })
+}
+
+/// Cut an average-linkage tree.
+///
+/// `steps` use the SciPy convention (leaves `0..n`, merge `k` is node `n + k`);
+/// `distances` is the condensed distance vector the tree was built from.
+///
+/// Returns one label per object: `0` is unassigned, clusters are numbered `1..`
+/// by decreasing size (ties by the lowest object index).
+///
+/// ### Params
+///
+/// * `steps` - The `n - 1` merges of a valid average-linkage tree, heights
+///   non-decreasing (as `linkage` returns them); only the counts are checked, a
+///   malformed tree can panic
+/// * `n` - Number of objects
+/// * `distances` - Condensed distances, `n * (n - 1) / 2` values
+/// * `params` - Cut parameters
+///
+/// ### Returns
+///
+/// The cluster label of every object.
+pub fn dynamic_tree_cut_hybrid<T: BixverseFloat>(
+    steps: &[LinkageStep<T>],
+    n: usize,
+    distances: &[T],
+    params: &TreeCutParams,
+) -> Result<Vec<usize>, MethodsErrors> {
+    if n < 2 || steps.len() != n - 1 || distances.len() != n * (n - 1) / 2 {
+        return Err(CoreErrors::InvalidArgument(
+            "tree cut needs n >= 2 objects, n - 1 merges and a condensed distance vector"
+                .to_owned(),
+        )
+        .into());
+    }
+    let heights = merge_heights(steps);
+    let criteria = resolve_criteria(&heights, params)?;
+    cut_with_criteria(steps, n, distances, params.min_cluster_size, &criteria)
+}
+
+///////////
+// Tests //
+///////////
+
 #[cfg(test)]
 mod oracle_parity {
     use super::*;
@@ -379,6 +447,7 @@ mod oracle_parity {
         include!("../../tests/dynamictreecut_fixtures/mod.rs");
     }
 
+    /// Equality at each threshold keeps or drops a branch as R does.
     #[test]
     fn test_cut_height_and_threshold_boundaries_match_oracle() {
         // Two six-object branches of scatter 1 merge at height 10.
@@ -428,6 +497,7 @@ mod oracle_parity {
         assert_eq!(cut(&criteria), [0; 12]);
     }
 
+    /// A NaN cut height is refused and one above the root is clamped.
     #[test]
     fn test_cut_height_nan_is_an_error_and_a_height_above_the_root_is_clamped() {
         let heights = [1.0, 2.0, 4.0, 10.0];
@@ -460,7 +530,8 @@ mod oracle_parity {
             .collect()
     }
 
-    /// Rebuilds the point set of a named case of `dev/gen_dynamictreecut_fixtures.R`.
+    /// Rebuilds the point set of a named case of
+    /// `dev/gen_dynamictreecut_fixtures.R`.
     ///
     /// ### Params
     ///
@@ -510,8 +581,9 @@ mod oracle_parity {
         include!("../../tests/dynamictreecut_early_exit_fixtures/mod.rs");
     }
 
-    /// R returns all zeros when fewer than `min_cluster_size` merges lie at or below the cut, even if a
-    /// branch of `min_cluster_size` objects has formed (`treeCut.R`, `nMergeBelowCut`).
+    /// R returns all zeros when fewer than `min_cluster_size` merges lie at or
+    /// below the cut, even if a branch of `min_cluster_size` objects has formed
+    /// (`treeCut.R`, `nMergeBelowCut`).
     #[test]
     fn test_fewer_merges_below_cut_than_min_cluster_size_gives_no_clusters() {
         use early_exit_fx::*;
@@ -543,7 +615,8 @@ mod oracle_parity {
         }
     }
 
-    /// Partitions equal up to label numbering; label 0 (unassigned) must match exactly.
+    /// Partitions equal up to label numbering; label 0 (unassigned) must match
+    /// exactly.
     ///
     /// ### Params
     ///
@@ -569,7 +642,8 @@ mod oracle_parity {
         true
     }
 
-    /// Runs every `(deep_split, min_cluster_size)` case of one fixture against R's criteria and labels.
+    /// Runs every `(deep_split, min_cluster_size)` case of one fixture against
+    /// R's criteria and labels.
     ///
     /// ### Params
     ///
@@ -647,6 +721,7 @@ mod oracle_parity {
 
     macro_rules! scenario {
         ($test:ident, $name:literal, $pre:ident) => {
+            /// Checks every case of one fixture scenario against R.
             #[test]
             fn $test() {
                 let labels: Vec<&[u8]> =

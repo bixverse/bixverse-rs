@@ -317,6 +317,7 @@ mod tests {
         xs.iter().map(|x| x.parse().unwrap()).collect()
     }
 
+    /// A raw slot reports its own gene number and layout, not those of `X`.
     #[test]
     fn test_h5ad_slot_dimensions_take_the_slot_layout_and_genes() {
         let file = NamedTempFile::with_suffix(".h5ad")
@@ -421,6 +422,7 @@ mod tests {
         assert_eq!(read_h5_strings(&dense, "var/_index").unwrap(), ["g1", "g2"]);
     }
 
+    /// Layer slots error if the layer names are unreadable; `X` is still found.
     #[test]
     fn test_detect_refuses_layers_without_readable_names() {
         let file = NamedTempFile::with_suffix(".h5ad")

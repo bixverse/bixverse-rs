@@ -30,6 +30,15 @@ use crate::sc_utils::simd::*;
 use crate::sc_utils::utils_tree::*;
 use bixverse_core::ml::clustering::k_means::*;
 
+////////////
+// Consts //
+////////////
+
+/// Knuth's multiplicative constant. Mixes a batch or gene counter into the base
+/// seed, so that neighbours get well-separated tree seeds. The GPU path uses
+/// the same stride.
+pub const BATCH_SEED_STRIDE: usize = 2_654_435_761;
+
 /// How many genes to test for in one go
 pub const SCENIC_GENE_CHUNK_SIZE: usize = 1024;
 
@@ -40,6 +49,13 @@ pub const MULTI_OUTPUT_BATCH: usize = 64;
 
 /// Share of the TFs a GRNBoost2 split looks at by default, as in arboreto.
 const GBM_FEATURE_FRACTION: f32 = 0.1;
+
+/// Variance below which a GRNBoost2 node is constant up to rounding and not
+/// split any further.
+const MIN_NODE_VARIANCE: f32 = 1e-10;
+
+/// Bins of a [`QuantisedStore`], whose values are `u8`.
+const N_BINS: usize = 256;
 
 ///////////
 // Enums //
@@ -206,7 +222,7 @@ impl Default for ExtraTreesConfig {
             min_samples_leaf: 50,
             n_features_split: 0,
             n_thresholds: 1,
-            max_depth: Some(10),
+            max_depth: Some(8),
             subsample_frac: None,
         }
     }
@@ -284,7 +300,7 @@ impl Default for RandomForestConfig {
             n_features_split: 0,
             subsample_rate: 0.632,
             bootstrap: false,
-            max_depth: Some(10),
+            max_depth: Some(8),
             subsample_frac: None,
         }
     }
@@ -502,7 +518,7 @@ struct MultiScratch {
     /// Per-bin Y sums of the current feature; all zero between features.
     hist: Vec<TargetRow>,
     /// Per-bin sample counts of the current feature.
-    counts: [u32; 256],
+    counts: [u32; N_BINS],
     /// Per-target mean of Y in the node.
     means: TargetRow,
     /// Y sums on one side of the best split so far.
@@ -539,8 +555,8 @@ impl MultiScratch {
             partitions: PartitionBuffers::new(n_samples),
             bins: vec![0; n_samples],
             kept: vec![0; n_samples],
-            hist: vec![[0.0; MULTI_OUTPUT_BATCH]; 256],
-            counts: [0; 256],
+            hist: vec![[0.0; MULTI_OUTPUT_BATCH]; N_BINS],
+            counts: [0; N_BINS],
             means: [0.0; MULTI_OUTPUT_BATCH],
             best_sums: [0.0; MULTI_OUTPUT_BATCH],
         }
@@ -993,7 +1009,7 @@ struct GbmBuffers {
     /// Partition buffers for the training and out-of-bag samples.
     partitions: PartitionBuffers,
     /// Histogram of the current feature.
-    hist: [BinStat; 256],
+    hist: [BinStat; N_BINS],
     /// Residual and count 1 of every training cell of the current node, zero
     /// everywhere else. Lets a scan over a feature's non-zero cells add cells
     /// outside the node as nothing instead of branching on membership.
@@ -1017,7 +1033,7 @@ impl GbmBuffers {
         Self {
             feat_buf: (0..n_features).collect(),
             partitions: PartitionBuffers::new(n_samples),
-            hist: [BinStat::default(); 256],
+            hist: [BinStat::default(); N_BINS],
             in_node: vec![BinStat::default(); n_samples],
             residuals: Vec::with_capacity(n_samples),
         }
@@ -1036,7 +1052,7 @@ impl GbmBuffers {
     /// * `samples` - Training samples of the node.
     #[inline]
     fn fill_histogram(&mut self, x: &QuantisedStore, feature: usize, samples: &[u32]) {
-        self.hist = [BinStat::default(); 256];
+        self.hist = [BinStat::default(); N_BINS];
         let (cells, bins) = x.non_zero(feature);
         if cells.len() <= samples.len() {
             for (&c, &b) in cells.iter().zip(bins) {
@@ -1079,7 +1095,7 @@ impl GbmBuffers {
     ) {
         let mut sum_right = 0.0f32;
         let mut n_right = 0u32;
-        for bin in (1..256).rev() {
+        for bin in (1..N_BINS).rev() {
             let stat = self.hist[bin];
             if stat.n == 0 {
                 continue;
@@ -1158,7 +1174,7 @@ fn build_gbm_node(
     };
     if depth < config.max_depth
         && n >= 2 * min_samples_leaf
-        && node_variance(sum, sum_sq, n) >= 1e-10
+        && node_variance(sum, sum_sq, n) >= MIN_NODE_VARIANCE
     {
         for (&s, &r) in train.iter().zip(&bufs.residuals) {
             bufs.in_node[s as usize] = BinStat { sum: r, n: 1 };
@@ -1695,65 +1711,10 @@ pub fn batch_genes<S: SingleCellReading>(
     }
 }
 
-/// Remove each TF's importance for itself and rescale its row to the old sum.
-///
-/// A batch of targets shares its trees, so a tree ensemble cannot leave one
-/// target's own column out at fit. A gene's expression predicts itself, so its
-/// score is dropped afterwards instead.
-///
-/// ### Params
-///
-/// * `importance` - `(n_genes, n_tfs)` importance matrix, changed in place.
-/// * `gene_indices` - Gene of each row.
-/// * `tf_columns` - Column of each TF gene.
-pub fn drop_self_importance(
-    importance: &mut Mat<f32>,
-    gene_indices: &[usize],
-    tf_columns: &FxHashMap<usize, usize>,
-) {
-    for (row, gene) in gene_indices.iter().enumerate() {
-        let Some(&col) = tf_columns.get(gene) else {
-            continue;
-        };
-        let own = importance[(row, col)];
-        importance[(row, col)] = 0.0;
-        let rest: f32 = (0..importance.ncols()).map(|c| importance[(row, c)]).sum();
-        if own > 0.0 && rest > 0.0 {
-            let scale = (own + rest) / rest;
-            for c in 0..importance.ncols() {
-                importance[(row, c)] *= scale;
-            }
-        }
-    }
-}
-
 /////////////////////
 // Fit type choice //
 /////////////////////
 
-/// Multi-output RF/ET path: genes are batched and fitted with shared tree
-/// structure across targets within each batch.
-///
-/// ### Params
-///
-/// * `reader` - Reader for target gene I/O.
-/// * `cell_set` - Set of active cell IDs for filtering.
-/// * `cell_indices` - Cell indices as a slice (forwarded to `batch_genes`).
-/// * `gene_indices` - Target gene indices.
-/// * `tf_data` - Quantised TF feature store.
-/// * `n_cells` - Number of active cells.
-/// * `n_tfs` - Number of TFs (features).
-/// * `n_genes` - Number of target genes.
-/// * `scenic_params` - SCENIC configuration.
-/// * `seed` - Base random seed.
-/// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
-///   verbosity.
-/// * `start_total` - Timer from the top-level call for elapsed reporting.
-///
-/// ### Returns
-///
-/// A `Mat<f32>` of shape `(n_genes, n_tfs)` containing normalised
-/// per-target feature importances.
 /// Assemble per-gene importance vectors into a genes x TFs matrix.
 ///
 /// Rows shorter than `n_tfs` are zero-padded.
@@ -1909,7 +1870,7 @@ fn run_scenic_multi_output<S: SingleCellReading>(
     let batch_results: Vec<(usize, Vec<Vec<f32>>)> = (0..total_batches)
         .into_par_iter()
         .map(|batch_idx| {
-            let batch_seed = seed.wrapping_add(batch_idx.wrapping_mul(2654435761));
+            let batch_seed = seed.wrapping_add(batch_idx.wrapping_mul(BATCH_SEED_STRIDE));
             let imp = fit_multi_trees_sparse(
                 col_batches[batch_idx],
                 tf_data,
@@ -2045,7 +2006,7 @@ fn run_scenic_gbm<S: SingleCellReading>(
         .par_iter()
         .enumerate()
         .map(|(gene_idx, target)| {
-            let gene_seed = seed.wrapping_add(gene_idx.wrapping_mul(2654435761));
+            let gene_seed = seed.wrapping_add(gene_idx.wrapping_mul(BATCH_SEED_STRIDE));
             let self_feature = tf_columns.get(&gene_indices[gene_idx]).copied();
             let imp = fit_gbm(target, tf_data, n_cells, config, self_feature, gene_seed)?;
 
@@ -2205,8 +2166,9 @@ fn run_scenic_multi_output_streaming<S: SingleCellReading>(
         let batch_results: Vec<(usize, Vec<Vec<f32>>)> = (0..n_batches_this_chunk)
             .into_par_iter()
             .map(|local_batch_idx| {
-                let batch_seed = seed
-                    .wrapping_add((global_batch_offset + local_batch_idx).wrapping_mul(2654435761));
+                let batch_seed = seed.wrapping_add(
+                    (global_batch_offset + local_batch_idx).wrapping_mul(BATCH_SEED_STRIDE),
+                );
                 let cols =
                     &sparse_columns[col_offsets[local_batch_idx]..col_offsets[local_batch_idx + 1]];
                 let imp = fit_multi_trees_sparse(cols, tf_data, n_cells, config, batch_seed)?;
@@ -2352,8 +2314,8 @@ fn run_scenic_gbm_streaming<S: SingleCellReading>(
             .par_iter()
             .enumerate()
             .map(|(local_idx, target)| {
-                let gene_seed =
-                    seed.wrapping_add((global_gene_offset + local_idx).wrapping_mul(2654435761));
+                let gene_seed = seed
+                    .wrapping_add((global_gene_offset + local_idx).wrapping_mul(BATCH_SEED_STRIDE));
                 let self_feature = tf_columns.get(&io_chunk[local_idx]).copied();
                 let imp = fit_gbm(target, tf_data, n_cells, config, self_feature, gene_seed)?;
 
@@ -2602,6 +2564,38 @@ impl TryFrom<ScenicParamsSpec> for ScenicParams {
 /////////////////////////
 // Importance matrices //
 /////////////////////////
+
+/// Remove each TF's importance for itself and rescale its row to the old sum.
+///
+/// A batch of targets shares its trees, so a tree ensemble cannot leave one
+/// target's own column out at fit. A gene's expression predicts itself, so its
+/// score is dropped afterwards instead.
+///
+/// ### Params
+///
+/// * `importance` - `(n_genes, n_tfs)` importance matrix, changed in place.
+/// * `gene_indices` - Gene of each row.
+/// * `tf_columns` - Column of each TF gene.
+pub fn drop_self_importance(
+    importance: &mut Mat<f32>,
+    gene_indices: &[usize],
+    tf_columns: &FxHashMap<usize, usize>,
+) {
+    for (row, gene) in gene_indices.iter().enumerate() {
+        let Some(&col) = tf_columns.get(gene) else {
+            continue;
+        };
+        let own = importance[(row, col)];
+        importance[(row, col)] = 0.0;
+        let rest: f32 = (0..importance.ncols()).map(|c| importance[(row, c)]).sum();
+        if own > 0.0 && rest > 0.0 {
+            let scale = (own + rest) / rest;
+            for c in 0..importance.ncols() {
+                importance[(row, c)] *= scale;
+            }
+        }
+    }
+}
 
 /// One retained TF to gene link: `(gene row, TF column, importance)`.
 pub type ImportanceLink = (usize, usize, f64);
@@ -2873,7 +2867,8 @@ pub fn scenic_gene_filter<S: SingleCellReading>(
 /// * `reader` - Reader over the sparse gene expression store.
 /// * `cell_indices` - Indices of cells to use.
 /// * `gene_indices` - Target gene indices.
-/// * `tf_indices` - Transcription factor gene indices (predictors), no duplicates.
+/// * `tf_indices` - Transcription factor gene indices (predictors), no
+///   duplicates.
 /// * `scenic_params` - Reference to the SCENIC parameters.
 /// * `seed` - Base random seed for reproducibility.
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -2955,7 +2950,8 @@ pub fn run_scenic_grn<S: SingleCellReading>(
 /// * `reader` - Reader over the sparse gene expression store.
 /// * `cell_indices` - Indices of cells to use.
 /// * `gene_indices` - Target gene indices.
-/// * `tf_indices` - Transcription factor gene indices (predictors), no duplicates.
+/// * `tf_indices` - Transcription factor gene indices (predictors), no
+///   duplicates.
 /// * `scenic_params` - Reference to the SCENIC parameters.
 /// * `seed` - Base random seed for reproducibility.
 /// * `verbose` - If `0` -> silent or `1` for normal verbosity, `2` for detailed
@@ -3095,6 +3091,16 @@ mod tests {
     // ---- split search ----
 
     /// A node with sparse targets that follow the first of three features.
+    ///
+    /// ### Params
+    ///
+    /// * `n` - Number of cells.
+    /// * `n_targets` - Number of targets.
+    ///
+    /// ### Returns
+    ///
+    /// The three quantised features, the sparse targets and the same targets
+    /// dense.
     fn split_fixture(n: usize, n_targets: usize) -> (QuantisedStore, SparseYBatch, Vec<Vec<f32>>) {
         let mut rng = SmallRng::seed_from_u64(9);
         let x: Vec<u8> = (0..3 * n)
@@ -3133,6 +3139,18 @@ mod tests {
 
     /// Variance reduction of a split from its definition, in `f64`; `None` when
     /// a child is too small.
+    ///
+    /// ### Params
+    ///
+    /// * `y` - Dense target over all cells.
+    /// * `col` - Bins of one feature over all cells.
+    /// * `samples` - Cells of the node.
+    /// * `threshold` - Largest bin that goes left.
+    /// * `min_leaf` - Smallest child allowed.
+    ///
+    /// ### Returns
+    ///
+    /// The variance reduction.
     fn naive_reduction(
         y: &[f32],
         col: &[u8],
@@ -3380,8 +3398,7 @@ mod tests {
 
     /// An all-zero target has no variance to explain, so no TF picks up spurious importance.
     #[test]
-    fn fit_grnboost2_early_stopping() {
-        // Pure noise target: all zero. Early stopping should kick in fast.
+    fn fit_grnboost2_constant_target_has_no_importance() {
         let n_cells = 100;
         let n_features = 2;
         let mut rng = SmallRng::seed_from_u64(99);
@@ -3413,8 +3430,6 @@ mod tests {
 
         let imp = fit_grnboost2_sparse(&target, &store, n_cells, &config, 0).unwrap();
 
-        // With zero target, importances should all be zero (no variance to
-        // reduce) or the function should terminate quickly.
         let total: f32 = imp.iter().sum();
         assert!(
             total < 1e-6,
@@ -3451,7 +3466,11 @@ mod tests {
             cs_type: CompressedSparseFormat::Csc,
             len: n_cells,
         };
-        let config = GradientBoostingConfig::default();
+        // the default leaf size would leave no cell out of the subsample here
+        let config = GradientBoostingConfig {
+            min_samples_leaf: 5,
+            ..GradientBoostingConfig::default()
+        };
         let a = fit_grnboost2_sparse(&target, &store, n_cells, &config, 42).unwrap();
         let b = fit_grnboost2_sparse(&target, &store, n_cells, &config, 42).unwrap();
         assert_eq!(a, b, "same seed should produce identical results");
@@ -3459,11 +3478,23 @@ mod tests {
 
     // ---- a TF never predicts itself ----
 
-    /// Genes 0..3 are TFs, listed out of order so that column and gene id differ.
-    /// Gene 1 and gene 3 follow gene 0, gene 4 follows gene 2.
+    /// Genes 0..3 are TFs, listed out of order so that column and gene id
+    /// differ. Gene 1 and gene 3 follow gene 0, gene 4 follows gene 2.
     const SELF_TFS: [usize; 3] = [2, 0, 1];
 
     /// TF importances for `genes`, run through the public entry points.
+    ///
+    /// ### Params
+    ///
+    /// * `n_cells` - Number of cells.
+    /// * `learner` - Regression learner.
+    /// * `streaming` - Whether to use the streaming driver.
+    /// * `genes` - Target genes, one row each.
+    /// * `tfs` - TF genes, one column each.
+    ///
+    /// ### Returns
+    ///
+    /// The `genes x tfs` importances.
     fn run_self_fixture(
         n_cells: usize,
         learner: RegressionLearner,
@@ -3512,6 +3543,11 @@ mod tests {
     }
 
     /// Importance of a TF on itself is zero and the real driver comes first.
+    ///
+    /// ### Params
+    ///
+    /// * `imp` - Importances of all five genes against [SELF_TFS].
+    /// * `label` - Case named in a failure.
     fn assert_no_self_prediction(imp: &Mat<f32>, label: &str) {
         for (col, &tf) in SELF_TFS.iter().enumerate() {
             assert_eq!(imp[(tf, col)], 0.0, "{label}: TF {tf} predicts itself");
@@ -3525,6 +3561,12 @@ mod tests {
 
     /// GRNBoost2 leaves the target out at fit, so a TF's row must match the row
     /// of a run without that TF.
+    ///
+    /// ### Params
+    ///
+    /// * `n_cells` - Number of cells.
+    /// * `learner` - Regression learner.
+    /// * `streaming` - Whether to use the streaming driver.
     fn assert_as_if_absent(n_cells: usize, learner: &RegressionLearner, streaming: bool) {
         for &tf in &SELF_TFS {
             let rest: Vec<usize> = SELF_TFS.iter().copied().filter(|&g| g != tf).collect();
@@ -3544,6 +3586,11 @@ mod tests {
     }
 
     /// Without its own score, a TF row still sums to one.
+    ///
+    /// ### Params
+    ///
+    /// * `imp` - Importances with one column per TF of [SELF_TFS].
+    /// * `label` - Case named in a failure.
     fn assert_rows_sum_to_one(imp: &Mat<f32>, label: &str) {
         for &tf in &SELF_TFS {
             let sum: f32 = (0..SELF_TFS.len()).map(|c| imp[(tf, c)]).sum();
@@ -3594,7 +3641,8 @@ mod tests {
         let rows = [[0.75f32, 0.25], [0.5, 0.5], [0.0, 1.0]];
         let mut imp = Mat::from_fn(3, 2, |i, j| rows[i][j]);
         let tf_columns: FxHashMap<usize, usize> = [(7, 0), (9, 1)].into_iter().collect();
-        // gene 7 is the TF in column 0, gene 3 is no TF, gene 9 is the TF in column 1
+        // gene 7 is the TF in column 0, gene 3 is no TF, gene 9 is the TF in
+        // column 1
         drop_self_importance(&mut imp, &[7, 3, 9], &tf_columns);
         let got: Vec<[f32; 2]> = (0..3).map(|i| [imp[(i, 0)], imp[(i, 1)]]).collect();
         assert_eq!(got, [[0.0, 1.0], [0.5, 0.5], [0.0, 0.0]]);
@@ -3602,7 +3650,8 @@ mod tests {
 
     // ---- too few cells ----
 
-    /// Below `2 * min_samples_leaf` cells every learner errors, on both drivers.
+    /// Below `2 * min_samples_leaf` cells every learner errors, on both
+    /// drivers.
     #[test]
     fn too_few_cells_is_an_error() {
         let (counts, indices) = (vec![1u32; 60 * 2], [0u32, 1].repeat(60));

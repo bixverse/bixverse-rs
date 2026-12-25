@@ -15,7 +15,11 @@ suppressPackageStartupMessages({
 args <- commandArgs(trailingOnly = TRUE)
 checkmate::assertCharacter(args, len = 1L)
 out_dir <- normalizePath(args[[1L]], mustWork = FALSE)
-dir.create(file.path(out_dir, "embeddings"), showWarnings = FALSE, recursive = TRUE)
+dir.create(
+  file.path(out_dir, "embeddings"),
+  showWarnings = FALSE,
+  recursive = TRUE
+)
 dir_sc <- file.path(out_dir, "sc")
 unlink(dir_sc, recursive = TRUE, force = TRUE)
 dir.create(dir_sc, showWarnings = FALSE, recursive = TRUE)
@@ -135,7 +139,10 @@ genes <- var_all[hvg_0 + 1L, .(store_idx = as.integer(gene_idx - 1L), gene_id)]
 stopifnot(identical(genes$store_idx, as.integer(hvg_0)))
 # the h5ad var index is the Ensembl id; check both files carry every HVG
 h5_var <- purrr::map(h5ad_paths, \(p) read_h5ad_metadata(p)$var[[".id"]])
-stopifnot(all(genes$gene_id %in% h5_var[[1L]]), all(genes$gene_id %in% h5_var[[2L]]))
+stopifnot(
+  all(genes$gene_id %in% h5_var[[1L]]),
+  all(genes$gene_id %in% h5_var[[2L]])
+)
 genes[, h5ad_var := gene_id]
 fwrite(genes, file.path(out_dir, "genes.tsv"), sep = "\t")
 
@@ -163,5 +170,8 @@ for (nm in c("pca", "harmony")) {
 
 message(sprintf(
   "kept %d / %d cells, %d genes in store, %d HVGs",
-  nrow(cells), nrow(obs_all), nrow(var_all), nrow(genes)
+  nrow(cells),
+  nrow(obs_all),
+  nrow(var_all),
+  nrow(genes)
 ))

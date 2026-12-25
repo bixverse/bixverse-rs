@@ -77,7 +77,7 @@ const GENE_BATCH_SIZE: usize = 64;
 const N_TREES: usize = 250;
 
 /// Maximum tree depth.
-const MAX_DEPTH: usize = 10;
+const MAX_DEPTH: usize = 8;
 
 /// Minimum samples per leaf.
 const MIN_SAMPLES_LEAF: usize = 50;
@@ -136,6 +136,10 @@ fn env_list(name: &str, default: &str) -> Vec<String> {
 }
 
 /// Cell counts to run, from `SCENIC_BENCH_CELLS`.
+///
+/// ### Returns
+///
+/// The cell counts, the default set if the variable is unset.
 fn cell_counts() -> Vec<usize> {
     env_list("SCENIC_BENCH_CELLS", CELL_COUNTS)
         .iter()
@@ -144,6 +148,14 @@ fn cell_counts() -> Vec<usize> {
 }
 
 /// Whether `SCENIC_BENCH_ONLY` selects the row `id`.
+///
+/// ### Params
+///
+/// * `id` - Row label
+///
+/// ### Returns
+///
+/// `true` if the variable is unset or one of its entries is part of `id`.
 fn wanted(id: &str) -> bool {
     let only = env_list("SCENIC_BENCH_ONLY", "");
     only.is_empty() || only.iter().any(|o| id.contains(o.as_str()))
@@ -151,6 +163,14 @@ fn wanted(id: &str) -> bool {
 
 /// Genes regressed in the end-to-end matrix: the last `SCENIC_BENCH_TARGETS`
 /// of the `n_genes` columns, all of them by default.
+///
+/// ### Params
+///
+/// * `n_genes` - Columns of the matrix
+///
+/// ### Returns
+///
+/// The gene indices.
 fn e2e_genes(n_genes: usize) -> Vec<usize> {
     let n = std::env::var("SCENIC_BENCH_TARGETS")
         .ok()

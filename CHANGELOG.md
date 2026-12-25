@@ -5,34 +5,59 @@
 Faster SCENIC on the CPU and GPU, and fixes to its GRN step and to cisTarget.
 SCENIC importances differ at the same seed for all three learners. Faster NMF
 on the CPU, cNMF gene scores, and comparisons of NMF programmes between groups,
-fits and samples. NMF results do not change.
+fits and samples. NMF results do not change. hdWGCNA networks. AnnData loads
+read the genes of their own slot and refuse damaged input.
 
 ### Breaking
 
 - Removed the full-histogram GRNBoost2 path: `fit_grnboost2_full_hist`,
   `fit_grnboost2_sampled`, `build_gbm_node`, `NodeHistograms`, `HistogramPool`,
   `GbmSplitInfo` and `GbmScratch`. Use `fit_grnboost2_sparse`.
-- Removed `accumulate_f32_simd` and `evaluate_split_score_f32_simd`.
+- Removed `accumulate_f32_simd`, `evaluate_split_score_f32_simd`,
+  `elementwise_mul_simd`, `fused_mul_add_simd`, `EarlyStopMonitor::reset`,
+  `QuantisedStore::from_row_major` and the `feature_min` / `feature_range` fields.
+- Removed `fit_extra_trees_gpu_single`. Use `fit_multi_trees_gpu`.
 - `QuantisedStore` is built through its constructors, no longer as a struct
   literal.
 - `hals_sweep_cols` takes a `c_mat` with contiguous columns, as a `Mat` view
   has, and panics otherwise.
+- `ColumnData` and `ParquetColumnType` have a new `BigInt` variant.
+- The h5ad writers error when the gene count or layout passed in is not the
+  slot's own. For `raw.X` and layers take both from `get_h5ad_slot_dimensions`,
+  not from `X`.
 
 ### Features
 
+- `methods::hdwgcna`: soft-power table, network construction, module eigengenes
+  and kME as hdWGCNA and WGCNA compute them, on `f32` or `f64`.
+- `methods::dynamic_tree_cut`: dynamicTreeCut's hybrid cut, without the PAM
+  stage.
+- `methods::module_programmes`: kME, eigengene order, reassignment, hub genes
+  and names for the modules of any method.
+- `get_h5ad_slot_dimensions` and `FrameKind::RawVar` read the dimensions and the
+  genes of `raw.X`.
+- `store::publish::publish_files` moves the finished files of a store into
+  place, and puts the old ones back on an error.
 - `sc_analysis::nmf_scores`: cNMF's gene scores and TPM spectra of NMF
   programmes, streamed from the store (`spectra_score`), and its final usage
   refit (`refit_usage_tpm`).
 - `methods::nmf_usage_test::usage_test`: compares programme usage between two
   groups of samples, paired or not, by exact or sampled permutation of the
   samples.
-- `methods::nmf_programs`: `match_programs` pairs the programmes of two fits,
-  `meta_programs` builds meta-programmes across samples after Gavish et al.
+- `methods::nmf_programmes`: `match_programmes` pairs the programmes of two
+  fits, `meta_programmes` builds meta-programmes across samples after Gavish et
+  al.
 - `SparseInput::from_owned` and `nmf_process_sparse_owned` take the matrix
   instead of copying it.
 
 ### Changed
 
+- `RandomForestConfig` and `ExtraTreesConfig` default to `max_depth` 8, was 10,
+  as in R and Python. Results differ on the defaults.
+- `calc_tom` allocates one matrix instead of two. Results are unchanged.
+- Integer columns of `obs` and `var` beyond the `i32` range are kept as `i64`.
+  They were NULL before. A column with values beyond `i64` is skipped.
+- Store reads check every chunk against its checksum and error on a mismatch.
 - GRNBoost2 with `n_features_split = 0` tries a tenth of the TFs per split, as
   arboreto does, not all of them. Results differ.
 - SCENIC RandomForest, ExtraTrees and GRNBoost2 are faster on the CPU, and
@@ -55,6 +80,19 @@ fits and samples. NMF results do not change.
 - GPU SCENIC no longer drops nodes that could still split, and draws each TF at
   most once per node. Results differ.
 - GPU SCENIC errors on inputs too large for its 32-bit indices.
+- The early stopping of GRNBoost2 no longer panics with a window of 0.
+- GPU SCENIC counts all its buffers when it picks the wave size, and errors on
+  batches of more than 64 targets.
+- h5ad counts in `raw.X` or a layer load with their own genes and layout. They
+  were labelled with the genes of `X`.
+- Loading log-normalised h5ad counts errors when the values do not rebuild into
+  whole counts, or all rebuild into multiples of one number. Half-precision
+  norms and size factors (with a target size of 1) are accepted.
+- Fractional or negative counts, truncated bgzf files and mtx files whose
+  entries do not match the header error.
+- An h5ad identifier taken from a numeric column is stored as a string, and a
+  missing identifier errors.
+- `obs` and `var` written by newer anndata versions load with their index.
 - `nnls_gram` no longer hangs when rounding leaves the blocking variable just
   above zero. Other input gives the same results.
 

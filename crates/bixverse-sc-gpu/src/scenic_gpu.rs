@@ -39,8 +39,8 @@ use bixverse_sc::sc_utils::utils_tree::*;
 /// Parameters for the GPU multi-tree SCENIC driver.
 pub struct ScenicGpuParams {
     /// VRAM ceiling (bytes) for the per-wave tensors. The wave scheduler halves
-    /// the wave size from 64 until its byte cost fits under this budget; an error
-    /// is returned only when a single-tree wave still busts it.
+    /// the wave size from 64 until its byte cost fits under this budget; an
+    /// error is returned only when a single-tree wave still busts it.
     ///
     /// Default: 4 GB. Shrink on 8 GB adapters that host other workloads;
     /// raise on 16 GB+ adapters to keep the wave wide.
@@ -81,8 +81,8 @@ const DEFAULT_WAVE_SIZE: usize = 64;
 const MAX_PLANES_PER_CUBE: u32 = 32;
 
 /// Slots of the shared-memory buffer matching samples are compacted into. Two
-/// tiles: it is drained once a tile's worth is in, and one more tile is added at
-/// a time.
+/// tiles: it is drained once a tile's worth is in, and one more tile is added
+/// at a time.
 const COMPACT_SLOTS: u32 = 2 * WORKGROUP_128;
 
 /// Smallest variance reduction, summed over targets, that counts as a split.
@@ -99,23 +99,22 @@ const MIN_SPLIT_SCORE: f32 = 1e-10;
 ///
 /// This is an occupancy knob, not just a capacity bound. The kernel is latency
 /// bound, so what matters is how many workgroups fit into threadgroup memory at
-/// once. This value leaves room for two on a 32 KB budget. Fewer slots would fit
-/// more, but at a full batch that means coarser bins, and accuracy falls while
-/// the speed saturates.
+/// once. This value leaves room for two on a 32 KB budget. Fewer slots would
+/// fit more, but at a full batch that means coarser bins, and accuracy falls
+/// while the speed saturates.
 const SMEM_HIST_SLOTS: u32 = 2176;
 
 /// Samples processed per iteration of the fused accumulate loop.
 ///
 /// A latency knob: the loop is bound on the per-sample dense-Y fetch and only
-/// one workgroup fits per core, so the fix is several fetches in flight at once.
-/// Measured on `rf_32t` (GPU seconds): 1 -> 0.46, 4 -> 0.26, 8 -> 0.23,
-/// 16 -> 0.22, and 24 and 32 give nothing further. 16 over 32 for the smaller
-/// register footprint.
+/// one workgroup fits per core, so the fix is several fetches in flight at
+/// once. The gain saturates, and a smaller value keeps the register footprint
+/// down.
 const RF_UNROLL: u32 = 16;
 
 /// Samples per iteration when a thread walks a node's bins. Each bin takes two
-/// dependent loads, so several are kept in flight like in [`RF_UNROLL`]. Smaller
-/// than that one, as a thread sees only every 128th sample of a node.
+/// dependent loads, so several are kept in flight like in [`RF_UNROLL`].
+/// Smaller than that one, as a thread sees only every 128th sample of a node.
 const GATHER_UNROLL: u32 = 8;
 
 /// Samples per workgroup when summing the root's Y. Small enough that a wave
@@ -128,20 +127,21 @@ const ROOT_BLOCK: u32 = 1024;
 /// barriers whatever its size.
 const ET_TILE: u32 = 2;
 
-/// Slots of the ExtraTrees compaction buffer: two tiles, like [`COMPACT_SLOTS`].
+/// Slots of the ExtraTrees compaction buffer: two tiles, like
+/// [`COMPACT_SLOTS`].
 const ET_COMPACT_SLOTS: u32 = 2 * ET_TILE * WORKGROUP_128;
 
 /// Low bits of a gathered sample that hold its multiplicity. The id sits above
-/// them, so one load gets both. A bootstrap draws a sample a handful of times at
-/// most.
+/// them, so one load gets both. A bootstrap draws a sample a handful of times
+/// at most.
 const MULT_BITS: u32 = 8;
 
 /// Mask for the multiplicity of a gathered sample.
 const MULT_MASK: u32 = (1 << MULT_BITS) - 1;
 
-/// Most nodes at a level for which [`scatter_node_samples()`] reserves slots per
-/// plane. With few nodes all samples queue for the same counters; with many the
-/// counters are free and a round per node costs more than it saves.
+/// Most nodes at a level for which [`scatter_node_samples()`] reserves slots
+/// per plane. With few nodes all samples queue for the same counters; with many
+/// the counters are free and a round per node costs more than it saves.
 const PLANE_SCATTER_NODES: usize = 8;
 
 /// Sentinel for "no node" / "no valid split" / "no child" in the u32-typed
@@ -371,9 +371,9 @@ fn argmax_takes_mate(cur_valid: u32, cur_score: f32, mate_valid: u32, mate_score
 /// Recompute the winning split's left-child Y sums from the node's actual
 /// samples.
 ///
-/// [`build_score_rf_fused()`] leaves only the winner's threshold behind. This is
-/// one pass over the node's gathered samples per (node, tree) rather than per
-/// (slot, node, tree), so it costs `1/k_feats` of a histogram build.
+/// [`build_score_rf_fused()`] leaves only the winner's threshold behind. This
+/// is one pass over the node's gathered samples per (node, tree) rather than
+/// per (slot, node, tree), so it costs `1/k_feats` of a histogram build.
 ///
 /// Reads the dense Y so target sits on the thread axis and the loads coalesce.
 /// Values differ in the last f32 place from the histogram-derived ones: this
@@ -403,8 +403,8 @@ fn argmax_takes_mate(cur_valid: u32, cur_score: f32, mate_valid: u32, mate_score
 ///
 /// ### Returns
 ///
-/// `split_y_sums_l` written for every node that took a split; leaves are left untouched, matching what `accumulate_importance`
-/// already skips.
+/// `split_y_sums_l` written for every node that took a split; leaves are left
+/// untouched, matching what `accumulate_importance` already skips.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn finalise_split_stats_rf(
@@ -510,11 +510,9 @@ pub fn finalise_split_stats_rf(
 // RandomForest, fused  //
 //////////////////////////
 
-// One kernel replacing the three DRAM-histogram kernels this path used to run
-// (build, prefix sum, threshold sweep), which between them were 91% of
-// RandomForest GPU time. The histogram lives in threadgroup memory and never
-// reaches DRAM, the prefix sum is a register carry, and the threshold sweep
-// reads the result in place.
+// One kernel for the histogram build, prefix sum and threshold sweep. The
+// histogram lives in threadgroup memory and never reaches DRAM, the prefix sum
+// is a register carry, and the threshold sweep reads the result in place.
 //
 // The shared-memory budget is bought by keeping no sum-of-squares histogram
 // (see the score note on `build_score_rf_fused`) and coarsening the bin axis to
@@ -525,8 +523,8 @@ pub fn finalise_split_stats_rf(
 /// The GPU is free to bin more coarsely than the shared `QuantisedStore`,
 /// because the winning threshold is widened back into fine bin space before
 /// anything downstream sees it. Coarsening only where the budget forces it
-/// means small-target batches keep the full 256 bins for free: at 8 targets
-/// this returns 256, at 32 it returns 128, at the production 64 it returns 32.
+/// means small-target batches keep the full 256 bins for free: at 7 targets
+/// this returns 256, at 32 it returns 64, at 64 it returns 32.
 ///
 /// ### Params
 ///
@@ -563,9 +561,8 @@ pub const fn fused_rf_smem_bytes() -> usize {
 
 // 16352 is wgpu's `downlevel_defaults()` threadgroup-memory floor, the tightest
 // budget any backend we ship on reports (plain `Limits::defaults()` gives
-// 16384). The fused kernel asks for 14976, so there is little slack to
-// spend. Busting it means real devices start failing `require_fused_rf`,
-// and the DRAM histogram path they used to fall back to has been deleted, so
+// 16384). The fused kernel sits close below it. Busting it means real devices
+// start failing `require_fused_rf`, and there is no other RandomForest path, so
 // raise the slot count only alongside a matching cut elsewhere in the kernel's
 // shared memory.
 const _: () = assert!(
@@ -620,18 +617,16 @@ fn require_fused_rf(client: &Client) -> Result<(), ScGpuErrors> {
 ///
 /// **Accumulation needs no atomics.** Every thread walks the *same* sample and
 /// thread `k` owns target `k`, so no two threads ever touch the same histogram
-/// column. That is what removes the ~1.4e9 CAS retry loops the DRAM path pays.
+/// column.
 ///
 /// **The score needs no sums of squares.** With `d_k = syl_k - nl * mean_k`, a
 /// target's variance reduction is `d_k^2 / (nl * nr)`, so the left sums and the
 /// node totals are enough.
 ///
-/// Measured negative result: the scoring loop re-reads all `n_targets` node Y
-/// totals per candidate bin, ~4000 apparently redundant loads per workgroup.
-/// Staging them in shared memory first is worth nothing (10.53x to 10.60x,
-/// inside the noise) because every thread wants the same address and the
-/// hardware broadcasts it from cache. Occupancy here is shared-memory bound, so
-/// do not spend any on it.
+/// The scoring loop re-reads all `n_targets` node Y totals per candidate bin.
+/// Staging them in shared memory first is not worth it: every thread wants the
+/// same address and the hardware broadcasts it from cache. Occupancy here is
+/// shared-memory bound, so do not spend any on it.
 ///
 /// ### Params
 ///
@@ -1067,21 +1062,18 @@ pub fn reduce_slot_winners(
 // ExtraTrees direct //
 ///////////////////////
 
-// The histogram pipeline is pure waste for ExtraTrees: it builds a full
-// 256-bin x n_targets cumulative table per slot, then reads exactly one bin row
-// out of it, because ExtraTrees draws `n_thresholds` random thresholds per
-// (node, slot) and defaults to 1. Profiling put the histogram build at 69% and
-// its prefix sum at 31% of ExtraTrees GPU time.
+// A full `n_bins x n_targets` cumulative histogram per slot is pure waste for
+// ExtraTrees, which reads one bin row out of it per random threshold, and draws
+// `n_thresholds` (default 1) of them per (node, slot).
 //
 // So: reduce the node's bin range (scan_slot_bin_range), draw the threshold
 // from it, and accumulate the left-side statistics at that single threshold
-// (accumulate_split_stats_et). Per-level scratch drops from ~6.1 GiB to ~13 MB
-// at the reference shape, and the accumulation moves off global CAS-loop float
-// atomics (~1.4 billion per fit, which is where build_hist's time went) onto
-// registers with a shared-memory reduction.
+// (accumulate_split_stats_et). This keeps the per-level scratch small and
+// accumulates in registers with a shared-memory reduction rather than through
+// global CAS-loop float atomics.
 //
 // Needs Y dense rather than CSR-by-sample, which makes every Y read coalesced
-// across the target axis. At 64 targets that is ~2.5 MB at 10k cells.
+// across the target axis.
 
 /// Per-(tree, node, slot) min and max occupied bin, by reduction over the
 /// node's samples.
@@ -1097,7 +1089,8 @@ pub fn reduce_slot_winners(
 /// * `feature_data` - Quantised bins `[n_features, n_samples]` (u8 as u32)
 /// * `node_slices` - Node slice bounds `[wave_size, n_active_nodes, 2]`
 /// * `node_samples` - Gathered samples, packed `[wave_size, n_samples]`
-/// * `node_features` - Selected feature ids `[wave_size, n_active_nodes, k_feats]`
+/// * `node_features` - Selected feature ids
+///   `[wave_size, n_active_nodes, k_feats]`
 /// * `node_counts` - Per-node sample totals; nodes at 0 are skipped
 /// * `slot_min_bin` - Output first occupied bin per slot
 /// * `slot_max_bin` - Output last occupied bin per slot
@@ -1255,7 +1248,8 @@ pub fn scan_slot_bin_range(
 /// * `y_dense` - Dense Y `[n_samples, n_targets]`
 /// * `node_slices` - Node slice bounds `[wave_size, n_active_nodes, 2]`
 /// * `node_samples` - Gathered samples, packed `[wave_size, n_samples]`
-/// * `node_features` - Selected feature ids `[wave_size, n_active_nodes, k_feats]`
+/// * `node_features` - Selected feature ids
+///   `[wave_size, n_active_nodes, k_feats]`
 /// * `node_counts` - Per-node sample totals; nodes at 0 are skipped
 /// * `node_y_sums` - Per-node Y sums `[wave_size, n_active_nodes, n_targets]`
 /// * `tree_seeds` - Per-tree base seed `[wave_size]`
@@ -1743,13 +1737,14 @@ pub fn evaluate_splits_et_direct(
 /// Sum the root's Y over blocks of samples.
 ///
 /// One workgroup per (block, tree), so a wave fills the device instead of
-/// walking all samples in one workgroup per tree. [`init_root_stats()`] adds the
-/// blocks up.
+/// walking all samples in one workgroup per tree. [`init_root_stats()`] adds
+/// the blocks up.
 ///
 /// ### Params
 ///
 /// * `y_dense` - Dense Y `[n_samples, n_targets]`
-/// * `sample_multiplicity` - Per-tree sample multiplier `[wave_size, n_samples]`
+/// * `sample_multiplicity` - Per-tree sample multiplier
+///   `[wave_size, n_samples]`
 /// * `root_partials` - Output sums `[wave_size, n_blocks, n_targets]`
 /// * `n_samples` - Number of samples
 /// * `wave_size` - Trees in wave
@@ -2182,11 +2177,9 @@ pub fn zero_node_stats(
 ///
 /// The left child's stats are exactly the winning split's left-side totals
 /// that `evaluate_splits_*` already wrote; the right child's are the parent
-/// minus the left. This is what the CPU recursion does (it threads
-/// `left_y_sums` / `right_y_sums` down through `build_node_multi`), and
-/// it keeps [`init_root_stats()`] a level-0-only cost: re-deriving numbers the
-/// parent already holds would be the single largest wasted read in the level
-/// loop.
+/// minus the left. It keeps [`init_root_stats()`] a level-0-only cost:
+/// re-deriving numbers the parent already holds would be the single largest
+/// wasted read in the level loop.
 ///
 /// One workgroup per (parent node, tree), `WORKGROUP_128` wide. Thread 0
 /// writes both child counts; thread `tx` writes targets `tx, tx+wg, ...` for
@@ -2341,8 +2334,8 @@ pub fn init_sample_to_node(
 ///
 /// A slice is as long as the node's sample total. Under bootstrap that counts
 /// multiplicities, so it can be longer than the distinct samples that
-/// [`scatter_node_samples()`] writes, never shorter. The end starts out equal to
-/// the start and is the scatter's write cursor.
+/// [`scatter_node_samples()`] writes, never shorter. The end starts out equal
+/// to the start and is the scatter's write cursor.
 ///
 /// Serial over the nodes of a level and launched once per level, like the other
 /// node bookkeeping.
@@ -2350,7 +2343,8 @@ pub fn init_sample_to_node(
 /// ### Params
 ///
 /// * `node_counts` - Per-node sample totals `[wave_size, n_active_nodes]`
-/// * `node_slices` - Output `(start, end)` pairs `[wave_size, n_active_nodes, 2]`
+/// * `node_slices` - Output `(start, end)` pairs
+///   `[wave_size, n_active_nodes, 2]`
 /// * `wave_size` - Trees in wave
 /// * `n_active_nodes` - Active nodes at level
 ///
@@ -2688,7 +2682,7 @@ fn launch_rf_fused(
     // pick_gpu_bins guarantees this, but the kernel indexes shared memory with
     // runtime values against a comptime allocation, so an over-wide batch would
     // write past s_hist with no error anywhere. Cheap to state, and the margin
-    // is only 2176 against 2080 at the production shape.
+    // is small.
     debug_assert!(
         n_bins_gpu * (n_targets as u32 + 1) <= SMEM_HIST_SLOTS,
         "fused RF histogram wants {} slots of {SMEM_HIST_SLOTS}",
@@ -3003,14 +2997,17 @@ fn launch_accumulate_importance(
 /// * `client` - CubeCL compute client
 /// * `split_feature` - Winning feature id per node from `evaluate_splits_*`
 /// * `node_counts` - Per-node sample totals for this level
-/// * `left_child_id` - Output left child id per node `[wave_size, n_active_nodes]`
+/// * `split_n_left` - Per-node left-child count
+/// * `left_child_id` - Output left child id per node
+///   `[wave_size, n_active_nodes]`
 /// * `right_child_id` - Output right child id per node, same layout
 /// * `wave_size` - Trees in wave
 /// * `n_active_nodes` - Active nodes at this level
+/// * `min_samples_leaf` - A child can split only with twice this many samples
 ///
 /// ### Returns
 ///
-/// `()` — kernel is dispatched asynchronously via the client command queue.
+/// `()`. The kernel is dispatched asynchronously via the client command queue.
 #[allow(clippy::too_many_arguments)]
 fn launch_compute_child_ids(
     client: &Client,
@@ -3251,7 +3248,8 @@ fn launch_evaluate_splits_et_direct(
 ///
 /// * `client` - CubeCL compute client
 /// * `y_dense` - Dense Y `[n_samples, n_targets]`
-/// * `sample_multiplicity` - Per-tree sample multiplier `[wave_size, n_samples]`
+/// * `sample_multiplicity` - Per-tree sample multiplier
+///   `[wave_size, n_samples]`
 /// * `root_partials` - Scratch `[wave_size, n_blocks, n_targets]`
 /// * `node_counts` - Output per-node sample totals
 /// * `node_y_sums` - Output per-node Y sums
@@ -3619,17 +3617,14 @@ impl WaveState {
             1
         };
         let cand_stats_len = if use_et { cand_len * n_targets } else { 1 };
-        let slot_best_len = if use_et {
-            1
-        } else {
-            wave_size * max_active_nodes * k_feats
-        };
+        let n_slots = wave_size * max_active_nodes * k_feats;
+        let (slot_range_len, slot_best_len) = if use_et { (n_slots, 1) } else { (1, n_slots) };
 
         Ok(Self {
             sample_to_node: GpuTensor::empty(vec![wave_size * n_samples], client)?,
-            node_features: GpuTensor::empty(vec![wave_size * max_active_nodes * k_feats], client)?,
-            slot_min_bin: GpuTensor::empty(vec![wave_size * max_active_nodes * k_feats], client)?,
-            slot_max_bin: GpuTensor::empty(vec![wave_size * max_active_nodes * k_feats], client)?,
+            node_features: GpuTensor::empty(vec![n_slots], client)?,
+            slot_min_bin: GpuTensor::empty(vec![slot_range_len], client)?,
+            slot_max_bin: GpuTensor::empty(vec![slot_range_len], client)?,
             node_slices: GpuTensor::empty(vec![wave_size * max_active_nodes * 2], client)?,
             node_samples: GpuTensor::empty(vec![wave_size * n_samples], client)?,
             slot_best_score: GpuTensor::empty(vec![slot_best_len], client)?,
@@ -3717,7 +3712,8 @@ pub fn viable_max_active_nodes(
 ///
 /// ### Returns
 ///
-/// Estimated byte cost of the per-candidate tensors and the sample gather.
+/// Estimated byte cost of the per-candidate, per-slot and per-node tensors and
+/// the per-sample ones.
 pub fn wave_byte_cost_et(
     wave_size: usize,
     max_active_nodes: usize,
@@ -3726,10 +3722,18 @@ pub fn wave_byte_cost_et(
     n_thresholds: usize,
     n_samples: usize,
 ) -> usize {
-    let cand_slots = wave_size * max_active_nodes * k_feats * n_thresholds;
-    // sample_to_node plus the gathered samples.
+    // node_features plus slot_min_bin and slot_max_bin.
+    let slot_slots = wave_size * max_active_nodes * k_feats;
+    let cand_slots = slot_slots * n_thresholds;
+    // Y sums of the current level, the next level and the winning left sides.
+    let node_stats = wave_size * max_active_nodes * n_targets;
+    // sample_to_node, the gathered samples and the uploaded multiplicities.
     let sample_slots = wave_size * n_samples;
-    (cand_slots * 2 * 4) + (cand_slots * n_targets * 4) + (sample_slots * 2 * 4)
+    (cand_slots * 2 * 4)
+        + (cand_slots * n_targets * 4)
+        + (slot_slots * 3 * 4)
+        + (node_stats * 3 * 4)
+        + (sample_slots * 3 * 4)
 }
 
 /// Which split pipeline a wave runs, and therefore which cost model
@@ -3749,8 +3753,7 @@ pub enum WaveLayout {
 /// Approximate per-wave byte cost of the fused RandomForest path.
 ///
 /// Dominated by the per-node sample gather at large cell counts and by the
-/// per-slot winner arrays at large `k_feats`. Both are small: at the reference
-/// shape this is ~335 KB per tree, which is what keeps RandomForest at wave 32.
+/// per-slot winner arrays at large `k_feats`.
 ///
 /// ### Params
 ///
@@ -3774,10 +3777,10 @@ pub fn wave_byte_cost_rf_fused(
     let slot_slots = wave_size * max_active_nodes * k_feats;
     // Y sums of the current level, the next level and the winning left sides.
     let node_stats = wave_size * max_active_nodes * n_targets;
-    // sample_to_node plus the gathered samples.
+    // sample_to_node, the gathered samples and the uploaded multiplicities.
     let sample_slots = wave_size * n_samples;
 
-    (slot_slots * 5 * 4) + (node_stats * 3 * 4) + (sample_slots * 2 * 4)
+    (slot_slots * 5 * 4) + (node_stats * 3 * 4) + (sample_slots * 3 * 4)
 }
 
 /// Largest wave that fits both the VRAM budget and the device's per-binding
@@ -3834,13 +3837,16 @@ pub fn pick_wave_size(
         }
     };
     // Largest single tensor in the wave: the per-(candidate, target) left-side
-    // sums on the ExtraTrees path, the gathered sample ids on the fused one.
+    // sums on the ExtraTrees path; the gathered sample ids, the node statistics
+    // or the drawn features on the fused one.
     let largest = |w: usize| {
         let slots = match layout {
             WaveLayout::ExtraTrees => {
                 (w * n_samples).max(w * max_active_nodes * k_feats * n_thresholds * n_targets)
             }
-            WaveLayout::RandomForestFused => (w * n_samples).max(w * max_active_nodes * n_targets),
+            WaveLayout::RandomForestFused => {
+                (w * n_samples).max(w * max_active_nodes * n_targets.max(k_feats))
+            }
         };
         slots * 4
     };
@@ -3957,8 +3963,7 @@ fn upload_dense_y(
 ///
 /// ### Returns
 ///
-/// Always `Ok(())`; the `Result` return type matches the fallible
-/// [`fit_multi_trees_gpu`] driver loop that calls this with `?`.
+/// `Ok(())`, or the error of a launch over the device's grid limit.
 #[allow(clippy::too_many_arguments)]
 fn run_wave_bfs(
     client: &Client,
@@ -4273,6 +4278,8 @@ fn report_batch_progress(done: usize, total: usize, start: Instant) {
 /// [`fit_multi_trees_gpu`] wraps this with a single-batch chunking pass for
 /// backward compatibility with existing tests and the bench.
 ///
+/// Trees deeper than 20 levels are cut there, unlike on the CPU.
+///
 /// ### Params
 ///
 /// * `batches` - One slice of `SparseAxis` targets per batch. Batch sizes
@@ -4297,6 +4304,7 @@ fn report_batch_progress(done: usize, total: usize, start: Instant) {
 /// ### Errors
 ///
 /// * Panics (debug) if `batches.len() != batch_seeds.len()`.
+/// * `InvalidArgument` for a batch of more than `MULTI_OUTPUT_BATCH` targets.
 /// * Propagates sparse-Y construction failures from
 ///   [`SparseYBatch::from_targets`].
 /// * `InvalidArgument` from [`pick_wave_size`] if even `wave_size = 1` busts
@@ -4323,6 +4331,13 @@ pub fn fit_scenic_batches_gpu(
         batch_seeds.len(),
         "fit_scenic_batches_gpu: batches.len() must equal batch_seeds.len()"
     );
+    if let Some(batch) = batches.iter().find(|b| b.len() > MULTI_OUTPUT_BATCH) {
+        return Err(CoreErrors::InvalidArgument(format!(
+            "a GPU SCENIC batch holds at most {MULTI_OUTPUT_BATCH} targets, got {}",
+            batch.len()
+        ))
+        .into());
+    }
 
     let n_features = feature_matrix.n_features;
     let n_trees = config.n_trees();
@@ -4604,101 +4619,9 @@ pub fn fit_multi_trees_gpu(
     )
 }
 
-/// Backward-compatible single-tree entry used by the early single-tree
-/// sanity tests. Thin wrapper around [`fit_multi_trees_gpu`] with
-/// `n_trees = 1`.
-///
-/// The signature takes a `&SparseYBatch` (pre-built) and an
-/// `&ExtraTreesConfig` (concrete) rather than `&[SparseAxis]` and
-/// `&dyn TreeRegressorConfig`. Callers who already hold a `SparseYBatch` can
-/// keep using this; new callers should prefer `fit_multi_trees_gpu`.
-///
-/// ### Params
-///
-/// * `sparse_y` - Pre-built sparse Y batch (CSR by sample)
-/// * `feature_matrix` - Quantised u8 features, column-major
-/// * `n_samples` - Total sample count
-/// * `config` - ExtraTrees configuration; `n_trees` is forced to 1
-/// * `seed` - Base seed
-/// * `device` - Runtime device
-/// * `params` - GPU-side runtime knobs (currently just the wave VRAM budget)
-///
-/// ### Returns
-///
-/// One importance vector per target, see [`fit_multi_trees_gpu`].
-///
-/// ### Errors
-///
-/// * Propagates errors from [`fit_multi_trees_gpu`].
-pub fn fit_extra_trees_gpu_single(
-    sparse_y: &SparseYBatch,
-    feature_matrix: &QuantisedStore,
-    n_samples: usize,
-    config: &ExtraTreesConfig,
-    seed: usize,
-    device: Device,
-    params: &ScenicGpuParams,
-) -> Result<Vec<Vec<f32>>, ScGpuErrors> {
-    // Rebuild the target list from `sparse_y` so we can go through the
-    // multi-batch driver. This is only used by tests -- the loss of the
-    // sparse-y-direct fast path is a rounding-error cost on tiny inputs.
-    let n_targets = sparse_y_infer_n_targets(sparse_y);
-    let mut cols_indices: Vec<Vec<usize>> = vec![Vec::new(); n_targets];
-    let mut cols_values: Vec<Vec<f32>> = vec![Vec::new(); n_targets];
-    for cell in 0..n_samples {
-        let s = sparse_y.offsets[cell] as usize;
-        let e = sparse_y.offsets[cell + 1] as usize;
-        for j in s..e {
-            let t = sparse_y.target_indices[j] as usize;
-            let v = sparse_y.values[j];
-            cols_indices[t].push(cell);
-            cols_values[t].push(v);
-        }
-    }
-    let axes: Vec<SparseAxis<u32, f32>> = cols_indices
-        .into_iter()
-        .zip(cols_values)
-        .map(|(idx, vs)| SparseAxis::<u32, f32>::new_csc(idx, Vec::new(), Some(vs), n_samples))
-        .collect();
-
-    // Force `n_trees = 1` while preserving the caller's other knobs.
-    let mut cfg = config.clone();
-    cfg.n_trees = 1;
-    fit_multi_trees_gpu(&axes, feature_matrix, n_samples, &cfg, seed, device, params)
-}
-
-/////////////
-// Helpers //
-/////////////
-
-/// Infer the number of targets by scanning the sparse Y target index array.
-///
-/// ### Params
-///
-/// * `sy` - Sparse Y batch; `target_indices` holds the u8 target column ids
-///
-/// ### Returns
-///
-/// `max(target_indices) + 1`, or `1` when `target_indices` is empty.
-fn sparse_y_infer_n_targets(sy: &SparseYBatch) -> usize {
-    let mut max = 0u32;
-    for &t in &sy.target_indices {
-        if t as u32 > max {
-            max = t as u32;
-        }
-    }
-    (max as usize) + 1
-}
-
 /////////////////////////
 // Top-level GPU entry //
 /////////////////////////
-
-/// Knuth's multiplicative constant. Mixes a per-batch counter into the base
-/// seed so that adjacent batches get well-separated tree seeds, matching the
-/// CPU per-batch stride in `run_scenic_multi_output` and
-/// `run_scenic_multi_output_streaming`.
-const BATCH_SEED_STRIDE: usize = 2_654_435_761;
 
 /// Human-readable name of the SCENIC regression learner. Used for both error
 /// messages when the caller picks a learner the GPU path does not implement
@@ -5309,7 +5232,7 @@ mod tests {
     }
 
     /// A budget too small even for a single tree is an error rather than a
-    /// silent zero-width wave. This arm has never been observed in production.
+    /// silent zero-width wave.
     #[test]
     fn pick_wave_size_errors_when_even_one_tree_does_not_fit() {
         let l = limits(32, 32, u64::MAX);
@@ -5321,13 +5244,17 @@ mod tests {
         );
     }
 
-    /// A client on the default device, `None` without a GPU.
+    /// A client on the default device.
+    ///
+    /// ### Returns
+    ///
+    /// The client, or `None` without a GPU.
     fn try_client() -> Option<Client> {
         std::panic::catch_unwind(|| Device::from(WgpuDevice::default()).client()).ok()
     }
 
-    /// Only children that can split again take an id. Numbering the small ones as
-    /// well used up the ids, and large nodes at the end of a level were lost.
+    /// Only children that can split again take an id. Numbering leaves would
+    /// use up the ids of the node buffers.
     #[test]
     fn child_ids_go_to_splittable_children_only() {
         let Some(client) = try_client() else { return };
@@ -5349,6 +5276,7 @@ mod tests {
             3,
             10,
         );
+        /// No child id.
         const X: u32 = INVALID_NODE;
         assert_eq!(left.read(&client).unwrap(), [X, X, 1, X, X, 0]);
         assert_eq!(right.read(&client).unwrap(), [X, 0, 2, X, X, 1]);
@@ -5382,7 +5310,8 @@ mod tests {
         }
     }
 
-    /// Block sums add up to the weighted column sums, with a partial last block.
+    /// Block sums add up to the weighted column sums, with a partial last
+    /// block.
     #[test]
     fn root_stats_match_the_host() {
         let Some(client) = try_client() else { return };

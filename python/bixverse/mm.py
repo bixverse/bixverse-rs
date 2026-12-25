@@ -24,7 +24,7 @@ weights in `mm.wnn`. `new_adt_counts_clr`, `new_adt_counts_dsb` and the
 
 ```python
 # adt_counts: dense cells x proteins array; barcodes and proteins: their labels
-mm = bv.SingleCellsMultiModal(sc.dir)
+mm = bv.io.load_existing(sc.dir, multi_modal=True)
 bv.mm.add_adt_counts(mm, adt_counts, barcodes, proteins, method="clr")
 bv.pp.find_hvg(mm, hvg_no=500)
 bv.pp.calculate_pca(mm, no_pcs=20)

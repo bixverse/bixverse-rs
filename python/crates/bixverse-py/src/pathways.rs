@@ -1066,7 +1066,7 @@ pub fn lm_activity_mat<'py>(
     params: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let params: LmActivityParams = from_py(params, "lm activity params")?;
-    let mat = mat_view_f64(&mat)?;
+    let mat = mat_view(&mat)?;
     let net = feature_sets(&net, mat.ncols())?;
     // the crate takes features x observations
     let res = py

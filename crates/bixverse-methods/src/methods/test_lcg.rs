@@ -1,10 +1,13 @@
 //! Seeded generator shared by the unit tests of the hdWGCNA methods.
 //!
-//! The Numerical Recipes LCG, the one the R fixture generators use, so a matrix is rebuilt
-//! identically on both sides without float data crossing as text.
+//! The Numerical Recipes LCG, the one the R fixture generators use, so a matrix
+//! is rebuilt identically on both sides without float data crossing as text.
 
 /// Linear congruential generator over a 32 bit state.
-pub(crate) struct Lcg(pub u64);
+pub(crate) struct Lcg(
+    /// Current state, the seed before the first draw.
+    pub u64,
+);
 
 impl Lcg {
     /// Next uniform draw.
@@ -17,7 +20,8 @@ impl Lcg {
         self.0 as f64 / 4294967296.0
     }
 
-    /// Next approximately standard normal draw (sum of twelve uniforms, minus six).
+    /// Next approximately standard normal draw (sum of twelve uniforms, minus
+    /// six).
     ///
     /// ### Returns
     ///

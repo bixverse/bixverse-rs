@@ -14,6 +14,7 @@ import pytest
 
 import bixverse as bv
 from bixverse import atac
+from bixverse._core import db
 from bixverse.params import MinQualityParams, SyntheticDataParams
 
 FIX = Path(__file__).parents[2] / "crates/bixverse-atac/tests/fixtures/pbmc3k_chr22"
@@ -183,6 +184,29 @@ def test_gene_activity_follows_the_filter(x):
     x.set_cells_to_keep(list(range(100)))
     assert atac.get_gene_activity(x).n_cells == 100
     assert bv.SingleCells(x.dir / "gene_activity").n_cells == 100
+    bv.io.save(atac.get_gene_activity(x))
+    reopened = atac.get_gene_activity(x)
+    assert reopened.n_cells == 100
+    bv.io.save(reopened)
+    bv.io.save(atac.gene_activity(x, FRAGS, GTF, overwrite=True, verbose=0))
+
+
+def test_failed_gene_activity_rewrite_changes_nothing(x, monkeypatch):
+    ga = atac.gene_activity(x, FRAGS, GTF, verbose=0)
+    bv.io.save(ga)
+    files = sorted((x.dir / "gene_activity").iterdir())
+    before = [f.read_bytes() for f in files]
+
+    def fail(*_):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(db, "populate_from_frame", fail)
+    with pytest.raises(RuntimeError, match="disk full"):
+        atac.gene_activity(
+            x, FRAGS, GTF, upstream=0, downstream=0, overwrite=True, verbose=0
+        )
+    assert sorted((x.dir / "gene_activity").iterdir()) == files
+    assert [f.read_bytes() for f in files] == before
 
 
 def test_frip_after_recount(mm):

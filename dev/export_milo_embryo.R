@@ -13,7 +13,15 @@ meta <- as.data.frame(colData(sce_mouseEmbryo))[, c("sample", "tomato")]
 rows <- unique(meta)
 rows <- rows[order(rows$sample), ]
 stopifnot(!anyDuplicated(rows$sample))
-writeLines(as.character(match(meta$sample, rows$sample) - 1L), paths("samples.txt"))
-write.table(model.matrix(~ tomato, rows), paths("design.txt"), row.names = FALSE,
-            col.names = FALSE, quote = FALSE)
+writeLines(
+  as.character(match(meta$sample, rows$sample) - 1L),
+  paths("samples.txt")
+)
+write.table(
+  model.matrix(~tomato, rows),
+  paths("design.txt"),
+  row.names = FALSE,
+  col.names = FALSE,
+  quote = FALSE
+)
 writeLines(rownames(counts), paths("genes.txt"))

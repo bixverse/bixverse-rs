@@ -10,10 +10,15 @@ use faer::{Mat, MatRef};
 use rand::prelude::*;
 use rayon::prelude::*;
 
-use super::nmf_programs::invalid;
+use super::nmf_programmes::invalid;
+use crate::methods::nmf_hals::usage_totals;
 use crate::prelude::*;
 use bixverse_core::core::math::stats::p_adjust_fdr;
 use bixverse_core::core::math::vector_helpers::rank_vector;
+
+////////////
+// Consts //
+////////////
 
 /// Fewest samples per group. With three against three the smallest exact
 /// two-sided p-value is 0.1.
@@ -25,8 +30,9 @@ const MIN_PAIRS: usize = 6;
 /// Added to a mean share before the logarithm of the centred log-ratio.
 const CLR_PSEUDO_COUNT: f64 = 1e-6;
 
-/// Values are ranked after rounding to a multiple of `1 / TIE_SCALE`: the mean of
-/// identical shares over different numbers of cells differs in the last bits.
+/// Values are ranked after rounding to a multiple of `1 / TIE_SCALE`: the mean
+/// of identical shares over different numbers of cells differs in the last
+/// bits.
 const TIE_SCALE: f64 = 1e12;
 
 /// Largest `n_perm`. The relabellings are held in memory all at once.
@@ -78,9 +84,9 @@ impl Default for UsageTestParams {
     }
 }
 
-////////////
-// Result //
-////////////
+/////////////
+// Results //
+/////////////
 
 /// Result of [usage_test]. The vectors have one entry per programme.
 #[derive(Clone, Debug)]
@@ -141,15 +147,12 @@ fn sample_shares(
     let k = usage.nrows();
     let mut sample_usage = Mat::<f64>::zeros(n, k);
     let mut n_used = vec![0_usize; n];
-    for (i, &s) in sample.iter().enumerate() {
-        let mut total = 0.0;
-        for j in 0..k {
-            let u = usage[(j, i)];
-            if !(u >= 0.0 && u.is_finite()) {
-                return Err(invalid("usage must be finite and non-negative"));
-            }
-            total += u;
-        }
+    let valid = |u: &f64| *u >= 0.0 && u.is_finite();
+    if !usage.col_iter().all(|col| col.iter().all(valid)) {
+        return Err(invalid("usage must be finite and non-negative"));
+    }
+    let totals = usage_totals(usage);
+    for (i, (&s, &total)) in sample.iter().zip(&totals).enumerate() {
         if total > 0.0 {
             n_used[s] += 1;
             for j in 0..k {
@@ -253,9 +256,9 @@ fn paired_relabellings(pairs: &[(usize, usize)], params: &UsageTestParams) -> (V
     (sets, exact)
 }
 
-////////////////
-// usage_test //
-////////////////
+//////////
+// Main //
+//////////
 
 /// Compare programme usage between two groups of samples.
 ///
@@ -416,6 +419,10 @@ mod tests {
 
     /// Two programmes over eight samples of two cells; programme 0 takes a
     /// larger share in samples 4 to 7.
+    ///
+    /// ### Returns
+    ///
+    /// Usage, sample of every cell and group of every sample.
     fn separated() -> (Mat<f64>, Vec<usize>, Vec<usize>) {
         let share = [0.10, 0.12, 0.14, 0.16, 0.60, 0.62, 0.64, 0.66];
         let usage = Mat::from_fn(2, 16, |r, c| {
@@ -432,7 +439,8 @@ mod tests {
         (usage, sample, vec![0, 0, 0, 0, 1, 1, 1, 1])
     }
 
-    /// Every cell weighs the same whatever its total usage, and the exact p-value is a count.
+    /// Every cell weighs the same whatever its total usage, and the exact
+    /// p-value is a count.
     #[test]
     fn sample_values_are_mean_shares_and_exact_p_counts_relabellings() {
         let (usage, sample, group) = separated();
@@ -449,7 +457,8 @@ mod tests {
         }
     }
 
-    /// Above `n_perm` the relabellings are drawn, reproducibly, with the add-one estimate.
+    /// Above `n_perm` the relabellings are drawn, reproducibly, with the
+    /// add-one estimate.
     #[test]
     fn random_relabellings_are_seeded_and_close_to_exact() {
         let (usage, sample, group) = separated();
@@ -472,7 +481,8 @@ mod tests {
         assert_relative_eq!(res.sample_usage[(0, 0)], (x - y) / 2.0, epsilon = 1e-12);
     }
 
-    /// Small groups, unknown groups, misaligned cells and empty samples are errors.
+    /// Small groups, unknown groups, misaligned cells and empty samples are
+    /// errors.
     #[test]
     fn bad_inputs_are_refused() {
         let (usage, sample, group) = separated();
@@ -514,6 +524,10 @@ mod tests {
 
     /// Six donors, one cell per donor and condition: donor baselines are far
     /// apart, the shift within every donor is small.
+    ///
+    /// ### Returns
+    ///
+    /// Usage, sample of every cell, group and pair of every sample.
     fn paired() -> (Mat<f64>, Vec<usize>, Vec<usize>, Vec<usize>) {
         let base = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
         let shift = [0.010, 0.012, 0.014, 0.016, 0.018, 0.020];

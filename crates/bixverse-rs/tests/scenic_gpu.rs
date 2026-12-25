@@ -23,15 +23,14 @@ use rand::prelude::*;
 use rand::rngs::SmallRng;
 
 use bixverse_rs::gpu::sc_gpu::scenic_gpu::{
-    ScenicGpuParams, fit_extra_trees_gpu_single, fit_multi_trees_gpu, run_scenic_grn_gpu,
-    run_scenic_grn_streaming_gpu,
+    ScenicGpuParams, fit_multi_trees_gpu, run_scenic_grn_gpu, run_scenic_grn_streaming_gpu,
 };
 use bixverse_rs::prelude::*;
 #[cfg(feature = "large-test")]
 use bixverse_rs::single_cell::sc_analysis::scenic::run_scenic_grn;
 use bixverse_rs::single_cell::sc_analysis::scenic::{
     ExtraTreesConfig, GradientBoostingConfig, RandomForestConfig, RegressionLearner, ScenicParams,
-    SparseYBatch, fit_multi_trees_sparse,
+    fit_multi_trees_sparse,
 };
 use bixverse_rs::single_cell::sc_data::store::writer::CellGeneSparseWriter;
 use bixverse_rs::single_cell::sc_utils::utils_tree::QuantisedStore;
@@ -89,9 +88,8 @@ fn make_toy_quantised(seed: u64) -> QuantisedStore {
 ///
 /// ### Returns
 ///
-/// `(sparse_y, axes)`, the GPU-side [SparseYBatch] and the CPU-side targets,
-/// holding identical values.
-fn make_toy_targets(x: &QuantisedStore, seed: u64) -> (SparseYBatch, Vec<SparseAxis<u32, f32>>) {
+/// One sparse column per target.
+fn make_toy_targets(x: &QuantisedStore, seed: u64) -> Vec<SparseAxis<u32, f32>> {
     let mut rng = SmallRng::seed_from_u64(seed);
 
     let mut cols_indices: Vec<Vec<usize>> = vec![Vec::new(); N_TARGETS];
@@ -134,41 +132,7 @@ fn make_toy_targets(x: &QuantisedStore, seed: u64) -> (SparseYBatch, Vec<SparseA
         ));
     }
 
-    // Mirror the private `SparseYBatch::from_targets` layout so both paths
-    // see identical sparse Y.
-    let mut counts_per_cell = vec![0u32; N_SAMPLES];
-    for t in 0..N_TARGETS {
-        for &idx in &cols_indices[t] {
-            counts_per_cell[idx] += 1;
-        }
-    }
-    let mut offsets = Vec::with_capacity(N_SAMPLES + 1);
-    offsets.push(0u32);
-    let mut running = 0u32;
-    for &c in &counts_per_cell {
-        running += c;
-        offsets.push(running);
-    }
-    let total_nnz = running as usize;
-    let mut target_indices = vec![0u8; total_nnz];
-    let mut values = vec![0.0f32; total_nnz];
-    let mut cursor = vec![0u32; N_SAMPLES];
-    for (t, (indices, vs)) in cols_indices.iter().zip(cols_values.iter()).enumerate() {
-        for (i, &cell) in indices.iter().enumerate() {
-            let pos = (offsets[cell] + cursor[cell]) as usize;
-            target_indices[pos] = t as u8;
-            values[pos] = vs[i];
-            cursor[cell] += 1;
-        }
-    }
-
-    let sparse_y = SparseYBatch {
-        offsets,
-        target_indices,
-        values,
-    };
-
-    (sparse_y, axes)
+    axes
 }
 
 /// Indices of the `k` largest importances.
@@ -331,7 +295,7 @@ fn test_et_gpu_matches_cpu_top10() {
         let seed = 20260707 + seed_i;
         let seed_b = seed.wrapping_add(0xC0FFEE);
         let x = make_toy_quantised(seed);
-        let (sparse_y, axes) = make_toy_targets(&x, seed.wrapping_add(1));
+        let axes = make_toy_targets(&x, seed.wrapping_add(1));
 
         let cpu = fit_multi_trees_sparse(&axes, &x, N_SAMPLES, &cfg, seed as usize)
             .expect("CPU fit failed");
@@ -339,8 +303,8 @@ fn test_et_gpu_matches_cpu_top10() {
         let cpu_b = fit_multi_trees_sparse(&axes, &x, N_SAMPLES, &cfg, seed_b as usize)
             .expect("CPU baseline fit failed");
 
-        let gpu = fit_extra_trees_gpu_single(
-            &sparse_y,
+        let gpu = fit_multi_trees_gpu(
+            &axes,
             &x,
             N_SAMPLES,
             &cfg,
@@ -419,7 +383,7 @@ fn test_rf_gpu_matches_cpu_top10() {
         let seed = 20260711 + seed_i;
         let seed_b = seed.wrapping_add(0xC0FFEE);
         let x = make_toy_quantised(seed);
-        let (_sparse_y, axes) = make_toy_targets(&x, seed.wrapping_add(1));
+        let axes = make_toy_targets(&x, seed.wrapping_add(1));
 
         let cpu = fit_multi_trees_sparse(&axes, &x, N_SAMPLES, &cfg, seed as usize)
             .expect("CPU RF fit failed");
@@ -1525,7 +1489,8 @@ fn test_run_scenic_grn_gpu_rejects_gbm() {
     }
 }
 
-/// A TF that is also a target is not its own regulator, in memory and streaming.
+/// A TF that is also a target is not its own regulator, in memory and
+/// streaming.
 #[test]
 fn test_scenic_grn_gpu_tf_never_predicts_itself() {
     let Some(device) = try_device() else { return };

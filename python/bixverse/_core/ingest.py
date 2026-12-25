@@ -38,7 +38,12 @@ from bixverse._core.scan import (
     get_tenx_h5_metadata,
     warn_skipped,
 )
-from bixverse._core.single_cells import CELLS_BIN, GENES_BIN, SingleCells
+from bixverse._core.single_cells import (
+    CELLS_BIN,
+    GENES_BIN,
+    SingleCells,
+    _file_id,
+)
 from bixverse._core.state import CsrMatrix
 from bixverse._validate import Verbose
 from bixverse.params import MinQualityParams, MtxIoParams, to_rust
@@ -87,7 +92,8 @@ def _staging(
 
     On an error nothing in `directory` changes. On success the `names` built in
     the scratch directory replace those in `directory`, and then the Python
-    memory files go: they describe the cells of the earlier load.
+    memory files go, and with a new cell file the count archive: they hold the
+    earlier load.
 
     Raises:
         FileExistsError: If `directory` holds an experiment and `overwrite` is
@@ -107,7 +113,10 @@ def _staging(
         finally:
             # also when interrupted: once one file moved, the memory is stale
             if not Path(tmp, names[0]).exists():
-                for name in (MEMORY_NPZ, MEMORY_JSON):
+                stale = [MEMORY_NPZ, MEMORY_JSON]
+                if CELLS_BIN in names:
+                    stale.append(ARCHIVE_NAME)
+                for name in stale:
                     (path / name).unlink(missing_ok=True)
 
 
@@ -551,8 +560,10 @@ def load_h5ad_norm(
     Args:
         directory: The experiment directory, created if missing.
         h5_path: The h5ad file or anndata Zarr store.
-        obs_lib_size_col: obs column with the total counts per cell.
-        target_size: Target size of the original normalisation.
+        obs_lib_size_col: obs column with the total counts per cell, or with
+            size factors.
+        target_size: Target size of the original normalisation, `1` with size
+            factors.
         qc: Cell and gene QC thresholds and the target size.
         cell_id_col: obs column to use as cell identifier.
         csc_mem_gb: Memory in GB for the CSR to CSC conversion buffers.
@@ -565,6 +576,8 @@ def load_h5ad_norm(
         The experiment.
 
     Raises:
+        BixverseError: If the values do not rebuild into whole counts, or into
+            counts that are all multiples of one number.
         FileExistsError: If `directory` holds an experiment and `overwrite` is
             false.
 
@@ -1253,5 +1266,6 @@ def upgrade_sc_store(
         _bixverse.upgrade_to_v5(cells, genes, codec, keep_backup, verbose, target_size)
     if not isinstance(sc, SingleCells):
         return None
+    sc._cells_id = _file_id(cells)
     sc.reader = _bixverse.CellReader(str(cells))
     return sc

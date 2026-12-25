@@ -350,7 +350,7 @@ class UsageTestResult:
 
 @beartype
 @dataclass(frozen=True, repr=False)
-class ProgramMatchResult:
+class ProgrammeMatchResult:
     """The programmes of two fits matched to each other.
 
     Attributes:
@@ -367,7 +367,7 @@ class ProgramMatchResult:
     def __repr__(self) -> str:
         """A summary of the matching."""
         return compact_repr(
-            "ProgramMatchResult",
+            "ProgrammeMatchResult",
             k_a=self.similarity.shape[0],
             k_b=self.similarity.shape[1],
             n_pairs=self.pairs.height,
@@ -377,28 +377,28 @@ class ProgramMatchResult:
 
 @beartype
 @dataclass(frozen=True, repr=False)
-class MetaProgramsResult:
+class MetaProgrammesResult:
     """Gene programmes that recur across samples.
 
     Attributes:
-        genes: One row per gene of a meta-programme: `meta_program`
+        genes: One row per gene of a meta-programme: `meta_programme`
             (`mp_XX`), 1-based `rank` and `gene_id`.
-        programs: One row per input programme: `sample`, `k`, `component`,
-            whether it passed the filters (`selected`) and its `meta_program`,
+        programmes: One row per input programme: `sample`, `k`, `component`,
+            whether it passed the filters (`selected`) and its `meta_programme`,
             null if it joined none.
     """
 
     genes: pl.DataFrame
-    programs: pl.DataFrame
+    programmes: pl.DataFrame
 
     def __repr__(self) -> str:
         """A summary of the meta-programmes."""
         return compact_repr(
-            "MetaProgramsResult",
-            n_meta_programs=self.genes["meta_program"].n_unique(),
-            n_samples=self.programs["sample"].n_unique(),
-            n_programs=self.programs.height,
-            n_selected=int(self.programs["selected"].sum()),
+            "MetaProgrammesResult",
+            n_meta_programmes=self.genes["meta_programme"].n_unique(),
+            n_samples=self.programmes["sample"].n_unique(),
+            n_programmes=self.programmes.height,
+            n_selected=int(self.programmes["selected"].sum()),
         )
 
 
@@ -1275,7 +1275,9 @@ def spectra_score(
     relative to. Rankings within a programme do not depend on it.
 
     Args:
-        sc: The counts the NMF was fitted on.
+        sc: The counts the NMF was fitted on. The cell ids are compared, but
+            meta cells are only numbered, so another set of as many meta cells
+            passes.
         res: A single or consensus NMF result.
         n_top_genes: Top genes kept per programme.
         refit_usage: Refit the usages on the standardised TPM.
@@ -1300,20 +1302,22 @@ def spectra_score(
     _check_fitted_on(sc, res)
     if n_top_genes < 1 or gene_block < 1:
         raise ValueError("n_top_genes and gene_block must be at least 1.")
-    hvg = sc.gene_indices(list(res.gene_ids))
-    if len(hvg) != len(res.gene_ids):
-        raise ValueError("Some genes of the NMF result are not in the counts.")
     gene_ids = sc.gene_ids()
     fitted = set(res.gene_ids)
+    if not fitted.issubset(gene_ids):
+        raise ValueError("Some genes of the NMF result are not in the counts.")
     if refit_usage and sum(g in fitted for g in gene_ids) != len(fitted):
-        # an id names its last copy, which need not be the gene that was fitted
+        # the id does not say which copy was fitted
         raise ValueError(
             "Some genes of the NMF result share their id with another gene, so the "
             "usages cannot be refitted: use refit_usage=False."
         )
     usage = np.ascontiguousarray(_unit_usage(res), dtype=np.float64)
     cells = np.ascontiguousarray(res.cell_indices, dtype=np.uint32)
-    hvg = np.ascontiguousarray(hvg, dtype=np.uint32)
+    # only the refit reads the fitted genes, and only there are the ids unique
+    hvg = np.zeros(0, dtype=np.uint32)
+    if refit_usage:
+        hvg = np.ascontiguousarray(sc.gene_indices(list(res.gene_ids)), dtype=np.uint32)
     if isinstance(sc, MetaCells):
         out = _bixverse.spectra_score_mc(
             *mc_args(sc), cells, usage, hvg, n_top_genes, gene_block, refit_usage
@@ -1379,7 +1383,8 @@ def get_top_genes(x: SpectraScoreResult, *, n: int | None = None) -> pl.DataFram
 
     Returns:
         `component` (`comp_XX`), 1-based `rank`, `gene_id` and `score`, one row
-        per programme and gene.
+        per programme and gene. A programme no cell uses scores zero
+        everywhere and has no rows.
 
     Raises:
         ValueError: If `n` is below 1.
@@ -1395,7 +1400,7 @@ def get_top_genes(x: SpectraScoreResult, *, n: int | None = None) -> pl.DataFram
             "gene_id": [x.gene_ids[g] for g in top.ravel()],
             "score": x.score[top.ravel(), np.repeat(np.arange(k), n_top)],
         }
-    )
+    ).filter(pl.Series(np.repeat(x.score.any(axis=0), n_top)))
 
 
 @beartype
@@ -1568,7 +1573,9 @@ def _shared_scores(
 
 
 @beartype
-def match_programs(a: SpectraScoreResult, b: SpectraScoreResult) -> ProgramMatchResult:
+def match_programmes(
+    a: SpectraScoreResult, b: SpectraScoreResult
+) -> ProgrammeMatchResult:
     """Match the programmes of two NMF fits by their gene scores.
 
     The fits can come from two datasets, two conditions or two values of k. The
@@ -1585,18 +1592,18 @@ def match_programs(a: SpectraScoreResult, b: SpectraScoreResult) -> ProgramMatch
         b: The result of `spectra_score` for the second fit.
 
     Returns:
-        The `ProgramMatchResult`.
+        The `ProgrammeMatchResult`.
 
     Raises:
         ValueError: If the two share fewer than two genes.
 
     Examples:
         >>> a, b = (bv.nmf.spectra_score(sc, bv.nmf.nmf(sc, k)) for k in (5, 8))
-        >>> match = bv.nmf.match_programs(a, b)
+        >>> match = bv.nmf.match_programmes(a, b)
         >>> match.pairs
     """
     genes, (score_a, score_b) = _shared_scores([a, b])
-    out = _bixverse.nmf_match_programs(score_a, score_b)
+    out = _bixverse.nmf_match_programmes(score_a, score_b)
     names_a, names_b = _comp_names(a.score.shape[1]), _comp_names(b.score.shape[1])
     pairs = pl.DataFrame(
         [
@@ -1610,13 +1617,13 @@ def match_programs(a: SpectraScoreResult, b: SpectraScoreResult) -> ProgramMatch
         },
         orient="row",
     )
-    return ProgramMatchResult(
+    return ProgrammeMatchResult(
         pairs=pairs, similarity=out["similarity"], n_shared_genes=len(genes)
     )
 
 
 @beartype
-def meta_programs(
+def meta_programmes(
     results: Mapping[str, SpectraScoreResult | Sequence[SpectraScoreResult]],
     *,
     n_top_genes: int = 50,
@@ -1625,7 +1632,7 @@ def meta_programs(
     inter_min: int = 10,
     min_overlap: int = 10,
     min_group_size: int = 5,
-) -> MetaProgramsResult:
+) -> MetaProgrammesResult:
     """Build meta-programmes, the gene programmes that recur across samples.
 
     After Gavish et al. (2023). Factorise every sample on its own, ideally at
@@ -1653,7 +1660,7 @@ def meta_programs(
             so smaller studies need a smaller value.
 
     Returns:
-        The `MetaProgramsResult`.
+        The `MetaProgrammesResult`.
 
     Raises:
         ValueError: With fewer than two samples, or a sample without results.
@@ -1667,11 +1674,11 @@ def meta_programs(
         ...     bv.pp.find_hvg(sub)
         ...     runs = [bv.nmf.nmf(sub, k) for k in range(4, 10)]
         ...     fits[donor] = [bv.nmf.spectra_score(sub, r) for r in runs]
-        >>> mps = bv.nmf.meta_programs(fits)
+        >>> mps = bv.nmf.meta_programmes(fits)
         >>> mps.genes
     """
     if len(results) < 2:
-        raise ValueError("meta_programs needs at least two samples.")
+        raise ValueError("meta_programmes needs at least two samples.")
     by_sample = {
         sample: [value] if isinstance(value, SpectraScoreResult) else list(value)
         for sample, value in results.items()
@@ -1684,7 +1691,7 @@ def meta_programs(
     per_sample = [
         np.hstack([next(ordered) for _ in group]) for group in by_sample.values()
     ]
-    out = _bixverse.nmf_meta_programs(
+    out = _bixverse.nmf_meta_programmes(
         per_sample,
         n_top_genes,
         intra_min,
@@ -1700,7 +1707,7 @@ def meta_programs(
             f"more than min_group_size={min_group_size} of them.",
             stacklevel=2,
         )
-    programs = pl.DataFrame(
+    programmes = pl.DataFrame(
         [
             (sample, fit.score.shape[1], name)
             for sample, fit in fits
@@ -1711,7 +1718,7 @@ def meta_programs(
     ).with_columns(
         pl.Series("selected", out["selected"], dtype=pl.Boolean),
         pl.Series(
-            "meta_program",
+            "meta_programme",
             [f"mp_{m + 1:02d}" if m is not None else None for m in out["label"]],
             dtype=pl.String,
         ),
@@ -1722,7 +1729,7 @@ def meta_programs(
             for m, rows in enumerate(out["genes"])
             for r, g in enumerate(rows)
         ],
-        schema={"meta_program": pl.String, "rank": pl.Int64, "gene_id": pl.String},
+        schema={"meta_programme": pl.String, "rank": pl.Int64, "gene_id": pl.String},
         orient="row",
     )
-    return MetaProgramsResult(genes=members, programs=programs)
+    return MetaProgrammesResult(genes=members, programmes=programmes)

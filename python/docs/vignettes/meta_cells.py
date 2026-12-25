@@ -994,17 +994,19 @@ for ax, comp in zip(axes, ["comp_01", "comp_02"], strict=True):
 plt.show()
 
 # %% [markdown]
-# To read off what a programme is, rank the genes by their loading in `w`:
+# To read off what a programme is, score the genes against it. `spectra_score()`
+# goes back to the counts and covers every gene, not only the ones the NMF was
+# fitted on:
 
 # %%
-mc_w = bv.nmf.get_w(mc_nmf)
+mc_scores = bv.nmf.spectra_score(seacells, mc_nmf)
 
-top_genes = {
-    comp: mc_w.sort(comp, descending=True)["gene_id"].head(10).to_list()
+top_genes = bv.nmf.get_top_genes(mc_scores, n=10)
+
+{
+    comp: top_genes.filter(pl.col("component") == comp)["gene_id"].to_list()
     for comp in ["comp_01", "comp_02", "comp_03"]
 }
-
-top_genes
 
 # %% [markdown]
 # ## Pseudo-bulking

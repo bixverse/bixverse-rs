@@ -968,13 +968,91 @@ consensus_clusters.head()
 # and the honest answer is to run consensus NMF on `MetaCells` instead. See
 # the meta cell vignette.
 #
+# ### Scoring every gene
+#
+# `W` only knows the HVGs the NMF was fitted on, and its loadings favour highly
+# expressed genes. cNMF fixes both, and so does `spectra_score()`: it goes back
+# to the counts and regresses the z-scored TPM of *every* gene on the usages.
+# The score says how specific a gene is to a programme, not how much of it
+# there is. The counts are streamed a block of genes at a time, nothing gets
+# densified.
+
+# %%
+t_cell_scores = bv.nmf.spectra_score(sc, t_cell_nmf_consensus)
+
+t_cell_scores
+
+# %% [markdown]
+# `get_top_genes()` reads off the best genes per programme. Some of them the NMF
+# never saw:
+
+# %%
+top_genes = bv.nmf.get_top_genes(t_cell_scores, n=8)
+
+n_unseen = (~top_genes["gene_id"].is_in(t_cell_hvg)).sum()
+print(f"{n_unseen} of {top_genes.height} top genes were not in the fit")
+
+with pl.Config(tbl_rows=10, fmt_str_lengths=120):
+    print(
+        top_genes.group_by("component", maintain_order=True).agg(
+            pl.col("gene_id").replace(ensembl_to_symbol).str.join(", ").alias("top")
+        )
+    )
+
+# %% [markdown]
+# `get_scores()` returns the full gene x programme table, handy as a ranking for
+# a GSEA. With `what="tpm"` you get the programmes in TPM units instead.
+#
+# cNMF finishes by refitting the usages against these spectra, and
+# `spectra_score()` does the same unless you set `refit_usage=False`.
+# `get_data()` picks up the refitted ones, ready for `add_obs()`.
+
+# %%
+bv.nmf.get_data(t_cell_scores).head()
+
+# %% [markdown]
+# ### Comparing fits
+#
+# Picked `k = 10`, but would `k = 6` tell the same story? `match_programmes()`
+# correlates the gene scores of two fits and pairs the programmes that are each
+# other's best hit. This works between datasets, too.
+
+# %%
+t_cell_scores_k6 = bv.nmf.spectra_score(
+    sc,
+    bv.nmf.consensus_nmf(
+        sc,
+        6,
+        cell_ids=t_cell_ids,
+        gene_ids=t_cell_hvg,
+        n_runs=10,
+        nmf_consensus_params=NmfConsensusParams(density_threshold=2.0),
+    ),
+    refit_usage=False,
+)
+
+bv.nmf.match_programmes(t_cell_scores, t_cell_scores_k6).pairs
+
+# %% [markdown]
+# Read the similarity, not just the pairs: something always is the closest
+# partner, even if it is not close.
+#
+# This data set is a single sample. If you have several, two more functions are
+# for you:
+#
+# - `usage_test()` tests if a programme is used more in one group of samples than
+#   in another. The sample is the replicate, never the cell.
+# - `meta_programmes()` takes one fit (or several values of `k`) per sample and
+#   finds the programmes that recur across them, after
+#   [Gavish, et al.](https://www.nature.com/articles/s41586-023-06130-4)
+#
 # ### Downstream analysis
 #
 # What you do next depends entirely on what you are after. Some natural
 # directions:
 #
-# - **Inspect the components**: rank genes by loading in `W` to read off what
-#   each component represents. Components that recover known programmes
+# - **Inspect the components**: use the top genes to read off what each
+#   component represents. Components that recover known programmes
 #   (cytotoxicity, exhaustion, ribosomal, IFN response, etc.) are a good sign;
 #   components that load on uninteresting genes you can ignore or merge.
 # - **Score cells**: `H` gives you per-cell activations for each programme.

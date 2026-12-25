@@ -5,14 +5,16 @@
 //! The table matches what the R package built before: an `*_idx` column
 //! (1-based, after filtering), the `*_id` column, then every other column
 //! snake_cased, in HDF5 name order with column groups ahead of plain datasets.
-//! Integers land as INT32 (out of range values as NULL, as rhdf5 does),
+//! Integers land as INT32, or as INT64 when a value does not fit R's integer,
 //! floats as DOUBLE, booleans as BOOLEAN, strings as UTF-8. Categoricals are
 //! written as strings; their levels come back in [`ParquetColumnInfo`] so the
 //! caller can cast them to a DuckDB ENUM.
 
 use hdf5::File;
 use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType};
-use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DataType, DoubleType, Int32Type};
+use parquet::data_type::{
+    BoolType, ByteArray, ByteArrayType, DataType, DoubleType, Int32Type, Int64Type,
+};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
 use parquet::schema::types::Type;
@@ -108,6 +110,8 @@ pub fn parse_frame_kind(s: &str) -> Option<FrameKind> {
 pub enum ParquetColumnType {
     /// INT32
     Integer,
+    /// INT64
+    BigInt,
     /// DOUBLE
     Double,
     /// BOOLEAN
@@ -153,6 +157,7 @@ pub struct ParquetFrameInfo {
 fn col_type(col: &ColumnData) -> ParquetColumnType {
     match col {
         ColumnData::Integer(_) => ParquetColumnType::Integer,
+        ColumnData::BigInt(_) => ParquetColumnType::BigInt,
         ColumnData::Double(_) => ParquetColumnType::Double,
         ColumnData::Boolean(_) => ParquetColumnType::Boolean,
         ColumnData::String(_) => ParquetColumnType::String,
@@ -268,6 +273,49 @@ fn filter_and_index(
     let idx = (1..=n_out).map(|i| i32::try_from(i).ok()).collect();
     cols.insert(0, (idx_name.to_string(), ColumnData::Integer(idx)));
     Ok((cols, n_out))
+}
+
+/// Render an identifier column as strings
+///
+/// Lookups by name compare strings, so an identifier taken from a numeric or
+/// categorical column has to be stored as one.
+///
+/// ### Params
+///
+/// * `col` - The identifier column, after filtering
+/// * `kind` - Obs or var, for the error message
+///
+/// ### Returns
+///
+/// The string column, or [`ScDataErrors::InvalidArgument`] when an identifier
+/// is missing.
+fn identifier_strings(col: &ColumnData, kind: FrameKind) -> Result<ColumnData, ScDataErrors> {
+    let ids: Vec<Option<String>> = match col {
+        ColumnData::Integer(v) => v.iter().map(|x| x.map(|x| x.to_string())).collect(),
+        ColumnData::BigInt(v) => v.iter().map(|x| x.map(|x| x.to_string())).collect(),
+        ColumnData::Double(v) => v
+            .iter()
+            .map(|x| x.filter(|x| !x.is_nan()).map(|x| x.to_string()))
+            .collect(),
+        ColumnData::Boolean(v) => v.iter().map(|x| x.map(|x| x.to_string())).collect(),
+        ColumnData::String(v) => v.clone(),
+        ColumnData::Categorical { codes, categories } => codes
+            .iter()
+            .map(|&c| {
+                usize::try_from(c)
+                    .ok()
+                    .and_then(|c| categories.get(c).cloned())
+            })
+            .collect(),
+    };
+    if let Some(row) = ids.iter().position(Option::is_none) {
+        return Err(ScDataErrors::InvalidArgument(format!(
+            "the {} identifier is missing in row {}",
+            kind.group(),
+            row + 1
+        )));
+    }
+    Ok(ColumnData::String(ids))
 }
 
 /// Rename and order an h5ad dataframe like `populate_obs_from_h5ad` /
@@ -404,6 +452,7 @@ fn write_parquet(
         .map(|(name, col)| {
             let (physical, logical) = match col_type(col) {
                 ParquetColumnType::Integer => (PhysicalType::INT32, None),
+                ParquetColumnType::BigInt => (PhysicalType::INT64, None),
                 ParquetColumnType::Double => (PhysicalType::DOUBLE, None),
                 ParquetColumnType::Boolean => (PhysicalType::BOOLEAN, None),
                 ParquetColumnType::String | ParquetColumnType::Categorical => {
@@ -454,6 +503,9 @@ fn write_parquet(
             match col {
                 ColumnData::Integer(v) => {
                     write_optional::<Int32Type>(&mut cw, v[start..end].iter().copied())?
+                }
+                ColumnData::BigInt(v) => {
+                    write_optional::<Int64Type>(&mut cw, v[start..end].iter().copied())?
                 }
                 ColumnData::Double(v) => {
                     write_optional::<DoubleType>(&mut cw, v[start..end].iter().copied())?
@@ -567,7 +619,12 @@ pub fn h5ad_frame_to_parquet<P: AsRef<Path>, Q: AsRef<Path>>(
     let frame = read_frame(&AnnFile::open(h5_path)?, kind.group())?;
     let skipped = frame.skipped.clone();
     let cols = assemble_h5ad(frame, kind, id_col)?;
-    let (cols, n_rows) = filter_and_index(cols, keep, kind.idx_name())?;
+    let (mut cols, n_rows) = filter_and_index(cols, keep, kind.idx_name())?;
+    for (name, col) in &mut cols {
+        if name == kind.id_name() {
+            *col = identifier_strings(col, kind)?;
+        }
+    }
     finish(cols, n_rows, skipped, out_path.as_ref())
 }
 
@@ -863,7 +920,7 @@ mod tests {
                 P::Categorical,
                 P::Integer,
                 P::Categorical,
-                P::Double,
+                P::BigInt,
                 P::String,
                 P::Boolean,
                 P::String,
@@ -899,7 +956,7 @@ mod tests {
         );
         assert_eq!(
             column(&names, &rows, "big"),
-            [1.0, (1u64 << 40) as f64, -3.0, 7.0].map(Field::Double)
+            [1, 1i64 << 40, -3, 7].map(Field::Long)
         );
         assert_eq!(
             column(&names, &rows, "fixed_long"),

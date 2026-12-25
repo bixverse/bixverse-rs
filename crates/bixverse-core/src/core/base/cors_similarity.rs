@@ -1056,12 +1056,14 @@ pub fn parse_tom_types(s: &str) -> Option<TomType> {
 /// - Divisor (unsigned): min(k_i, k_j) + a_ij
 /// - Divisor (signed): min(k_i, k_j) + a_ij (if a_ij ≥ 0) or min(k_i, k_j) - a_ij (if a_ij < 0)
 /// - TOM_ij = 0.5 * (a_ij + l_ij/divisor)
+///
+/// The shared neighbours are overwritten by the TOM in place, so the peak is
+/// one n x n matrix on top of the affinity.
 pub fn calc_tom<T>(affinity_mat: MatRef<T>, signed: bool, tom_type: TomType) -> Mat<T>
 where
     T: BixverseFloat + std::iter::Sum,
 {
     let n = affinity_mat.nrows();
-    let mut tom_mat = Mat::<T>::zeros(n, n);
     // affinity_mat is assumed symmetric: columns stand in for rows throughout
     // so every read and write below is contiguous.
     let connectivity = if signed {
@@ -1072,9 +1074,10 @@ where
         col_sums(affinity_mat.as_ref())
     };
 
-    let mut dot_products = Mat::<T>::zeros(n, n);
+    // the shared neighbours to begin with, turned into the TOM below
+    let mut tom_mat = Mat::<T>::zeros(n, n);
     gemm::gram(
-        dot_products.as_mut(),
+        tom_mat.as_mut(),
         BlockStructure::TriangularLower,
         Accum::Replace,
         affinity_mat,
@@ -1092,8 +1095,7 @@ where
             let a_ii = *affinity_mat.get(i, i);
             for j in (i + 1)..n {
                 let a_ij = *affinity_mat.get(j, i);
-                let shared_neighbours =
-                    *dot_products.get(j, i) - a_ii * a_ij - a_ij * *affinity_mat.get(j, j);
+                let shared_neighbours = col[j] - a_ii * a_ij - a_ij * *affinity_mat.get(j, j);
                 let f_ki_kj = connectivity[i].min(connectivity[j]);
 
                 col[j] = match tom_type {

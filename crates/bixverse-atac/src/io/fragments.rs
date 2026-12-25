@@ -1870,6 +1870,7 @@ mod tests {
         gz.finish().unwrap()
     }
 
+    /// A bgzf file cut between blocks errors instead of reading short.
     #[test]
     fn test_bgzf_cut_at_a_block_boundary_is_an_error() {
         let text = synthetic_text(200);

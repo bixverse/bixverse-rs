@@ -1,20 +1,69 @@
-//! Module characterisation functions against hdWGCNA 0.4.13 and WGCNA 1.74 (`dev/gen_module_programmes_fixtures.R`).
+//! Module characterisation functions against hdWGCNA 0.4.13 and WGCNA 1.74
+//! (`dev/gen_module_programmes_fixtures.R`).
 //!
-//! Every case feeds R's own input matrices to the Rust function, so the comparison is exact up to the
-//! arithmetic of the correlation and the sort, not up to a sampling gap.
+//! Every case feeds R's own input matrices to the Rust function, so the
+//! comparison is exact up to the arithmetic of the correlation and the sort,
+//! not up to a sampling gap.
 
 use bixverse_methods::methods::module_programmes::*;
 use faer::{Mat, MatRef};
+
+/////////////
+// Helpers //
+/////////////
 
 #[allow(dead_code, clippy::excessive_precision)]
 mod fx {
     include!("module_programmes_fixtures/mod.rs");
 }
 
+/// Owned matrix from a flat row-major fixture.
+///
+/// ### Params
+///
+/// * `values` - Row-major values
+/// * `ncols` - Number of columns
+///
+/// ### Returns
+///
+/// The matrix.
 fn rowmajor(values: &[f64], ncols: usize) -> Mat<f64> {
     MatRef::from_row_major_slice(values, values.len() / ncols, ncols).to_owned()
 }
 
+/// R's kME tables carry grey in column 0, which the Rust functions leave out.
+///
+/// ### Params
+///
+/// * `kme` - Genes x (1 + programmes)
+///
+/// ### Returns
+///
+/// Genes x programmes.
+fn without_grey(kme: &Mat<f64>) -> MatRef<'_, f64> {
+    kme.subcols(1, kme.ncols() - 1)
+}
+
+/// Labels and kME of one reassignment case.
+///
+/// ### Params
+///
+/// * `labels` - Programme of every gene
+/// * `kme` - Row-major kME table
+/// * `n_cols` - Columns of the table
+///
+/// ### Returns
+///
+/// The labels and the kME matrix.
+fn reassign_input(labels: &[usize], kme: &[f64], n_cols: usize) -> (Vec<usize>, Mat<f64>) {
+    (labels.to_vec(), rowmajor(kme, n_cols))
+}
+
+///////////
+// Tests //
+///////////
+
+/// kME matches `corSparse` on the fixture matrices.
 #[test]
 fn test_kme_matches_corsparse() {
     let x = rowmajor(&fx::COR_X, fx::COR_GENES);
@@ -29,6 +78,7 @@ fn test_kme_matches_corsparse() {
     }
 }
 
+/// kME in `f32` agrees with R to single precision.
 #[test]
 fn test_kme_runs_in_single_precision() {
     let x = rowmajor(&fx::COR_X, fx::COR_GENES);
@@ -49,13 +99,15 @@ fn test_kme_runs_in_single_precision() {
     }
 }
 
-/// A gene whose standard deviation is below the `scale_matrix_col` floor (1e-10) is treated as flat:
-/// its kME is zero up to rounding noise, never NaN. Exactly constant genes give zero.
+/// A gene whose standard deviation is below the `scale_matrix_col` floor
+/// (1e-10) is treated as flat: its kME is zero up to rounding noise, never NaN.
+/// Exactly constant genes give zero.
 #[test]
 fn test_kme_of_constant_and_near_constant_genes_is_zero_not_nan() {
     let n = 8;
     let eigengene = Mat::from_fn(n, 1, |i, _| (i as f64 * 0.7).sin() + i as f64);
-    // columns: ordinary, exactly constant, sd about 1e-12 (below the floor), sd about 1e-9 (above it)
+    // columns: ordinary, exactly constant, sd about 1e-12 (below the floor), sd
+    // about 1e-9 (above it)
     let expr = Mat::from_fn(n, 4, |i, j| {
         let wiggle = (i as f64 * 1.3).cos();
         match j {
@@ -73,11 +125,12 @@ fn test_kme_of_constant_and_near_constant_genes_is_zero_not_nan() {
     );
     assert_eq!(kme[(1, 0)], 0.0, "exactly constant gene");
     assert!(kme[(2, 0)].abs() < 1e-9, "below the floor: {}", kme[(2, 0)]);
-    // above the floor the gene is standardised as usual, so a gene that tracks the eigengene
-    // has a kME of order one
+    // above the floor the gene is standardised as usual, so a gene that tracks
+    // the eigengene has a kME of order one
     assert!(kme[(3, 0)].abs() > 0.1, "above the floor: {}", kme[(3, 0)]);
 }
 
+/// Column order matches `orderMEs`.
 #[test]
 fn test_order_eigengenes_matches_order_mes() {
     let mut at = 0;
@@ -91,40 +144,46 @@ fn test_order_eigengenes_matches_order_mes() {
     }
 }
 
-fn reassign_input(labels: &[usize], kme: &[f64], n_cols: usize) -> (Vec<usize>, Mat<f64>) {
-    (labels.to_vec(), rowmajor(kme, n_cols))
-}
-
+/// Reassignment matches `ReassignModules`.
 #[test]
 fn test_reassign_matches_reassign_modules() {
     let (labels, kme) = reassign_input(&fx::REASSIGN_LABELS, &fx::REASSIGN_KME, 4);
-    // Rows cover: grey stays, negative own to the best module, all negative to grey, own exactly
-    // zero stays, a non-negative own never moves although another module is higher, and a best
-    // non-grey kME of exactly zero is not negative.
-    let after = reassign_modules(&labels, kme.as_ref()).unwrap();
+    // Rows cover: grey stays, negative own to the best module, all negative to
+    // grey, own exactly zero stays, a non-negative own never moves although
+    // another module is higher, and a best non-grey kME of exactly zero is not
+    // negative.
+    let after = reassign_modules(&labels, without_grey(&kme)).unwrap();
     assert_eq!(after, fx::REASSIGN_AFTER);
     assert_ne!(after, labels, "the case must move genes");
 }
 
+/// A tie for the highest kME takes the lowest module.
 #[test]
 fn test_reassign_tie_goes_to_the_first_module() {
-    // R's `sapply` returns a ragged list on a tie and `strsplit` then fails; Rust takes the first.
+    // R's `sapply` returns a ragged list on a tie and `strsplit` then fails;
+    // Rust takes the first.
     let (labels, kme) = reassign_input(&fx::TIE_LABELS, &fx::TIE_KME, 4);
-    assert_eq!(reassign_modules(&labels, kme.as_ref()).unwrap(), [2, 2]);
+    assert_eq!(
+        reassign_modules(&labels, without_grey(&kme)).unwrap(),
+        [2, 2]
+    );
 }
 
+/// Wrong label counts and out-of-range labels are errors.
 #[test]
 fn test_reassign_rejects_misaligned_inputs() {
-    let kme = Mat::<f64>::zeros(3, 3);
+    let kme = Mat::<f64>::zeros(3, 2);
     assert!(reassign_modules(&[1, 1], kme.as_ref()).is_err());
     assert!(reassign_modules(&[1, 1, 3], kme.as_ref()).is_err());
 }
 
+/// Hub genes match `GetHubGenes`, ties at the cut included.
 #[test]
 fn test_hubs_match_get_hub_genes() {
     let kme = rowmajor(&fx::HUB_KME_TABLE, 3);
-    let hubs = hub_genes(&fx::HUB_LABELS, kme.as_ref(), 3).unwrap();
-    // Module a has a three-way tie at the third place, so n_hubs = 3 returns five genes.
+    let hubs = hub_genes(&fx::HUB_LABELS, without_grey(&kme), 3).unwrap();
+    // Module a has a three-way tie at the third place, so n_hubs = 3 returns
+    // five genes.
     assert_eq!(hubs.len(), fx::HUB_GENE.len());
     for (row, (gene, module, value)) in hubs.iter().enumerate() {
         assert_eq!(*gene, fx::HUB_GENE[row], "row {row}");
@@ -133,13 +192,15 @@ fn test_hubs_match_get_hub_genes() {
     }
 }
 
+/// Grey never contributes hub genes.
 #[test]
 fn test_hubs_exclude_grey_even_with_high_grey_kme() {
     let kme = rowmajor(&fx::HUB_KME_TABLE, 3);
-    let hubs = hub_genes(&fx::HUB_LABELS, kme.as_ref(), 3).unwrap();
+    let hubs = hub_genes(&fx::HUB_LABELS, without_grey(&kme), 3).unwrap();
     assert!(hubs.iter().all(|&(_, module, _)| module != 0));
 }
 
+/// Renaming matches `ResetModuleNames`.
 #[test]
 fn test_reset_module_names_matches_reset_module_names() {
     for (old, new) in fx::NAME_CASES {
@@ -147,6 +208,7 @@ fn test_reset_module_names_matches_reset_module_names() {
     }
 }
 
+/// Every gene lands in the set of its label.
 #[test]
 fn test_gene_sets_partition_the_gene_axis() {
     let sets = module_gene_sets(&[0, 2, 1, 2, 0, 3], 4).unwrap();
@@ -162,7 +224,8 @@ fn test_invalid_inputs_are_errors_not_panics_or_silent_results() {
     assert!(kme_matrix(ok.as_ref(), short.as_ref()).is_err());
     // a label beyond the programme count: used to panic
     assert!(module_gene_sets(&[0, 3], 2).is_err());
-    // NaN kME: `hub_genes` returned an empty list, `reassign_modules` moved the gene
+    // NaN kME: `hub_genes` returned an empty list, `reassign_modules` moved the
+    // gene
     let mut kme = Mat::from_fn(4, 2, |i, _| i as f64);
     kme[(1, 1)] = f64::NAN;
     assert!(hub_genes(&[1, 1, 1, 1], kme.as_ref(), 2).is_err());

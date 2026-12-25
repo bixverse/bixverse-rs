@@ -1394,8 +1394,8 @@ def nmf_usage_test(
     clr: bool,
     seed: int,
 ) -> dict[str, Any]: ...
-def nmf_match_programs(a: np.ndarray, b: np.ndarray) -> dict[str, Any]: ...
-def nmf_meta_programs(
+def nmf_match_programmes(a: np.ndarray, b: np.ndarray) -> dict[str, Any]: ...
+def nmf_meta_programmes(
     scores: list[np.ndarray],
     n_top_genes: int,
     intra_min: int,

@@ -3,8 +3,8 @@
 //!
 //! The meta-programmes follow Gavish et al.: programmes are sets of top genes,
 //! compared by the number of genes they share. The reference is the
-//! `Generate_Meta_Programs.R` script of `tiroshlab/3ca` (MIT, notice at the
-//! end of this file). One deviation: ties between equally connected seed
+//! `Generate_Meta_Programs.R` script of `tiroshlab/3ca` (MIT, notice below
+//! the imports). One deviation: ties between equally connected seed
 //! programmes go to the first one in the input, where the script orders them by
 //! a dendrogram.
 
@@ -16,6 +16,28 @@ use crate::methods::coremo::intersection_size_sorted;
 use crate::prelude::*;
 use bixverse_core::core::base::cors_similarity::cor_two_matrices;
 use bixverse_core::core::math::vector_helpers::top_n;
+
+// Meta-programmes: ported from tiroshlab/3ca, MIT License, Copyright (c) 2022
+// Tirosh Lab
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or
+// substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
+// WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+// TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+// NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+// FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+// TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+// THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+////////////
+// Consts //
+////////////
 
 /// Smallest correlation at which two programmes are paired. A constant column
 /// keeps only the rounding noise of its mean, which correlates this close to 0.
@@ -29,10 +51,10 @@ const DEAD_SCORE_RATIO: f64 = 1e-12;
 // Params //
 ////////////
 
-/// Parameters of [meta_programs]. The overlaps are numbers of shared genes and
-/// only make sense relative to `n_top_genes`.
+/// Parameters of [meta_programmes]. The overlaps are numbers of shared genes
+/// and only make sense relative to `n_top_genes`.
 #[derive(Clone, Copy, Debug)]
-pub struct MetaProgramParams {
+pub struct MetaProgrammeParams {
     /// Genes that define a programme and a meta-programme.
     pub n_top_genes: usize,
     /// A programme is kept if another one of the same sample shares at least
@@ -50,7 +72,7 @@ pub struct MetaProgramParams {
     pub min_group_size: usize,
 }
 
-impl MetaProgramParams {
+impl MetaProgrammeParams {
     /// Build the parameters.
     ///
     /// ### Params
@@ -84,7 +106,7 @@ impl MetaProgramParams {
     }
 }
 
-impl Default for MetaProgramParams {
+impl Default for MetaProgrammeParams {
     /// The values of the reference script.
     ///
     /// ### Returns
@@ -99,9 +121,9 @@ impl Default for MetaProgramParams {
 // Results //
 /////////////
 
-/// Result of [match_programs].
+/// Result of [match_programmes].
 #[derive(Clone, Debug)]
-pub struct ProgramMatches {
+pub struct ProgrammeMatches {
     /// Pearson correlation of every programme of `a` with every one of `b`.
     pub similarity: Mat<f64>,
     /// Reciprocal best hits `(column of a, column of b)` with a correlation
@@ -109,10 +131,10 @@ pub struct ProgramMatches {
     pub pairs: Vec<(usize, usize)>,
 }
 
-/// Result of [meta_programs]. Programmes are numbered sample by sample, column
-/// by column, over the whole input.
+/// Result of [meta_programmes]. Programmes are numbered sample by sample,
+/// column by column, over the whole input.
 #[derive(Clone, Debug)]
-pub struct MetaPrograms {
+pub struct MetaProgrammes {
     /// Whether the programme passed the three filters.
     pub selected: Vec<bool>,
     /// Meta-programme of the programme, if it joined one.
@@ -196,7 +218,7 @@ fn consensus_genes(
 }
 
 ////////////////////
-// match_programs //
+// match_programmes //
 ////////////////////
 
 /// Match the programmes of two fits on shared genes.
@@ -208,13 +230,13 @@ fn consensus_genes(
 ///
 /// ### Returns
 ///
-/// The [ProgramMatches], or an error if the gene numbers differ, there are fewer
-/// than two genes or a value is not finite. A constant column correlates 0 up
-/// to rounding and is never paired.
-pub fn match_programs(a: MatRef<f64>, b: MatRef<f64>) -> Result<ProgramMatches, MethodsErrors> {
+/// The [ProgrammeMatches], or an error if the gene numbers differ, there are
+/// fewer than two genes or a value is not finite. A constant column correlates
+/// 0 up to rounding and is never paired.
+pub fn match_programmes(a: MatRef<f64>, b: MatRef<f64>) -> Result<ProgrammeMatches, MethodsErrors> {
     if a.nrows() != b.nrows() || a.nrows() < 2 {
         return Err(invalid(
-            "match_programs needs the same two or more genes in both",
+            "match_programmes needs the same two or more genes in both",
         ));
     }
     if !a.is_all_finite() || !b.is_all_finite() {
@@ -228,42 +250,42 @@ pub fn match_programs(a: MatRef<f64>, b: MatRef<f64>) -> Result<ProgramMatches, 
             (back == i && similarity[(i, j)] > MIN_PAIR_SIMILARITY).then_some((i, j))
         })
         .collect();
-    Ok(ProgramMatches { similarity, pairs })
+    Ok(ProgrammeMatches { similarity, pairs })
 }
 
 ///////////////////
-// meta_programs //
+// meta_programmes //
 ///////////////////
 
 /// Meta-programmes across samples, after Gavish et al.
 ///
 /// Every sample brings the programmes of one or several ranks as columns of one
-/// matrix. A programme is its `n_top_genes` highest scoring genes. Programmes are
-/// filtered (recurring within the sample, not redundant there, seen in another
-/// sample) and the survivors clustered greedily: the seed with most links
-/// starts a cluster, which takes in the best overlapping programme while the
-/// overlap is large enough, redefining its genes by frequency each time.
+/// matrix. A programme is its `n_top_genes` highest scoring genes. Programmes
+/// are filtered (recurring within the sample, not redundant there, seen in
+/// another sample) and the survivors clustered greedily: the seed with most
+/// links starts a cluster, which takes in the best overlapping programme while
+/// the overlap is large enough, redefining its genes by frequency each time.
 ///
 /// ### Params
 ///
 /// * `scores` - One `genes x programmes` matrix per sample, on the same genes.
-/// * `params` - Optional [MetaProgramParams].
+/// * `params` - Optional [MetaProgrammeParams].
 ///
 /// ### Returns
 ///
-/// The [MetaPrograms], or an error for fewer than two samples, gene numbers
+/// The [MetaProgrammes], or an error for fewer than two samples, gene numbers
 /// that differ, fewer genes than `n_top_genes` or a non-finite score.
 ///
 /// ### References
 ///
 /// Gavish et al., Nature, 2023.
-pub fn meta_programs(
+pub fn meta_programmes(
     scores: &[MatRef<f64>],
-    params: Option<MetaProgramParams>,
-) -> Result<MetaPrograms, MethodsErrors> {
+    params: Option<MetaProgrammeParams>,
+) -> Result<MetaProgrammes, MethodsErrors> {
     let p = params.unwrap_or_default();
     if scores.len() < 2 {
-        return Err(invalid("meta_programs needs at least two samples"));
+        return Err(invalid("meta_programmes needs at least two samples"));
     }
     let n_genes = scores[0].nrows();
     if p.n_top_genes == 0 || p.n_top_genes > n_genes {
@@ -396,7 +418,7 @@ pub fn meta_programs(
         genes.push(ordered);
     }
 
-    Ok(MetaPrograms {
+    Ok(MetaProgrammes {
         selected,
         label,
         genes,
@@ -414,6 +436,15 @@ mod tests {
 
     /// A `genes x programmes` matrix in which each programme scores its genes
     /// by the order they are listed in.
+    ///
+    /// ### Params
+    ///
+    /// * `n_genes` - Rows of the matrix.
+    /// * `programmes` - Genes of each programme, highest scoring first.
+    ///
+    /// ### Returns
+    ///
+    /// The `n_genes x programmes.len()` scores.
     fn scores(n_genes: usize, programmes: &[Vec<usize>]) -> Mat<f64> {
         let mut m = Mat::<f64>::zeros(n_genes, programmes.len());
         for (c, genes) in programmes.iter().enumerate() {
@@ -424,7 +455,8 @@ mod tests {
         m
     }
 
-    /// Shuffled columns find each other, a negated and a constant one stay alone.
+    /// Shuffled columns find each other, a negated and a constant one stay
+    /// alone.
     #[test]
     fn matching_recovers_a_permutation_and_ignores_anticorrelation() {
         let a = Mat::from_fn(20, 3, |i, j| ((i * (j + 3)) % 11) as f64);
@@ -435,7 +467,7 @@ mod tests {
             2 => a[(i, 0)],
             _ => 5.0,
         });
-        let res = match_programs(a.as_ref(), b.as_ref()).unwrap();
+        let res = match_programmes(a.as_ref(), b.as_ref()).unwrap();
         assert_eq!(res.pairs, vec![(0, 2), (2, 0)]);
         assert_relative_eq!(res.similarity[(2, 0)], 1.0, epsilon = 1e-12);
         assert_relative_eq!(res.similarity[(1, 1)], -1.0, epsilon = 1e-12);
@@ -448,7 +480,7 @@ mod tests {
         // the mean of twenty times 0.1 is not exactly 0.1, so the centred
         // column is rounding noise that correlates positively with itself
         let a = Mat::from_fn(20, 1, |_, _| 0.1);
-        let res = match_programs(a.as_ref(), a.as_ref()).unwrap();
+        let res = match_programmes(a.as_ref(), a.as_ref()).unwrap();
         assert!(res.pairs.is_empty(), "{}", res.similarity[(0, 0)]);
     }
 
@@ -457,11 +489,15 @@ mod tests {
     fn matching_refuses_different_gene_numbers() {
         let a = Mat::<f64>::zeros(5, 2);
         let b = Mat::<f64>::zeros(6, 2);
-        assert!(match_programs(a.as_ref(), b.as_ref()).is_err());
+        assert!(match_programmes(a.as_ref(), b.as_ref()).is_err());
     }
 
     /// Three samples sharing programmes A (genes 0..10) and B (10..20), each
     /// found at two ranks, plus one programme of its own.
+    ///
+    /// ### Returns
+    ///
+    /// One `60 x 5` score matrix per sample.
     fn planted() -> Vec<Mat<f64>> {
         (0..3)
             .map(|s| {
@@ -474,16 +510,21 @@ mod tests {
     }
 
     /// Thresholds scaled down to programmes of ten genes.
-    fn small_params() -> Option<MetaProgramParams> {
-        Some(MetaProgramParams::new(10, 7, 2, 2, 2, 1))
+    ///
+    /// ### Returns
+    ///
+    /// The parameters, ready to pass to [meta_programmes].
+    fn small_params() -> Option<MetaProgrammeParams> {
+        Some(MetaProgrammeParams::new(10, 7, 2, 2, 2, 1))
     }
 
-    /// The filters drop duplicates and private programmes, the clustering finds A and B.
+    /// The filters drop duplicates and private programmes, the clustering finds
+    /// A and B.
     #[test]
     fn planted_programmes_are_filtered_and_clustered() {
         let owned = planted();
         let views: Vec<MatRef<f64>> = owned.iter().map(|m| m.as_ref()).collect();
-        let res = meta_programs(&views, small_params()).unwrap();
+        let res = meta_programmes(&views, small_params()).unwrap();
 
         // one of each duplicate survives, the private programme does not
         let kept = [true, false, true, false, false];
@@ -515,31 +556,33 @@ mod tests {
             owned[2][(4, c)] = 99.5;
         }
         let views: Vec<MatRef<f64>> = owned.iter().map(|m| m.as_ref()).collect();
-        let params = Some(MetaProgramParams::new(3, 3, 0, 2, 2, 1));
-        let res = meta_programs(&views, params).unwrap();
+        let params = Some(MetaProgrammeParams::new(3, 3, 0, 2, 2, 1));
+        let res = meta_programmes(&views, params).unwrap();
         assert_eq!(res.genes, vec![vec![0, 1, 4]]);
     }
 
-    /// One sample, unequal gene numbers and more top genes than genes are errors.
+    /// One sample, unequal gene numbers and more top genes than genes are
+    /// errors.
     #[test]
     fn meta_programmes_refuse_bad_inputs() {
         let owned = planted();
         let views: Vec<MatRef<f64>> = owned.iter().map(|m| m.as_ref()).collect();
-        assert!(meta_programs(&views[..1], small_params()).is_err());
+        assert!(meta_programmes(&views[..1], small_params()).is_err());
         let short = Mat::<f64>::zeros(8, 2);
-        assert!(meta_programs(&[views[0], short.as_ref()], small_params()).is_err());
+        assert!(meta_programmes(&[views[0], short.as_ref()], small_params()).is_err());
         // more genes per programme than there are
-        let params = Some(MetaProgramParams::new(61, 7, 2, 2, 2, 1));
-        assert!(meta_programs(&views, params).is_err());
+        let params = Some(MetaProgrammeParams::new(61, 7, 2, 2, 2, 1));
+        assert!(meta_programmes(&views, params).is_err());
     }
 
-    /// With one rank per sample no programme can recur, so 0 switches that filter off.
+    /// With one rank per sample no programme can recur, so 0 switches that
+    /// filter off.
     #[test]
     fn intra_min_zero_keeps_the_only_programme_of_a_sample() {
         let owned: Vec<Mat<f64>> = (0..3).map(|_| scores(60, &[(0..10).collect()])).collect();
         let views: Vec<MatRef<f64>> = owned.iter().map(|m| m.as_ref()).collect();
-        let params = Some(MetaProgramParams::new(10, 0, 2, 2, 2, 1));
-        let res = meta_programs(&views, params).unwrap();
+        let params = Some(MetaProgrammeParams::new(10, 0, 2, 2, 2, 1));
+        let res = meta_programmes(&views, params).unwrap();
         assert_eq!(res.selected, [true; 3]);
         assert_eq!(res.genes.len(), 1);
     }
@@ -558,22 +601,9 @@ mod tests {
             })
             .collect();
         let views: Vec<MatRef<f64>> = owned.iter().map(|m| m.as_ref()).collect();
-        let params = Some(MetaProgramParams::new(10, 0, 2, 2, 2, 1));
-        let res = meta_programs(&views, params).unwrap();
+        let params = Some(MetaProgrammeParams::new(10, 0, 2, 2, 2, 1));
+        let res = meta_programmes(&views, params).unwrap();
         assert_eq!(res.genes.len(), 1);
         assert_eq!(res.selected, [true, false].repeat(3));
     }
 }
-
-// Meta-programmes: ported from tiroshlab/3ca, MIT License, Copyright (c) 2022 Tirosh Lab
-// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
-// associated documentation files (the "Software"), to deal in the Software without restriction,
-// including without limitation the rights to use, copy, modify, merge, publish, distribute,
-// sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions: The above copyright notice and this
-// permission notice shall be included in all copies or substantial portions of the Software. THE
-// SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
-// LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-// NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-// DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

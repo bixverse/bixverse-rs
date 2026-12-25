@@ -2106,8 +2106,9 @@ impl FromRList for ScenicParams {
     /// other parameter structs.
     ///
     /// The `learner_type` field selects the regression learner:
-    /// `"extratrees"` maps to `ExtraTreesConfig`, anything else (including the
-    /// default `"randomforest"`) maps to `RandomForestConfig`. Learner
+    /// `"extratrees"` maps to `ExtraTreesConfig`, `"grnboost2"` to
+    /// `GradientBoostingConfig` and anything else (including the default
+    /// `"randomforest"`) to `RandomForestConfig`. Learner
     /// parameters are then parsed from the same list via the respective
     /// `from_r_list` implementation.
     ///

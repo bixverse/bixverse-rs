@@ -40,8 +40,8 @@ bv.nmf.get_top_genes(scores, n=10)
 
 **Comparing programmes.** `usage_test(sc, res, sample_col, group_col)` asks
 whether a programme is used more in one group of samples than in another, with
-the sample as the replicate. `match_programs(a, b)` pairs the programmes of two
-`spectra_score` results, and `meta_programs` finds the programmes that recur
+the sample as the replicate. `match_programmes(a, b)` pairs the programmes of two
+`spectra_score` results, and `meta_programmes` finds the programmes that recur
 across samples that were factorised one by one.
 
 ```python
@@ -61,10 +61,10 @@ cell space and gets expensive past 20,000 cells. Indices are 0-based, the
 
 from bixverse._core.nmf import (
     ConsensusNmfResult,
-    MetaProgramsResult,
+    MetaProgrammesResult,
     NmfKSweepResult,
     NmfResult,
-    ProgramMatchResult,
+    ProgrammeMatchResult,
     SpectraScoreResult,
     StabilisedNmfResult,
     UsageTestResult,
@@ -77,8 +77,8 @@ from bixverse._core.nmf import (
     get_stability,
     get_top_genes,
     get_w,
-    match_programs,
-    meta_programs,
+    match_programmes,
+    meta_programmes,
     nmf,
     nmf_k_sweep,
     spectra_score,
@@ -88,10 +88,10 @@ from bixverse._core.nmf import (
 
 __all__ = [
     "ConsensusNmfResult",
-    "MetaProgramsResult",
+    "MetaProgrammesResult",
     "NmfKSweepResult",
     "NmfResult",
-    "ProgramMatchResult",
+    "ProgrammeMatchResult",
     "SpectraScoreResult",
     "StabilisedNmfResult",
     "UsageTestResult",
@@ -104,8 +104,8 @@ __all__ = [
     "get_stability",
     "get_top_genes",
     "get_w",
-    "match_programs",
-    "meta_programs",
+    "match_programmes",
+    "meta_programmes",
     "nmf",
     "nmf_k_sweep",
     "spectra_score",

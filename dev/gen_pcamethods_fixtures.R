@@ -39,7 +39,8 @@ build_case <- function(n, d, k, miss_pct, seed) {
   }
   repeat {
     mask <- matrix(FALSE, n, d)
-    for (i in seq_len(n)) for (j in seq_len(d)) mask[i, j] <- lcg_next() %% 100 < miss_pct
+    for (i in seq_len(n))
+      for (j in seq_len(d)) mask[i, j] <- lcg_next() %% 100 < miss_pct
     if (all(rowSums(!mask) > 0) && all(colSums(!mask) > 0)) break
   }
   y[mask] <- NA
@@ -55,11 +56,32 @@ PPCA_SEED <- 7L
 write_case <- function(cs, completed) {
   sink(sprintf("crates/bixverse-rs/tests/pcamethods_fixtures/%s.txt", cs$tag))
   on.exit(sink())
-  cat("# pcaMethods ", as.character(packageVersion("pcaMethods")), ", R ",
-      R.version$major, ".", R.version$minor, ". DO NOT EDIT; regenerate with\n",
-      "# `Rscript dev/gen_pcamethods_fixtures.R`. ppca() ran with seed ", PPCA_SEED,
-      "; PPCA_C0 is its start.\n", sep = "")
-  cat("N", cs$n, "\nD", cs$d, "\nK", cs$k, "\nMISS_PCT", cs$miss, "\nSEED", cs$seed, "\n")
+  cat(
+    "# pcaMethods ",
+    as.character(packageVersion("pcaMethods")),
+    ", R ",
+    R.version$major,
+    ".",
+    R.version$minor,
+    ". DO NOT EDIT; regenerate with\n",
+    "# `Rscript dev/gen_pcamethods_fixtures.R`. ppca() ran with seed ",
+    PPCA_SEED,
+    "; PPCA_C0 is its start.\n",
+    sep = ""
+  )
+  cat(
+    "N",
+    cs$n,
+    "\nD",
+    cs$d,
+    "\nK",
+    cs$k,
+    "\nMISS_PCT",
+    cs$miss,
+    "\nSEED",
+    cs$seed,
+    "\n"
+  )
 
   y <- build_case(cs$n, cs$d, cs$k, cs$miss, cs$seed)
 
@@ -82,6 +104,15 @@ write_case <- function(cs, completed) {
 }
 
 dir.create("crates/bixverse-rs/tests/pcamethods_fixtures", showWarnings = FALSE)
-write_case(list(tag = "tall", n = 60L, d = 12L, k = 3L, miss = 20L, seed = 20260926), TRUE)
-write_case(list(tag = "wide", n = 16L, d = 80L, k = 3L, miss = 25L, seed = 20260927), TRUE)
-write_case(list(tag = "large", n = 100L, d = 1000L, k = 5L, miss = 40L, seed = 11), FALSE)
+write_case(
+  list(tag = "tall", n = 60L, d = 12L, k = 3L, miss = 20L, seed = 20260926),
+  TRUE
+)
+write_case(
+  list(tag = "wide", n = 16L, d = 80L, k = 3L, miss = 25L, seed = 20260927),
+  TRUE
+)
+write_case(
+  list(tag = "large", n = 100L, d = 1000L, k = 5L, miss = 40L, seed = 11),
+  FALSE
+)

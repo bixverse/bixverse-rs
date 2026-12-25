@@ -1,35 +1,63 @@
 //! Random-tree parity of `dynamic_tree_cut_hybrid` against R's `cutreeHybrid`.
 //!
-//! The cases come from `dev/hdwgcna/dtc_random_parity.R` (seeded trees, R's labels), so the test needs R output and
-//! is ignored by default:
+//! The cases come from `dev/hdwgcna/dtc_random_parity.R` (seeded trees, R's
+//! labels), so the test needs R output and is ignored by default:
 //!
 //! ```text
 //! R_LIBS=<lib> Rscript dev/hdwgcna/dtc_random_parity.R <file>
-//! DTC_RANDOM_PARITY=<file> cargo test -p bixverse-methods --features dge --test dtc_random_parity -- --ignored --nocapture
+//! DTC_RANDOM_PARITY=<file> cargo test -p bixverse-methods --features dge \
+//!     --test dtc_random_parity -- --ignored --nocapture
 //! ```
 //!
-//! Every case is classified as an exact match, a match up to label renumbering, a real mismatch, or a Rust error;
-//! it fails on the last two.
+//! Every case is classified as an exact match, a match up to label renumbering,
+//! a real mismatch, or a Rust error; it fails on the last two.
 
 use bixverse_core::ml::clustering::hierarchical::LinkageStep;
 use bixverse_methods::methods::dynamic_tree_cut::{TreeCutParams, dynamic_tree_cut_hybrid};
 use rustc_hash::FxHashMap;
 
+/////////////
+// Helpers //
+/////////////
+
+/// One random tree with R's cut of it.
 struct Case {
+    /// Seed of the tree
     seed: u64,
+    /// Name of the generator family
     family: String,
+    /// Number of objects
     n: usize,
+    /// Minimum cluster size of the cut
     min_cluster_size: usize,
+    /// Deep split level of the cut
     deep_split: u8,
+    /// How the cut height was chosen
     cut_kind: String,
+    /// Cut height, `None` for the automatic one
     cut_height: Option<f64>,
+    /// First child of every merge
     merge_a: Vec<usize>,
+    /// Second child of every merge
     merge_b: Vec<usize>,
+    /// Height of every merge
     heights: Vec<f64>,
+    /// Condensed distances
     dist: Vec<f64>,
+    /// R's label of every object
     labels: Vec<usize>,
 }
 
+/// Parses a tagged line of whitespace-separated numbers.
+///
+/// ### Params
+///
+/// * `line` - The line
+/// * `tag` - Prefix the line must start with
+///
+/// ### Returns
+///
+/// The values.
 fn nums<T: std::str::FromStr>(line: &str, tag: &str) -> Vec<T>
 where
     T::Err: std::fmt::Debug,
@@ -40,6 +68,15 @@ where
         .collect()
 }
 
+/// Parses the R script's output, six lines per case.
+///
+/// ### Params
+///
+/// * `text` - File contents
+///
+/// ### Returns
+///
+/// The cases in file order.
 fn parse(text: &str) -> Vec<Case> {
     let mut lines = text.lines().filter(|l| !l.starts_with('#'));
     let mut cases = Vec::new();
@@ -65,6 +102,15 @@ fn parse(text: &str) -> Vec<Case> {
 }
 
 /// Same partition with label 0 fixed, up to a bijection of the non-zero labels.
+///
+/// ### Params
+///
+/// * `a` - One labelling
+/// * `b` - The other labelling
+///
+/// ### Returns
+///
+/// Whether the two partitions agree.
 fn same_partition(a: &[usize], b: &[usize]) -> bool {
     let (mut fwd, mut back) = (FxHashMap::default(), FxHashMap::default());
     a.iter().zip(b).all(|(&x, &y)| {
@@ -72,13 +118,19 @@ fn same_partition(a: &[usize], b: &[usize]) -> bool {
     })
 }
 
+///////////
+// Tests //
+///////////
+
+/// Every random tree is cut as R cuts it, up to label numbering on size ties.
 #[test]
 #[ignore = "needs the R output of dev/hdwgcna/dtc_random_parity.R in DTC_RANDOM_PARITY"]
 fn test_random_trees_match_cutreehybrid() {
     let path =
         std::env::var("DTC_RANDOM_PARITY").expect("set DTC_RANDOM_PARITY to the R output file");
     let cases = parse(&std::fs::read_to_string(path).unwrap());
-    // A full run holds at least 500 trees; a smaller file needs the floor lowered on purpose.
+    // A full run holds at least 500 trees; a smaller file needs the floor
+    // lowered on purpose.
     let floor: usize = std::env::var("DTC_PARITY_MIN_CASES").map_or(500, |v| v.parse().unwrap());
     assert!(cases.len() >= floor, "only {} cases", cases.len());
 
@@ -108,7 +160,8 @@ fn test_random_trees_match_cutreehybrid() {
             Ok(Ok(got)) if got == c.labels => exact += 1,
             Ok(Ok(got)) if same_partition(&got, &c.labels) => {
                 renumbered += 1;
-                // R and this code break size ties differently; renumbering with all sizes distinct would be a surprise.
+                // R and this code break size ties differently; renumbering with
+                // all sizes distinct would be a surprise.
                 let mut sizes: Vec<usize> = (1..=*c.labels.iter().max().unwrap())
                     .map(|l| c.labels.iter().filter(|&&x| x == l).count())
                     .collect();

@@ -178,13 +178,35 @@ def test_legacy_compound_obs_says_how_to_fix(data, tmp_path):
         bv.io.load_h5ad(tmp_path / "sc", f, qc=QC)
 
 
-@pytest.mark.parametrize("start", [2**31 - 1, -(2**31)])  # the latter is R's NA
+@pytest.mark.parametrize(
+    "start",
+    [2**31 - 1, -(2**31), 2**53, 2**63 - 120],  # the second is R's NA
+)
 def test_load_h5ad_keeps_integers_beyond_int32(data, start, tmp_path):
     big = np.arange(120, dtype=np.int64) + start
     f = tmp_path / "x.h5ad"
     _anndata(data, big=big).write_h5ad(f)
     sc = bv.io.load_h5ad(tmp_path / "sc", f, qc=QC)
     np.testing.assert_array_equal(sc.obs(cols=["big"])["big"].to_numpy(), big)
+
+
+def test_h5ad_uint64_beyond_int64_is_skipped_not_rounded(data, tmp_path):
+    big = np.arange(120, dtype=np.uint64) + np.uint64(2**63)
+    f = tmp_path / "x.h5ad"
+    _anndata(data, big=big).write_h5ad(f)
+    sc = bv.io.load_h5ad(tmp_path / "sc", f, qc=QC)
+    assert "big" not in sc.obs().columns
+
+
+def test_h5ad_export_keeps_large_integers_exact(data, tmp_path):
+    big = np.arange(120, dtype=np.int64) + 2**53
+    f = tmp_path / "x.h5ad"
+    _anndata(data, big=big).write_h5ad(f)
+    sc = bv.io.load_h5ad(tmp_path / "sc", f, qc=QC)
+    out = tmp_path / "out.h5ad"
+    bv.io.save_h5ad(sc, out)
+    back = pytest.importorskip("anndata").read_h5ad(out)
+    assert back.obs["big"].astype(str).astype("int64").tolist() == big.tolist()
 
 
 @pytest.mark.parametrize("index_name", [None, "cell_id"])
@@ -202,6 +224,14 @@ def test_load_h5ad_honours_cell_id_col_beside_an_index(data, index_name, tmp_pat
     assert sc.obs()["cell_id"].to_list() == data.obs["cell_id"].to_list()
     with pytest.raises(bv.BixverseError, match="'cdoe' not found"):
         bv.io.load_h5ad(tmp_path / "sc3", f, qc=QC, cell_id_col="cdoe")
+
+
+def test_load_h5ad_stores_a_numeric_cell_id_col_as_strings(data, tmp_path):
+    f = tmp_path / "x.h5ad"
+    _anndata(data, num=np.arange(120)).write_h5ad(f)
+    sc = bv.io.load_h5ad(tmp_path / "sc", f, qc=QC, cell_id_col="num")
+    assert sc.obs()["cell_id"].to_list() == [str(i) for i in range(120)]
+    assert sc.cell_indices(["7"]).tolist() == [7]
 
 
 def test_a_source_to_keep_column_does_not_filter_cells(data, tmp_path):
@@ -427,6 +457,32 @@ def _load_with_memory(data, directory: Path) -> bv.SingleCells:
     return sc
 
 
+def test_save_keeps_results_the_object_never_loaded(data, tmp_path):
+    embed = pytest.importorskip("bixverse.embed", exc_type=ImportError)
+    path = tmp_path / "sc"
+    sc = bv.io.load_csr(path, data.counts, data.obs, data.var, qc=QC)
+    bv.pp.find_hvg(sc, hvg_no=15)
+    bv.pp.calculate_pca(sc, 3)
+    bv.graph.find_neighbours(sc)
+    embed.umap(sc)
+    bv.io.save(sc)
+    files = [path / name for name in ("memory_py.npz", "memory_py.json")]
+    before = [f.read_bytes() for f in files]
+
+    with pytest.raises(FileExistsError, match="load_existing"):
+        bv.io.save(bv.SingleCells(path))
+
+    assert [f.read_bytes() for f in files] == before
+    back = bv.io.load_existing(path)
+    old, new = sc.cache, back.cache
+    np.testing.assert_array_equal(new.pca_factors, old.pca_factors)
+    np.testing.assert_array_equal(new.embeddings["umap"], old.embeddings["umap"])
+    assert new.connectivities is not None and old.connectivities is not None
+    assert (new.connectivities.scipy_csr() != old.connectivities.scipy_csr()).nnz == 0
+    bv.io.save(back)  # loaded them, so may replace them
+    bv.io.save(back)
+
+
 def test_failed_reload_keeps_the_old_experiment(data, other, tmp_path):
     ad = pytest.importorskip("anndata")
     a = ad.AnnData(X=sp.csr_matrix(_truth(other).astype(np.float32)))
@@ -459,6 +515,39 @@ def test_reload_replaces_the_old_experiment(data, other, tmp_path):
     ]
     # a reader opened before the reload still holds the old file
     np.testing.assert_array_equal(_dense(old), before)
+
+
+def test_a_replaced_experiment_refuses_the_old_object(data, other, tmp_path):
+    old = bv.io.load_csr(tmp_path / "sc", data.counts, data.obs, data.var, qc=QC)
+    subset = bv.SingleCellsSubset(old, "cell_grp", old.obs()["cell_grp"][0])
+    new = bv.io.load_csr(tmp_path / "sc", other.counts, other.obs, other.var, qc=QC)
+    for stale in (old, subset):
+        with pytest.raises(RuntimeError, match="replaced"):
+            _ = stale.genes_path
+    with pytest.raises(RuntimeError, match="replaced"):
+        old.obs()
+    with pytest.raises(RuntimeError, match="replaced"):
+        bv.io.save(old)
+    assert "sc" in repr(old)
+    assert new.obs().height == new.dims[0]
+
+
+def test_load_h5ad_norm_takes_size_factors(data, tmp_path):
+    counts = _truth(data)
+    factors = counts.sum(axis=1) / counts.sum(axis=1).mean()
+    a = _anndata(data, sf=factors)
+    a.X = sp.csr_matrix(np.log1p(counts / factors[:, None]).astype(np.float32))
+    a.write_h5ad(tmp_path / "x.h5ad")
+    sc = bv.io.load_h5ad_norm(tmp_path / "sc", tmp_path / "x.h5ad", "sf", 1.0, qc=QC)
+    np.testing.assert_array_equal(_dense(sc), counts)
+
+
+def test_reload_drops_the_archive_of_the_old_experiment(data, other, tmp_path):
+    bv.io.load_csr(tmp_path / "sc", data.counts, data.obs, data.var, qc=QC)
+    archive = tmp_path / "sc" / "counts.bxa"
+    archive.write_bytes(b"old")
+    bv.io.load_csr(tmp_path / "sc", other.counts, other.obs, other.var, qc=QC)
+    assert not archive.exists()
 
 
 def test_interrupted_publish_leaves_no_stale_memory(data, other, tmp_path, monkeypatch):

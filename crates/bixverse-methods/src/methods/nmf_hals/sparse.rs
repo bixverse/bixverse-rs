@@ -20,13 +20,14 @@ use bixverse_core::core::math::vector_helpers::sum_sq_f64;
 /// L1 cache, so every column is read and every row written in one stretch
 const PACK_ROW_TILE: usize = 256;
 
-/// Lines of V per task. Their sums are staged row-major and written out column by
-/// column, one cache line of `f32` each
+/// Lines of V per task. Their sums are staged row-major and written out column
+/// by column, one cache line of `f32` each
 const LINE_TILE: usize = 16;
 
-/// Columns of dense factors one pass over V serves, summed over the restarts that
-/// share it. More of them share the cost of reading V, but stretch the rows of W
-/// over more cache lines. The optimum is flat, so the value is not tuned finely
+/// Columns of dense factors one pass over V serves, summed over the restarts
+/// that share it. More of them share the cost of reading V, but stretch the
+/// rows of W over more cache lines. The optimum is flat, so the value is not
+/// tuned finely
 const PASS_COLUMNS: usize = 24;
 
 /////////////
@@ -35,8 +36,8 @@ const PASS_COLUMNS: usize = 24;
 
 /// Squared Frobenius norm of a flat data buffer.
 ///
-/// Accumulates in `f64` via [`sum_sq_f64`] and casts once, rather than summing in
-/// `F`. Over 3e7 non-zeros the `F = f32` version measured 4.4% low, and that error
+/// Accumulates in `f64` via [`sum_sq_f64`] and casts once, rather than summing
+/// in `F`: summing in `f32` loses several per cent at large nnz, and that error
 /// lands directly in every relative loss the solver reports.
 ///
 /// ### Params
@@ -56,9 +57,9 @@ where
 
 /// Sparse times several dense factors, parallel over the compressed axis of V.
 ///
-/// `out[(i, r)] = sum over the entries of line i of V of v * x[(minor, r)]`, for
-/// every pair of `xs` and `outs`. The CSC of V with `W` gives `(W^T V)^T`, the
-/// CSR of V with `H^T` gives `V H^T`. All factors share one pass over V, as
+/// `out[(i, r)] = sum over the entries of line i of V of v * x[(minor, r)]`,
+/// for every pair of `xs` and `outs`. The CSC of V with `W` gives `(W^T V)^T`,
+/// the CSR of V with `H^T` gives `V H^T`. All factors share one pass over V, as
 /// reading an entry costs more than another vector of multiply-adds.
 ///
 /// ### Params
@@ -339,15 +340,18 @@ where
         self.v_ht_many(&[h], &mut [out]);
     }
 
+    /// Restarts of rank `k` that share one pass over V, at least one.
     fn runs_per_pass(&self, k: usize) -> usize {
         (PASS_COLUMNS / k).max(1)
     }
 
+    /// `W^T V` for every `W` in one pass over the CSC copy of V.
     fn wt_v_many(&self, ws: &[MatRef<F>], outs: &mut [&mut Mat<F>]) {
         let outs = outs.iter_mut().map(|o| o.as_mut().transpose_mut());
         spmm::<S, F>(&self.csc, ws, outs.collect());
     }
 
+    /// `V H^T` for every `H` in one pass over the CSR copy of V.
     fn v_ht_many(&self, hs: &[MatRef<F>], outs: &mut [&mut Mat<F>]) {
         let hs: Vec<MatRef<F>> = hs.iter().map(|h| h.transpose()).collect();
         spmm::<S, F>(
@@ -391,10 +395,9 @@ mod tests {
         (csr, dense)
     }
 
-    /// `||V||_F^2` over the non-zeros has to be accurate on data where summing in
-    /// `F` visibly is not. Sparse is the path where this bit hardest, because the
-    /// term count is the non-zero count: measured 4.4% low over 3e7 non-zeros
-    /// before the accumulator moved to f64.
+    /// `||V||_F^2` over the non-zeros has to be accurate on data where summing
+    /// in `F` visibly is not. Sparse is the path where this bites hardest,
+    /// because the term count is the non-zero count.
     #[test]
     fn sq_frob_survives_a_swamped_accumulator() {
         // One leading non-zero squaring to 1e8, then a million ones. At 1e8 the
@@ -592,7 +595,8 @@ mod tests {
         check_products_against_plain_loop::<f64>();
     }
 
-    /// `from_secondary` reads the `data_2` layer, so the cached norm comes from it, not `data`.
+    /// `from_secondary` reads the `data_2` layer, so the cached norm comes from
+    /// it, not `data`.
     #[test]
     fn from_secondary_uses_data_2() {
         let data = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
@@ -644,7 +648,8 @@ mod tests {
         assert!(SparseInput::<f64, f64>::from_owned(single, true).is_err());
     }
 
-    /// The Lanczos SVD returns k triplets of the right shape, in descending singular value order.
+    /// The Lanczos SVD returns k triplets of the right shape, in descending
+    /// singular value order.
     #[test]
     fn top_k_svd_shapes() {
         let (csr, _) = fixture_csr();

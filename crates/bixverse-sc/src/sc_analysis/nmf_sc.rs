@@ -229,9 +229,9 @@ where
 
 /// Pre-process a sparse matrix and wrap it as an NMF input.
 ///
-/// CSR input is transposed to CSC first: [nmf_process_sparse_owned] indexes `indptr`
-/// per column, so a CSR matrix would scale the wrong axis and return quiet
-/// nonsense rather than an error.
+/// CSR input is transposed to CSC first: [nmf_process_sparse_owned] indexes
+/// `indptr` per column, so a CSR matrix would scale the wrong axis and return
+/// quiet nonsense rather than an error.
 ///
 /// ### Params
 ///

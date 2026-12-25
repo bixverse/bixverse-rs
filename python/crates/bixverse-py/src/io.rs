@@ -201,6 +201,7 @@ fn info_dict<'py>(py: Python<'py>, info: ParquetFrameInfo) -> PyResult<Bound<'py
         .iter()
         .map(|c| match c.col_type {
             ParquetColumnType::Integer => "integer",
+            ParquetColumnType::BigInt => "bigint",
             ParquetColumnType::Double => "double",
             ParquetColumnType::Boolean => "boolean",
             ParquetColumnType::String => "string",

@@ -38,6 +38,12 @@ const CONTIGUOUS: &str = "columns of a column-major matrix are contiguous";
 /// tuned.
 const GRAM_PAR_MIN_OPS: usize = 50_000_000;
 
+/// Total usage, relative to the largest one of the fit, below which a cell uses
+/// no programme. The solver floors every usage at a small positive value, so a
+/// cell without counts in the fitted genes never reaches zero. Far above that
+/// floor and far below any cell with counts; not tuned.
+const MIN_USAGE_FRACTION: f64 = 1e-6;
+
 ////////////////////
 // Initialisation //
 ////////////////////
@@ -440,7 +446,8 @@ pub trait NmfInput<F: BixverseFloat> {
     /// ### Params
     ///
     /// * `ws` - Left factors, `m x k` each.
-    /// * `outs` - Output buffers `k x n`, one per factor. Overwritten on return.
+    /// * `outs` - Output buffers `k x n`, one per factor. Overwritten on
+    ///   return.
     fn wt_v_many(&self, ws: &[MatRef<F>], outs: &mut [&mut Mat<F>]) {
         for (w, out) in ws.iter().zip(outs) {
             self.wt_v(*w, out);
@@ -454,7 +461,8 @@ pub trait NmfInput<F: BixverseFloat> {
     /// ### Params
     ///
     /// * `hs` - Right factors, `k x n` each.
-    /// * `outs` - Output buffers `m x k`, one per factor. Overwritten on return.
+    /// * `outs` - Output buffers `m x k`, one per factor. Overwritten on
+    ///   return.
     fn v_ht_many(&self, hs: &[MatRef<F>], outs: &mut [&mut Mat<F>]) {
         for (h, out) in hs.iter().zip(outs) {
             self.v_ht(*h, out);
@@ -496,6 +504,29 @@ fn gram_parallelism(long: usize, k: usize) -> Par {
     } else {
         faer_parallelism()
     }
+}
+
+/// Total usage of every cell, the denominator of its programme shares.
+///
+/// ### Params
+///
+/// * `usage` - Finite, non-negative usages, `k x n_cells`.
+///
+/// ### Returns
+///
+/// One total per cell, zero for a cell that uses no programme beyond the
+/// solver's floor.
+pub fn usage_totals(usage: MatRef<f64>) -> Vec<f64> {
+    let mut totals: Vec<f64> = (0..usage.ncols())
+        .map(|i| usage.col(i).iter().sum())
+        .collect();
+    let floor = MIN_USAGE_FRACTION * totals.iter().copied().fold(0.0, f64::max);
+    for total in &mut totals {
+        if *total < floor {
+            *total = 0.0;
+        }
+    }
+    totals
 }
 
 /// Gram matrix W^T W.
@@ -627,7 +658,8 @@ where
 
     // Row i of W only reads and writes row i, so tiles of rows are processed
     // independently. Within a tile the sum over the components runs down whole
-    // column pieces, which vectorises over the rows and keeps the order per row.
+    // column pieces, which vectorises over the rows and keeps the order per
+    // row.
     w.as_mut()
         .par_row_chunks_mut(HALS_ROW_TILE)
         .zip(c_mat.par_row_chunks(HALS_ROW_TILE))
@@ -958,10 +990,10 @@ impl<F: BixverseFloat + Send + Sync> HalsRun<F> {
 
 /// Run HALS on several initialisations at once, with shared passes over V.
 ///
-/// Nearly all of the time goes into `W^T V` and `V H^T`, and a pass over V costs
-/// little more for several runs than for one. The runs do not influence each
-/// other: each gets the bits it would get alone. One that finishes makes room
-/// for the next, so the passes stay full until the runs are used up.
+/// Nearly all of the time goes into `W^T V` and `V H^T`, and a pass over V
+/// costs little more for several runs than for one. The runs do not influence
+/// each other: each gets the bits it would get alone. One that finishes makes
+/// room for the next, so the passes stay full until the runs are used up.
 ///
 /// ### Params
 ///
@@ -1176,7 +1208,16 @@ mod tests {
     use crate::methods::nmf_hals::sparse::SparseInput;
     use faer::Mat;
 
-    /// The triangular matmul fills only the lower half, so the mirror step must complete W^T W.
+    /// A cell at the solver's floor has no usage, a merely small one keeps its.
+    #[test]
+    fn usage_totals_drop_cells_at_the_solver_floor() {
+        let usage = faer::mat![[3.0, 1e-10, 1e-3], [1.0, 1e-10, 0.0]];
+        assert_eq!(usage_totals(usage.as_ref()), [4.0, 0.0, 1e-3]);
+        assert_eq!(usage_totals(Mat::zeros(2, 2).as_ref()), [0.0, 0.0]);
+    }
+
+    /// The triangular matmul fills only the lower half, so the mirror step must
+    /// complete W^T W.
     #[test]
     fn gram_wt_w_full_symmetric() {
         let (m, k) = (5, 3);

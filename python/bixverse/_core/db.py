@@ -61,6 +61,7 @@ SC_ENUM_LITERAL_MAX: int = 10_000
 
 PARQUET_TYPES: tuple[str, ...] = (
     "integer",
+    "bigint",
     "double",
     "boolean",
     "string",
@@ -83,8 +84,8 @@ class ParquetFrameInfo:
 
     Attributes:
         names: Column names in file order.
-        types: One of `"integer"`, `"double"`, `"boolean"`, `"string"` or
-            `"categorical"` per column.
+        types: One of `"integer"`, `"bigint"`, `"double"`, `"boolean"`,
+            `"string"` or `"categorical"` per column.
         categories: The levels in order for a categorical column, `None`
             otherwise.
         skipped: Source columns the writer left out.

@@ -26,7 +26,10 @@ stopifnot(identical(
   sort(as.integer(get_cells_to_keep(sc_object))),
   as.integer(cells$store_idx)
 ))
-stopifnot(identical(get_sc_obs(sc_object, filtered = TRUE)$exp_id, cells$exp_id))
+stopifnot(identical(
+  get_sc_obs(sc_object, filtered = TRUE)$exp_id,
+  cells$exp_id
+))
 
 files <- list.files(embd_dir, pattern = "\\.tsv$", full.names = TRUE)
 files <- files[basename(files) != "metrics.tsv"]

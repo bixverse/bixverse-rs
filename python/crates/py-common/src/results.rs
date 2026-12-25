@@ -14,7 +14,7 @@ use bixverse_sc::prelude::{CompressedSparseData2, ScErrors};
 use bixverse_sc::sc_analysis::bonsai::{BonsaiScResult, NO_NODE};
 use bixverse_sc::sc_analysis::fast_clusters::{FastClusterResult, GridStats};
 use bixverse_sc::sc_analysis::nebula::NebulaScRes;
-use bixverse_sc::sc_analysis::nmf_scores::ProgramScores;
+use bixverse_sc::sc_analysis::nmf_scores::ProgrammeScores;
 use bixverse_sc::sc_batch_correction::bbknn::bbknn_balanced_neighbours;
 use bixverse_sc::sc_processing::knn::pad_knn_rows;
 use bixverse_sc::sc_processing::scrublet::FinalScrubletRes;
@@ -449,9 +449,9 @@ pub fn nmf_single_dict<'py>(py: Python<'py>, res: NmfResult<f32>) -> PyResult<Bo
 /// Dict with `score`, `tpm` (genes x k), `gene_mean`, `gene_sd`, `top_genes`
 /// (k x n_top, 0-based gene positions), `n_low_sd_genes`, `usage_rank` and
 /// `usage` (`None` without the refit).
-pub fn program_scores_dict<'py>(
+pub fn programme_scores_dict<'py>(
     py: Python<'py>,
-    res: ProgramScores,
+    res: ProgrammeScores,
     usage: Option<Mat<f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);

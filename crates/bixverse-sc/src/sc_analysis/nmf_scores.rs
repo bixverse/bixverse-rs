@@ -1,11 +1,11 @@
 //! cNMF-style gene scores and TPM spectra for NMF programmes.
 //!
 //! An NMF fit on the highly variable genes only says how much of each
-//! programme every cell uses. To read the programmes off the whole transcriptome,
-//! cNMF regresses every gene on the usages (the gene score) and refits the
-//! spectra on TPM (the TPM spectra). [spectra_score] does both in one streamed
-//! pass over the genes of a gene-major store, without ever densifying the counts
-//! or assembling a sparse matrix.
+//! programme every cell uses. To read the programmes off the whole
+//! transcriptome, cNMF regresses every gene on the usages (the gene score) and
+//! refits the spectra on TPM (the TPM spectra). [spectra_score] does both in
+//! one streamed pass over the genes of a gene-major store, without ever
+//! densifying the counts or assembling a sparse matrix.
 
 use rayon::prelude::*;
 
@@ -15,7 +15,12 @@ use crate::prelude::*;
 use bixverse_core::core::math::linear_algebra::nnls_gram;
 use bixverse_core::core::math::sparse::{RowBlock, accumulate_rows};
 use bixverse_core::core::math::vector_helpers::top_n;
+use bixverse_methods::methods::nmf_hals::usage_totals;
 use bixverse_sc_data::store::chunk::{INDEX_DROPPED, gene_subset_map};
+
+////////////
+// Consts //
+////////////
 
 /// Scale of the TPM layer: counts divided by the library size, times a million.
 const TPM_SCALE: f64 = 1e6;
@@ -32,8 +37,8 @@ const SD_FLOOR: f64 = 1e-6;
 /// memory of the scoring pass. It does not bound the usage refit.
 const DEFAULT_GENE_BLOCK: usize = 1024;
 
-/// Cell ranges per thread in [refit_usage_tpm]. More than one, as the counts are
-/// not spread evenly over the cells. Not tuned.
+/// Cell ranges per thread in [refit_usage_tpm]. More than one, as the counts
+/// are not spread evenly over the cells. Not tuned.
 const CELL_RANGES_PER_THREAD: usize = 4;
 
 /// Default number of top genes kept per programme.
@@ -92,10 +97,10 @@ impl Default for SpectraScoreParams {
 
 /// Gene scores and TPM spectra of the programmes of one NMF fit.
 #[derive(Clone, Debug)]
-pub struct ProgramScores {
-    /// Gene score, `genes x k`. The coefficient of the gene's z-scored TPM in an
-    /// OLS regression on the raw usages, without intercept. 0 for genes below the
-    /// standard deviation floor.
+pub struct ProgrammeScores {
+    /// Gene score, `genes x k`. The coefficient of the gene's z-scored TPM in
+    /// an OLS regression on the raw usages, without intercept. 0 for genes
+    /// below the standard deviation floor.
     pub score: Mat<f64>,
     /// TPM spectra, `genes x k`. Exact NNLS of the TPM on the row-normalised
     /// usages, so a programme that does not use a gene has an exact zero.
@@ -104,7 +109,8 @@ pub struct ProgramScores {
     pub gene_mean: Vec<f64>,
     /// Population standard deviation (ddof 0) of the TPM of every gene.
     pub gene_sd: Vec<f64>,
-    /// Per programme, the indices of the `n_top_genes` highest scores, best first.
+    /// Per programme, the indices of the `n_top_genes` highest scores, best
+    /// first.
     pub top_genes: Vec<Vec<usize>>,
     /// Genes below the standard deviation floor, which were scored 0.
     pub n_low_sd_genes: usize,
@@ -116,7 +122,7 @@ pub struct ProgramScores {
     pub usage_rank: usize,
 }
 
-/// What one gene contributes to [ProgramScores].
+/// What one gene contributes to [ProgrammeScores].
 struct GeneFit {
     /// Mean TPM.
     mean: f64,
@@ -199,9 +205,9 @@ fn gram_of_rows(rows: &[f64], n: usize, k: usize, width: usize) -> Mat<f64> {
 ///
 /// ### Returns
 ///
-/// `column[cell]`, [INDEX_DROPPED] for cells not listed, and the library size of
-/// every usage column, or an error for a repeated or out-of-range cell, either of
-/// which would misalign the usages.
+/// `column[cell]`, [INDEX_DROPPED] for cells not listed, and the library size
+/// of every usage column, or an error for a repeated or out-of-range cell,
+/// either of which would misalign the usages.
 fn kept_cells<C: SingleCellReading>(
     cell_reader: &C,
     cell_indices: &[usize],
@@ -241,8 +247,8 @@ fn kept_cells<C: SingleCellReading>(
 /// The genes are read in blocks from a gene-major store and each gene is
 /// reduced independently, so the result does not depend on the block size and
 /// the counts are never densified. The cross products `U'T` and `U~'T` and the
-/// TPM sum are accumulated in one pass over the stored entries, the z-scoring is
-/// applied afterwards through `U'Z = (U'T - sum(U) * mean) / sd`.
+/// TPM sum are accumulated in one pass over the stored entries, the z-scoring
+/// is applied afterwards through `U'Z = (U'T - sum(U) * mean) / sd`.
 ///
 /// Entries are added in store order, so two calls that list the same cells in
 /// different orders can differ in the last bits.
@@ -259,7 +265,7 @@ fn kept_cells<C: SingleCellReading>(
 ///
 /// ### Returns
 ///
-/// The [ProgramScores], or an error for a shape that does not line up, a
+/// The [ProgrammeScores], or an error for a shape that does not line up, a
 /// repeated or out-of-range cell, a negative or non-finite usage, or a failed
 /// read.
 ///
@@ -272,7 +278,7 @@ pub fn spectra_score<G, C>(
     cell_indices: &[usize],
     usage: MatRef<f64>,
     params: Option<SpectraScoreParams>,
-) -> Result<ProgramScores, ScErrors>
+) -> Result<ProgrammeScores, ScErrors>
 where
     G: SingleCellReading,
     C: SingleCellReading,
@@ -308,8 +314,9 @@ where
     // the stored entries of a gene is its TPM sum; zero padded for the kernel
     let mut block = RowBlock::<f64>::zeros(n, 2 * k + 1);
     let width = block.width();
+    let totals = usage_totals(usage);
     for (i, row) in block.as_mut_slice().chunks_exact_mut(width).enumerate() {
-        let total: f64 = (0..k).map(|r| usage[(r, i)]).sum();
+        let total = totals[i];
         for r in 0..k {
             row[r] = usage[(r, i)];
             if total > 0.0 {
@@ -342,7 +349,8 @@ where
         let fits: Vec<Result<GeneFit, ScErrors>> = chunks
             .par_iter()
             .map_init(
-                // per thread: usage column and TPM of the kept entries, and sums
+                // per thread: usage column and TPM of the kept entries, and
+                // sums
                 || (Vec::new(), Vec::new(), vec![0.0_f64; width]),
                 |(kept, values, sums), chunk| {
                     kept.clear();
@@ -416,7 +424,7 @@ where
         })
         .collect();
 
-    Ok(ProgramScores {
+    Ok(ProgrammeScores {
         score,
         tpm,
         gene_mean,
@@ -431,7 +439,8 @@ where
 // refit_usage_tpm //
 /////////////////////
 
-/// Refit the usages on the standardised TPM of the NMF genes, as cNMF's last step.
+/// Refit the usages on the standardised TPM of the NMF genes, as cNMF's last
+/// step.
 ///
 /// cNMF finishes by solving, for every cell, the non-negative least squares
 /// problem of its TPM over the highly variable genes, each divided by its
@@ -443,9 +452,10 @@ where
 ///
 /// The `k x k` Gram matrix of the scaled spectra is shared by all cells, so
 /// each cell costs one exact [nnls_gram] on its own `k` cross products, which
-/// are accumulated from the stored entries of the genes only. The genes are read
-/// once, all together and in the order given, and never transposed: the cells
-/// are split into ranges, each of which finds its own entries in every gene.
+/// are accumulated from the stored entries of the genes only. The genes are
+/// read once, all together and in the order given, and never transposed: the
+/// cells are split into ranges, each of which finds its own entries in every
+/// gene.
 ///
 /// ### Params
 ///
@@ -454,7 +464,8 @@ where
 /// * `cell_indices` - The cells, in the order of the returned columns. Must be
 ///   the cells `scores` was computed on.
 /// * `hvg_indices` - The genes the NMF was fitted on.
-/// * `scores` - The [ProgramScores] holding the TPM spectra and gene statistics.
+/// * `scores` - The [ProgrammeScores] holding the TPM spectra and gene
+///   statistics.
 ///
 /// ### Returns
 ///
@@ -466,7 +477,7 @@ pub fn refit_usage_tpm<G, C>(
     cell_reader: &C,
     cell_indices: &[usize],
     hvg_indices: &[usize],
-    scores: &ProgramScores,
+    scores: &ProgrammeScores,
 ) -> Result<Mat<f64>, ScErrors>
 where
     G: SingleCellReading,
@@ -575,12 +586,29 @@ mod tests {
 
     impl Fixture {
         /// The usages of the first `n` cells.
+        ///
+        /// ### Params
+        ///
+        /// * `n` - Cells to keep.
+        ///
+        /// ### Returns
+        ///
+        /// The `2 x n` usages.
         fn usage_of(&self, n: usize) -> Mat<f64> {
             Mat::from_fn(2, n, |r, c| self.usage[(r, c)])
         }
     }
 
     /// Draw the counts from a seeded generator, see [Fixture].
+    ///
+    /// ### Params
+    ///
+    /// * `n_cells` - Number of cells.
+    /// * `n_genes` - Number of genes.
+    ///
+    /// ### Returns
+    ///
+    /// The counts in both layouts and dense, with their usages.
     fn fixture(n_cells: usize, n_genes: usize) -> Fixture {
         let mut state = 12345_u64;
         let mut next = move || {
@@ -641,6 +669,17 @@ mod tests {
 
     /// Dense reference: normal equations on the z-scored TPM, written out
     /// directly with no streaming and no pseudo-inverse shortcut.
+    ///
+    /// ### Params
+    ///
+    /// * `fx` - The fixture.
+    /// * `cells` - Cells to score, one per column of `usage`.
+    /// * `usage` - Usages, `k x cells.len()`.
+    ///
+    /// ### Returns
+    ///
+    /// Gene scores (`genes x k`), and the mean and standard deviation of every
+    /// gene's TPM.
     fn reference(
         fx: &Fixture,
         cells: &[usize],
@@ -684,7 +723,18 @@ mod tests {
     }
 
     /// [spectra_score] on the in-memory fixture, five top genes per programme.
-    fn run(fx: &Fixture, cells: &[usize], usage: &Mat<f64>, block: usize) -> ProgramScores {
+    ///
+    /// ### Params
+    ///
+    /// * `fx` - The fixture.
+    /// * `cells` - Cells to score.
+    /// * `usage` - Usages, `k x cells.len()`.
+    /// * `block` - Genes read per block.
+    ///
+    /// ### Returns
+    ///
+    /// The [ProgrammeScores].
+    fn run(fx: &Fixture, cells: &[usize], usage: &Mat<f64>, block: usize) -> ProgrammeScores {
         let genes = InMemoryCounts::from_sparse(&fx.csc, None).unwrap();
         let cells_rd = InMemoryCounts::from_sparse(&fx.csr, None).unwrap();
         spectra_score(

@@ -68,9 +68,22 @@ def save(sc: SingleCells) -> None:
     Args:
         sc: The experiment.
 
+    Raises:
+        FileExistsError: If the directory holds saved results that this object
+            neither loaded nor wrote, such as one opened with
+            `bv.SingleCells(directory)`.
+
     Examples:
         >>> bv.io.save(sc)
     """
+    directory = sc._live_dir()
+    npz, js = directory / MEMORY_NPZ, directory / MEMORY_JSON
+    if not sc._owns_memory and (npz.exists() or js.exists()):
+        raise FileExistsError(
+            f"'{directory}' holds saved results that this object did not load, and "
+            "saving would replace them. Open it with bv.io.load_existing(), or "
+            f"delete {MEMORY_NPZ} and {MEMORY_JSON} to start over."
+        )
     arrays: dict[str, np.ndarray] = {"map/cells_to_keep": sc.map.cells_to_keep}
     if sc.map.hvg is not None:
         arrays["map/hvg"] = sc.map.hvg
@@ -85,13 +98,13 @@ def save(sc: SingleCells) -> None:
         atac_arrays, meta["atac"] = atac_info_payload(sc.atac)
         arrays.update(atac_arrays)
 
-    npz, js = sc.dir / MEMORY_NPZ, sc.dir / MEMORY_JSON
     tmp_npz, tmp_js = npz.with_suffix(".npz.tmp"), js.with_suffix(".json.tmp")
     with tmp_npz.open("wb") as fh:
         np.savez(fh, **arrays)  # ty: ignore[invalid-argument-type]
     tmp_js.write_text(json.dumps(meta, indent=1))
     os.replace(tmp_npz, npz)
     os.replace(tmp_js, js)
+    sc._owns_memory = True
 
 
 ##########
@@ -218,6 +231,7 @@ def load_existing(directory: Path | str, *, multi_modal: bool = False) -> Single
         arrays.get("map/hvg"),
     )
     sc.cache = cache_from_payload(arrays, meta)
+    sc._owns_memory = True
     if isinstance(sc, SingleCellsAtac) and meta.get("atac") is not None:
         restore_lsi(sc.atac, arrays, meta["atac"])
     if isinstance(sc, SingleCellsMultiModal) and mm_meta is not None:

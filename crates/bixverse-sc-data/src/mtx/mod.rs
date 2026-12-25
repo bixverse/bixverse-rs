@@ -2782,6 +2782,7 @@ mod tests {
     // Intact file //
     /////////////////
 
+    /// Fewer or more entries than the header declares are an error.
     #[test]
     fn mtx_entry_count_must_match_the_header() {
         // cut at a line boundary, and one line too many
@@ -2809,6 +2810,7 @@ mod tests {
         }
     }
 
+    /// A line that is not a valid entry is an error.
     #[test]
     fn mtx_junk_line_is_an_error() {
         for junk in ["3 4", "x y z", "3\t", "1.5 2 3", "-1 2 3"] {
@@ -2821,6 +2823,7 @@ mod tests {
         }
     }
 
+    /// Blank, comment, CRLF and indented lines load as usual.
     #[test]
     fn mtx_blank_comment_crlf_and_indented_lines_still_load() {
         let body = CELLS_AS_ROWS_MTX
