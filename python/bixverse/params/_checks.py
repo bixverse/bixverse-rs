@@ -47,7 +47,7 @@ def check_range(
     for v in value if isinstance(value, tuple) else (value,):
         below = lo is not None and (v <= lo if lo_open else v < lo)
         above = hi is not None and (v >= hi if hi_open else v > hi)
-        if below or above:
+        if v != v or below or above:  # NaN passes every comparison
             left = "(" if lo_open else "["
             right = ")" if hi_open else "]"
             lo_s = "" if lo is None else lo

@@ -108,16 +108,23 @@ def _object_class(obj: SingleCells | SingleCellsSubset | MetaCells) -> type:
 @beartype
 def _groups(sc: SingleCells, group_col: str, groups: Sequence[str] | None) -> list[str]:
     """The requested levels, else every level among the kept cells in order
-    of appearance, as strings.
+    of appearance, as strings. Cells without a label (null or NaN) have none.
 
     Raises:
-        ValueError: If `group_col` is not in obs.
+        ValueError: If `group_col` is not in obs or no cell has a label.
     """
     if group_col not in sc.obs_columns():
         raise ValueError(f"Column '{group_col}' not found in obs.")
     if groups is not None:
         return list(groups)
     values = sc.obs(cols=[group_col], filtered=True)[group_col]
+    if values.dtype.is_float():
+        values = values.fill_nan(None)
+    if n_missing := values.null_count():
+        logger.warning("Skipping %d cells with no '%s'.", n_missing, group_col)
+        values = values.drop_nulls()
+    if values.is_empty():
+        raise ValueError(f"No cell has a '{group_col}' label.")
     # whole doubles are "1", not "1.0"
     if values.dtype.is_float() and (values == values.floor()).all():
         values = values.cast(pl.Int64)
@@ -321,7 +328,7 @@ def apply_pipeline_per_group(
         sc: The experiment.
         group_col: obs column to split on.
         groups: The levels to use; `None` for every level among the kept
-            cells, in order of appearance.
+            cells, in order of appearance. Cells with no label are skipped.
         progress: Log a line per group.
 
     Returns:
@@ -374,7 +381,7 @@ def meta_cells_per_group(
         pipeline: Run on each subset before its meta cells are generated.
             Must hand back the subset.
         groups: The levels to use; `None` for every level among the kept
-            cells, in order of appearance.
+            cells, in order of appearance. Cells with no label are skipped.
         feature_space: Passed to `merge_meta_cells`.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.

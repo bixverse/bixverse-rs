@@ -2,6 +2,7 @@
 custom-embedding entry point on synthetic multi-sample data.
 """
 
+import tempfile
 from dataclasses import replace
 
 import numpy as np
@@ -200,3 +201,20 @@ def test_scslide_params_cross_field_checks():
         traj.ScSlideParams(k_count=6, wnn_k=5)
     # pipnn is a valid kNN method here as everywhere else
     assert traj.ScSlideParams(knn_method="pipnn").knn_method == "pipnn"
+
+
+def test_nan_sample_is_missing_not_a_donor():
+    data = bv.io.generate_single_cell_test_data(
+        SyntheticDataParams(n_cells=600, n_genes=40, n_samples=6, sample_bias="even"),
+        seed=5,
+    )
+    number = data.obs["sample_id"].rank("dense").cast(pl.Float64).to_numpy()
+    donor = number.copy()
+    donor[np.flatnonzero(number == 1)[:10]] = np.nan
+    obs = data.obs.with_columns(donor=pl.Series(donor), age=pl.Series(number))
+    with tempfile.TemporaryDirectory() as d:
+        sc = bv.io.load_csr(d, data.counts, obs, data.var, qc=QC)
+        pp.find_hvg(sc, hvg_no=30, verbose=False)
+        pp.calculate_pca(sc, no_pcs=5, verbose=False)
+        with pytest.raises(ValueError, match="missing values"):
+            traj.run_scslide(sc, "donor", "age", verbose=False)

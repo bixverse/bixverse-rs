@@ -1484,7 +1484,7 @@ def usage_test(
 
     text = _as_character(obs[group_col])
     if groups is None:
-        levels = _as_character(obs[group_col].drop_nulls().unique().sort())
+        levels = _as_character(obs[group_col].unique().sort()).drop_nulls()
         if len(levels) != 2:
             raise ValueError(
                 f"'{group_col}' holds {len(levels)} groups; name the two groups "

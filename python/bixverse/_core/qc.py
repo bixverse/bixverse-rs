@@ -125,7 +125,14 @@ def _factorise_groups(
     """
     if groups is None:
         return pl.repeat("all", n, eager=True), ["all"], [np.arange(n)]
+    if not isinstance(groups, pl.Series):
+        # numpy turns a NaN among strings into the label "nan"
+        objects = np.asarray(groups, dtype=object)
+        if (objects != objects).any():
+            raise ValueError(f"groups must hold {n} non-missing labels")
     s = groups if isinstance(groups, pl.Series) else pl.Series(np.asarray(groups))
+    if s.dtype.is_float():
+        s = s.fill_nan(None)
     if s.len() != n or s.null_count() > 0:
         raise ValueError(f"groups must hold {n} non-missing labels")
     s = s if s.dtype == pl.String else format_labels(s, str)

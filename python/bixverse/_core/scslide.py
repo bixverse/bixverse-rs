@@ -246,6 +246,7 @@ def run_scslide(
 
     cols = [sample_col, *phenotype, *([cell_type_col] if cell_type_col else [])]
     obs = _obs_aligned(sc, cols)
+    obs = obs.with_columns(pl.col(pl.Float32, pl.Float64).fill_nan(None))
     missing = [c for c in cols if c not in obs.columns]
     if missing:
         raise ValueError(f"Columns {missing} not found in the obs table.")
@@ -393,6 +394,7 @@ def scslide_landmark_counts(
         raise ValueError("`landmarks` repeats a cell.")
 
     obs = _obs_aligned(sc, [sample_col])
+    obs = obs.with_columns(pl.col(pl.Float32, pl.Float64).fill_nan(None))
     if sample_col not in obs.columns:
         raise ValueError(f"Column '{sample_col}' not found in the obs table.")
     donors, samples = _factor_codes(obs[sample_col].cast(pl.String), sample_col)

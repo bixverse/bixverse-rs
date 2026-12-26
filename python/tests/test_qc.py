@@ -179,6 +179,12 @@ def test_run_cell_qc_groups_keep_first_seen_order():
     assert res.per_group_stats.height == 6
 
 
+@pytest.mark.parametrize("groups", [np.r_[np.ones(49), np.nan], ["a"] * 49 + [np.nan]])
+def test_run_cell_qc_refuses_a_nan_group(groups):
+    with pytest.raises(ValueError, match="non-missing"):
+        qc.run_cell_qc(_metrics(), np.arange(50), groups=groups)
+
+
 def test_run_cell_qc_argument_checks():
     m = _metrics()
     cells = np.arange(50)

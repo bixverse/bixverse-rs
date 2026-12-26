@@ -213,8 +213,10 @@ def _factor_codes(values: pl.Series, name: str) -> tuple[np.ndarray, list[str]]:
     digits, so `1` rather than `1.0`.
 
     Raises:
-        ValueError: On a missing value.
+        ValueError: On a missing value, NaN included.
     """
+    if values.dtype.is_float():
+        values = values.fill_nan(None)
     if values.null_count():
         raise ValueError(f"Column '{name}' holds missing values.")
     if isinstance(values.dtype, pl.Enum):

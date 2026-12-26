@@ -259,9 +259,9 @@ class ScDblFinderRes:
 
 @beartype
 def _as_character(values: pl.Series) -> pl.Series:
-    """Values as strings: floats at 15 significant digits, nulls kept."""
+    """Values as strings: floats at 15 significant digits, nulls kept, NaN null."""
     if values.dtype.is_float():
-        return format_labels(values, lambda v: f"{v:.15g}")
+        return format_labels(values.fill_nan(None), lambda v: f"{v:.15g}")
     return values.cast(pl.String)
 
 

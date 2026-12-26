@@ -284,6 +284,8 @@ def _label_codes(values: pl.Series, name: str) -> tuple[np.ndarray, list[str | N
     The levels follow `_factor_codes`; a missing value is its own level,
     last.
     """
+    if values.dtype.is_float():
+        values = values.fill_nan(None)
     present = values.is_not_null().to_numpy()
     codes_present, levels = _factor_codes(values.drop_nulls(), name)
     codes = np.full(values.len(), len(levels), dtype=np.uint32)

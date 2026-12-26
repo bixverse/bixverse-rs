@@ -195,7 +195,9 @@ class ScBase:
         """0-based cell indices from indices or ids."""
         arr = np.asarray(cells)
         if arr.dtype.kind in "USO":
-            return self.cell_indices([str(c) for c in arr])
+            # tolist() of a "U" array is already str, and far faster than str()
+            names = arr.tolist() if arr.dtype.kind == "U" else [str(c) for c in arr]
+            return self.cell_indices(names)
         return _check_range(arr, self.dims[0], "cells")
 
     @beartype

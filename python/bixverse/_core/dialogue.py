@@ -189,7 +189,10 @@ def _labels(obs: pl.DataFrame, col: str) -> pl.Series:
     """
     if col not in obs.columns:
         raise KeyError(f"column '{col}' not found in obs")
-    return obs[col].cast(pl.String)
+    values = obs[col]
+    if values.dtype.is_float():
+        values = values.fill_nan(None)
+    return values.cast(pl.String)
 
 
 @beartype

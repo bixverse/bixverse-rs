@@ -5,6 +5,7 @@ the per group runs.
 import inspect
 
 import numpy as np
+import polars as pl
 import pytest
 from beartype.roar import BeartypeCallHintParamViolation
 
@@ -279,6 +280,24 @@ def test_per_group_on_a_numeric_column(sc):
     assert list(out) == ["1", "2"]
     n = sum(sub.shape[0] for sub in out.values())
     assert n == len(sc.cells_to_keep)
+
+
+@pytest.mark.parametrize("missing", [None, float("nan")])
+def test_per_group_skips_cells_without_a_label(sc, missing):
+    n = len(sc.cells_to_keep)
+    donor = [missing] + [1.0, 2.0] * (n // 2) + [1.0] * (n % 2)
+    sc.add_obs(pl.DataFrame({"donor": pl.Series(donor[:n], strict=False)}))
+    out = pipeline.apply_pipeline_per_group(
+        pipeline.Pipeline((pipeline.step_hvg(hvg_no=20),)), sc, "donor"
+    )
+    assert list(out) == ["1", "2"]
+    assert sum(sub.shape[0] for sub in out.values()) == n - 1
+
+
+def test_per_group_refuses_a_column_without_labels(sc):
+    sc.add_obs(pl.DataFrame({"donor": [float("nan")] * len(sc.cells_to_keep)}))
+    with pytest.raises(ValueError, match="No cell has a 'donor' label"):
+        pipeline.apply_pipeline_per_group(PREP, sc, "donor")
 
 
 def test_per_group_errors_up_front(sc):

@@ -5,10 +5,13 @@ result records, getters and input checks.
 import numpy as np
 import polars as pl
 import pytest
+from scipy.sparse import csr_matrix
 
 import bixverse as bv
 from bixverse import _bixverse, de, graph, pp
+from bixverse._core.annotate import _label_codes
 from bixverse._core.de import _model_matrix
+from bixverse._core.metacells_metrics import _split_rows
 from bixverse.params import (
     EdgerQlParams,
     MinQualityParams,
@@ -80,6 +83,13 @@ def test_model_matrix_codes_like_r():
         mm,
         [[1, 1, 0, 1, 1], [1, 0, 0, 2, 0], [1, 0, 1, 3, 1], [1, 0, 0, 4, 1]],
     )
+
+
+@pytest.mark.parametrize("bad", [None, np.nan, np.inf])
+def test_model_matrix_rejects_non_finite_numbers(bad):
+    frame = pl.DataFrame({"x": [1.0, bad, 3.0]}, schema={"x": pl.Float64})
+    with pytest.raises(ValueError, match="'x' holds missing or non-finite"):
+        _model_matrix(frame, "~ x")
 
 
 @pytest.mark.parametrize("formula", ["grp", "y ~ grp", "~ grp:age", "~ log(age)", "~"])
@@ -289,6 +299,32 @@ def test_nebula_checks(sc):
         de.nebula(sc, "sample_id", "~ condition", contrast=[1.0])
     with pytest.raises(ValueError, match="could be matched"):
         de.nebula(sc, "sample_id", "~ condition", cells_to_use=["nope"])
+
+
+def test_nan_counts_as_missing(data, tmp_path):
+    data, obs = data
+    x = np.linspace(0, 1, obs.height)
+    x[:5] = np.nan
+    donor = obs["sample_id"].rank("dense").cast(pl.Float64).to_numpy().copy()
+    donor[5:10] = np.nan
+    obs = obs.with_columns(x=pl.Series(x), donor=pl.Series(donor))
+    sc = bv.io.load_csr(tmp_path / "nan", data.counts, obs, data.var, qc=QC)
+
+    with pytest.warns(UserWarning, match="Dropping 10 cell"):
+        res = de.nebula(sc, "donor", "~ condition + x", genes_to_use=list(range(10)))
+    assert res.params["n_cells"] == obs.height - 10
+    assert res.params["n_subjects"] == 6
+    assert np.isfinite(res.results["log_fc"].to_numpy()).all()
+
+    markers = de.find_all_markers(sc, "donor")
+    assert np.isfinite(markers["grp"].to_numpy()).all()
+    with pytest.raises(ValueError, match="missing values"):
+        de.test_proportions(sc, "donor", "pop", "~ condition")
+    pp.find_hvg(sc, hvg_no=50)
+    pp.calculate_pca(sc, no_pcs=10)
+    graph.find_neighbours(sc)
+    with pytest.raises(ValueError, match="missing value"):
+        de.get_milor_abundances(sc, "donor")
 
 
 ########
@@ -748,3 +784,71 @@ def test_group_nhoods_and_group_tests(sc, milo):
     assert "nhood_groups" not in retested.params
     with pytest.raises(ValueError, match="group_nhoods"):
         de.find_nhood_group_markers(sc, retested, big)
+
+
+def test_find_markers_rejects_an_empty_group(sc):
+    ids = sc.obs(cols=["cell_id"], filtered=True)["cell_id"].to_list()
+    for a, b in (([], ids), (ids, [])):
+        with pytest.raises(ValueError, match="no cells"):
+            de.find_markers(sc, a, b)
+
+
+def test_specific_markers_of_peaks_print():
+    summary = pl.DataFrame({"ref_grp": ["a"], "feature_id": ["peak_1"]})
+    params = {"column_of_interest": "c", "alternative": "greater", "min_prop": 0.05}
+    res = de.ScSpecificMarkers(summary=summary, per_comparison=summary, params=params)
+    assert "n_genes=1" in repr(res)
+
+
+@pytest.mark.parametrize("other", ["batch2", "gene_id"])
+def test_model_matrix_rejects_clashing_names(other):
+    frame = pl.DataFrame({"batch": ["1", "2", "1"], other: [1.0, 2.0, 3.0]})
+    with pytest.raises(ValueError, match="share a name"):
+        _model_matrix(frame, f"~ batch + {other}")
+
+
+def test_infinite_contrast_weights_are_refused(sc):
+    counts = np.arange(1, 41, dtype=np.float64).reshape(10, 4)
+    design = np.column_stack([np.ones(4), [0, 0, 1, 1]])
+    ids = [f"g{i}" for i in range(10)]
+    with pytest.raises(ValueError, match="finite"):
+        de.run_edger_ql(counts, design, ids, contrast=[0.0, np.inf])
+    with pytest.raises(ValueError, match="finite"):
+        de.nebula(sc, "sample_id", "~ condition", contrast=[0.0, np.inf])
+
+
+def test_marker_tables_survive_groups_without_genes(tmp_path):
+    x = (np.random.default_rng(0).random((90, 20)) < 0.2).astype(np.float32)
+    x[:30, :2] = 1
+    obs = pl.DataFrame(
+        {
+            "cell_id": [f"c{i}" for i in range(90)],
+            "grp": ["a"] * 30 + ["b"] * 30 + ["c"] * 30,
+        }
+    )
+    var = pl.DataFrame({"gene_id": [f"g{i}" for i in range(20)]})
+    sc = bv.io.load_csr(tmp_path / "toy", csr_matrix(x), obs, var, qc=QC)
+    markers = de.find_all_markers(sc, "grp", min_prop=0.9)
+    assert markers["grp"].unique().to_list() == ["a"]
+    ids = obs["cell_id"].to_list()
+    empty = de.find_markers(sc, ids[30:60], ids[60:], min_prop=0.99)
+    assert empty.height == 0 and empty.schema["gene_id"] == pl.String
+
+
+def test_de_nhoods_on_no_neighbourhoods_prints(sc, milo2):
+    res = de.de_nhoods(sc, milo2, "~ condition", _design_df(milo2), nhoods=[])
+    assert res.results.schema["gene_id"] == pl.String
+    assert repr(res)
+
+
+def test_nan_parameter_is_refused():
+    with pytest.raises(ValueError, match="beta"):
+        bv.params.MeldParams(beta=np.nan)
+
+
+def test_nan_stays_an_unlabelled_cell():
+    values = pl.Series([1.0, np.nan, 2.0])
+    codes, levels = _label_codes(values, "x")
+    assert codes.tolist() == [0, 2, 1] and levels == ["1", "2", None]
+    levels, groups = _split_rows([1.0, np.nan, 1.0], 3)
+    assert levels == ["1"] and groups[0].tolist() == [0, 2]

@@ -591,3 +591,12 @@ def test_nmf_on_a_subset_keeps_the_right_cells(sc):
     assert res.cell_indices.tolist() == sub.cells_to_keep.tolist()
     assert list(res.cell_ids) == sc.cell_ids()[res.cell_indices].tolist()
     assert bvnmf.spectra_score(sub, res, n_top_genes=5).cell_ids == res.cell_ids
+
+
+def test_usage_test_skips_cells_with_a_nan_group(sc, donors):
+    res, sample = donors
+    flag = (sample >= 4).astype(np.float64)
+    flag[:3] = np.nan
+    cells = sc.cells_to_keep.astype(np.uint32)
+    sc.add_obs(pl.DataFrame({"cell_idx": cells, "flag": flag}))
+    assert bvnmf.usage_test(sc, res, "donor", "flag").groups == ("0", "1")

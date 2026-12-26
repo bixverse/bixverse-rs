@@ -330,6 +330,8 @@ def _split_rows(
     if len(assignment) != n_rows:
         raise ValueError(f"assignment has {len(assignment)} entries for {n_rows} rows")
     values = pl.Series(list(assignment))
+    if values.dtype.is_float():
+        values = values.fill_nan(None)
     present = values.is_not_null().to_numpy()
     codes, levels = _factor_codes(values.filter(values.is_not_null()), "assignment")
     rows_all = np.flatnonzero(present)

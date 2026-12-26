@@ -20,6 +20,7 @@ import weakref
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, no_type_check
 
 import numpy as np
@@ -94,7 +95,12 @@ def _as_index(arr: np.ndarray | Sequence[int], name: str) -> np.ndarray:
 
 
 @beartype
-def _lookup(ids: np.ndarray, wanted: Sequence[str], what: str) -> np.ndarray:
+def _lookup(
+    ids: np.ndarray,
+    wanted: Sequence[str],
+    what: str,
+    pos: dict[str, int] | None = None,
+) -> np.ndarray:
     """0-based positions of `wanted` in `ids`.
 
     Unmatched ids warn and are dropped.
@@ -102,7 +108,8 @@ def _lookup(ids: np.ndarray, wanted: Sequence[str], what: str) -> np.ndarray:
     Raises:
         ValueError: If nothing matched, or a wanted id occurs more than once.
     """
-    pos = {v: i for i, v in enumerate(ids)}
+    if pos is None:
+        pos = {v: i for i, v in enumerate(ids)}
     if len(pos) < len(ids):
         counts = Counter(ids)
         for w in wanted:
@@ -111,7 +118,7 @@ def _lookup(ids: np.ndarray, wanted: Sequence[str], what: str) -> np.ndarray:
                     f"{what}_id '{w}' is ambiguous: it occurs {counts[w]} times."
                 )
     found = [pos.get(w) for w in wanted]
-    n_missing = sum(f is None for f in found)
+    n_missing = found.count(None)
     if n_missing:
         warnings.warn(
             f"With the provided {what}_ids a total of {n_missing} could not be "
@@ -171,6 +178,11 @@ class ScMap:
             if self.hvg.size and self.hvg.max() >= len(self.gene_ids):
                 raise ValueError("hvg holds an index past the last gene")
 
+    @cached_property
+    def _cell_pos(self) -> dict[str, int]:
+        """Position of each cell id, built once: ids never change."""
+        return {v: i for i, v in enumerate(self.cell_ids)}
+
     @beartype
     def cell_indices(self, cell_ids: Sequence[str]) -> np.ndarray:
         """0-based indices of cells by id. Unknown ids warn and are dropped.
@@ -178,7 +190,7 @@ class ScMap:
         Raises:
             ValueError: If no id matched.
         """
-        return _lookup(self.cell_ids, cell_ids, "cell")
+        return _lookup(self.cell_ids, cell_ids, "cell", self._cell_pos)
 
     @beartype
     def gene_indices(self, gene_ids: Sequence[str]) -> np.ndarray:
