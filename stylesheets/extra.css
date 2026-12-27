@@ -1,0 +1,4 @@
+/* The shape caption of a polars frame goes above the table, not beside it. */
+.jp-RenderedHTML small {
+  display: block;
+}
