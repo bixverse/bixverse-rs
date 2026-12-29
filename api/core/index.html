@@ -4838,11 +4838,11 @@
 a GPU training loop fed. The decode never leaves Rust: a feeder thread
 decompresses and materialises batches ahead of the consumer, releasing the GIL
 while it works.</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; import bixverse as bv
-&gt;&gt;&gt; reader = bv.CellReader("counts.bin")
-&gt;&gt;&gt; loader = bv.CellLoader(reader, batch_size=256, layer="norm")
-&gt;&gt;&gt; for batch in loader:
-...     x = batch.scipy_csr()
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; import bixverse as bv
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; reader = bv.CellReader("counts.bin")
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>&gt;&gt;&gt; loader = bv.CellLoader(reader, batch_size=256, layer="norm")
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>&gt;&gt;&gt; for batch in loader:
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>...     x = batch.scipy_csr()
 </code></pre></div>
 <p>Batches are sparse CSR by default. Pass <code>sparse=False</code> for a dense
 <code>(batch_size, n_genes)</code> array, and expect it to cost a zero-fill and a
@@ -4890,10 +4890,10 @@ scatter over every gene whether or not it holds a count.</p>
 the cell filter from <code>to_keep</code>) with an empty cache, which is what
 <code>load_existing()</code> does when no memory file is present. Use
 <code>bixverse.io.load_existing</code> to also restore a saved cache.</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; import bixverse as bv
-&gt;&gt;&gt; sc = bv.io.load_existing("my_experiment")
-&gt;&gt;&gt; sc.obs(filtered=True)
-&gt;&gt;&gt; counts = bv.get_counts(sc, genes=["CD3E", "MS4A1"])
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; import bixverse as bv
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; sc = bv.io.load_existing("my_experiment")
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>&gt;&gt;&gt; sc.obs(filtered=True)
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>&gt;&gt;&gt; counts = bv.get_counts(sc, genes=["CD3E", "MS4A1"])
 </code></pre></div>
 
 
@@ -5766,12 +5766,12 @@ or repeated, or a protected column.</p>
 
 
         <p>A single cell experiment with RNA plus ADT and / or ATAC.</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; import bixverse as bv
-&gt;&gt;&gt; mm = bv.SingleCellsMultiModal("my_experiment")
-&gt;&gt;&gt; bv.mm.add_adt_counts(mm, adt, barcodes, proteins, method="clr")
-&gt;&gt;&gt; bv.mm.calculate_pca_adt(mm, no_pcs=10)
-&gt;&gt;&gt; bv.mm.generate_wnn_graph(mm)
-&gt;&gt;&gt; bv.graph.find_clusters(mm, modality="wnn")
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; import bixverse as bv
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; mm = bv.SingleCellsMultiModal("my_experiment")
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>&gt;&gt;&gt; bv.mm.add_adt_counts(mm, adt, barcodes, proteins, method="clr")
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>&gt;&gt;&gt; bv.mm.calculate_pca_adt(mm, no_pcs=10)
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>&gt;&gt;&gt; bv.mm.generate_wnn_graph(mm)
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>&gt;&gt;&gt; bv.graph.find_clusters(mm, modality="wnn")
 </code></pre></div>
 
 
@@ -6283,14 +6283,14 @@ Absent or unstamped parents are dropped.</p>
 
 
         <p>A single cell ATAC experiment on disk: peaks or tiles, no RNA.</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; import bixverse as bv
-&gt;&gt;&gt; x = bv.io.load_atac_fragments(
-...     "exp", "fragments.tsv.gz", peaks="peaks.bed", min_fragments=1000
-... )
-&gt;&gt;&gt; bv.atac.fragment_qc(x, "fragments.tsv.gz", "genes.gtf.gz")
-&gt;&gt;&gt; bv.atac.run_tfidf(x)
-&gt;&gt;&gt; bv.atac.calculate_lsi(x)
-&gt;&gt;&gt; bv.graph.find_neighbours(x, embd_to_use="lsi", modality="atac")
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; import bixverse as bv
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; x = bv.io.load_atac_fragments(
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>...     "exp", "fragments.tsv.gz", peaks="peaks.bed", min_fragments=1000
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>... )
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>&gt;&gt;&gt; bv.atac.fragment_qc(x, "fragments.tsv.gz", "genes.gtf.gz")
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>&gt;&gt;&gt; bv.atac.run_tfidf(x)
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>&gt;&gt;&gt; bv.atac.calculate_lsi(x)
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>&gt;&gt;&gt; bv.graph.find_neighbours(x, embd_to_use="lsi", modality="atac")
 </code></pre></div>
 <p><code>modality="atac"</code> and the default <code>"rna"</code> both name this object's own
 store and cache, so code written for the ATAC side of a
@@ -6658,11 +6658,11 @@ multi-modal <code>var_atac</code> shape.</p>
         <p>Meta cells in memory.</p>
 <p>Built by the generators in <code>bixverse.metacells</code> and by
 <code>merge_meta_cells</code>, not by hand.</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; import bixverse as bv
-&gt;&gt;&gt; mc = bv.metacells.generate_bt_meta_cells(sc)
-&gt;&gt;&gt; bv.pp.find_hvg(mc, hvg_no=2000)
-&gt;&gt;&gt; bv.pp.calculate_pca(mc, 30)
-&gt;&gt;&gt; bv.graph.find_neighbours(mc)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; import bixverse as bv
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; mc = bv.metacells.generate_bt_meta_cells(sc)
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>&gt;&gt;&gt; bv.pp.find_hvg(mc, hvg_no=2000)
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>&gt;&gt;&gt; bv.pp.calculate_pca(mc, 30)
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>&gt;&gt;&gt; bv.graph.find_neighbours(mc)
 </code></pre></div>
 
 

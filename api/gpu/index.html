@@ -3143,10 +3143,10 @@
 write the same cache slots (bar Harmony and fastMNN, which write <code>harmony_gpu</code>
 and <code>mnn_gpu</code>) and obs columns and return the same result types as the CPU
 functions, so a pipeline swaps one import for the other:</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; from bixverse import pp
-&gt;&gt;&gt; from bixverse_gpu import pp as pp_gpu
-&gt;&gt;&gt; pp.find_hvg(sc, hvg_no=2000)
-&gt;&gt;&gt; pp_gpu.calculate_pca(sc, 30)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; from bixverse import pp
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; from bixverse_gpu import pp as pp_gpu
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>&gt;&gt;&gt; pp.find_hvg(sc, hvg_no=2000)
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>&gt;&gt;&gt; pp_gpu.calculate_pca(sc, 30)
 </code></pre></div>
 <p>The GPU-specific knobs live in <code>bixverse_gpu.params</code>; everything else
 takes the <code>bixverse.params</code> bundles. Probe the device with <code>gpu_available()</code>;

@@ -3186,8 +3186,8 @@
 <p>Harmony and fastMNN write their corrected embedding as <code>"harmony_gpu"</code> and
 <code>"mnn_gpu"</code>, stamped as derived from the embedding they corrected; BBKNN writes
 the kNN and the connectivities as <code>bixverse.integrate.bbknn</code> does.</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; harmony(sc, "batch")
-&gt;&gt;&gt; bixverse_gpu.graph.find_neighbours(sc, embd_to_use="harmony_gpu")
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; harmony(sc, "batch")
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; bixverse_gpu.graph.find_neighbours(sc, embd_to_use="harmony_gpu")
 </code></pre></div>
 <p>Unlike <code>bixverse.integrate.fast_mnn</code>, the GPU fastMNN corrects the PCA in the
 object rather than computing one on batch-aware HVGs.</p>

@@ -5074,8 +5074,7 @@ or <code>"knee"</code>.</p>
 <p>One EM fit per sample splits every count three ways (ambient, bulk,
 true expression); the denoised counts go to a new experiment. It runs
 after annotation, and the experiment needs its empty droplets, so ingest
-with a permissive <code>MinQualityParams(min_unique_genes=0, min_lib_size=0,
-min_cells=0)</code>.</p>
+with a permissive <code>MinQualityParams(min_unique_genes=0, min_lib_size=0, min_cells=0)</code>.</p>
 <p>Barcodes split three ways: empty droplets, annotated barcodes that passed
 QC, and the rest, which is left out of the fit and the output. The raw
 layer takes the stochastically rounded counts, the normalised layer the

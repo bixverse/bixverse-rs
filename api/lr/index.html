@@ -3699,8 +3699,7 @@ is not expressed; a complex takes the minimum over its subunits. The gate
 needs both partners expressed in more than <code>threshold</code> of their cluster's
 cells.</p>
 <ul>
-<li><code>"statistical"</code>: permutes the cluster labels, <code>p = #(perm &gt; real) /
-  n_perm</code>, 1 where the mean is zero or the gate fails.</li>
+<li><code>"statistical"</code>: permutes the cluster labels, <code>p = #(perm &gt; real) / n_perm</code>, 1 where the mean is zero or the gate fails.</li>
 <li><code>"degs"</code>: no permutations; the gate also needs partner a to be a DEG
   of the sender or partner b of the receiver, as <code>deg_table</code> says.</li>
 <li><code>"simple"</code>: the means and the expression gate only.</li>

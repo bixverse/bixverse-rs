@@ -3365,11 +3365,11 @@
 a GPU training loop fed. The decode never leaves Rust: a feeder thread
 decompresses and materialises batches ahead of the consumer, releasing the GIL
 while it works.</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; import bixverse as bv
-&gt;&gt;&gt; reader = bv.CellReader("counts.bin")
-&gt;&gt;&gt; loader = bv.CellLoader(reader, batch_size=256, layer="norm")
-&gt;&gt;&gt; for batch in loader:
-...     x = batch.scipy_csr()
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; import bixverse as bv
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; reader = bv.CellReader("counts.bin")
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>&gt;&gt;&gt; loader = bv.CellLoader(reader, batch_size=256, layer="norm")
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>&gt;&gt;&gt; for batch in loader:
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>...     x = batch.scipy_csr()
 </code></pre></div>
 <p>Batches are sparse CSR by default. Pass <code>sparse=False</code> for a dense
 <code>(batch_size, n_genes)</code> array, and expect it to cost a zero-fill and a

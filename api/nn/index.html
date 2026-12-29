@@ -3253,9 +3253,9 @@
 stream from the store through the Rust loader; nothing goes through AnnData.
 Importing this module needs no framework; training on one needs its extra,
 <code>bixverse[torch]</code>, <code>bixverse[mlx]</code> or <code>bixverse[jax]</code>.</p>
-<div class="highlight"><pre><span></span><code>&gt;&gt;&gt; import bixverse.nn as bvnn
-&gt;&gt;&gt; fit = bvnn.train_scvi("counts_cells.bin", cells, hvg, batch)
-&gt;&gt;&gt; latent = bvnn.scvi_latent(fit, "counts_cells.bin", cells, batch)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&gt;&gt;&gt; import bixverse.nn as bvnn
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>&gt;&gt;&gt; fit = bvnn.train_scvi("counts_cells.bin", cells, hvg, batch)
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>&gt;&gt;&gt; latent = bvnn.scvi_latent(fit, "counts_cells.bin", cells, batch)
 </code></pre></div>
 
 

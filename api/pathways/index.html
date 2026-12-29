@@ -4252,8 +4252,7 @@ off.</p>
               (<code><span title="bixverse._core.pathways.SignedGeneSets">SignedGeneSets</span></code>)
           –
           <div class="doc-md-description">
-            <p>Gene set name to gene ids, or to <code>{"pos": [...], "neg":
-[...]}</code> (either key may be left out). Unknown ids warn and drop.</p>
+            <p>Gene set name to gene ids, or to <code>{"pos": [...], "neg": [...]}</code> (either key may be left out). Unknown ids warn and drop.</p>
           </div>
         </li>
         <li class="doc-section-item field-body">
@@ -4362,8 +4361,7 @@ method has it.</p>
         <p>UCell scores.</p>
 <p>A Mann-Whitney U over the within-cell gene ranks, capped at <code>max_rank</code> and
 normalised to [0, 1]. Ranks the raw counts, which within a cell order the
-genes as the normalised ones do. A signed gene set, <code>{"pos": [...], "neg":
-[...]}</code>, returns <code>max(0, ucell(pos) - w_neg * ucell(neg))</code>.</p>
+genes as the normalised ones do. A signed gene set, <code>{"pos": [...], "neg": [...]}</code>, returns <code>max(0, ucell(pos) - w_neg * ucell(neg))</code>.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -4381,8 +4379,7 @@ genes as the normalised ones do. A signed gene set, <code>{"pos": [...], "neg":
               (<code><span title="bixverse._core.pathways.SignedGeneSets">SignedGeneSets</span></code>)
           –
           <div class="doc-md-description">
-            <p>Gene set name to gene ids, or to <code>{"pos": [...], "neg":
-[...]}</code> (either key may be left out). Unknown ids warn and are
+            <p>Gene set name to gene ids, or to <code>{"pos": [...], "neg": [...]}</code> (either key may be left out). Unknown ids warn and are
 imputed or dropped per <code>UcellParams.missing_genes</code>.</p>
           </div>
         </li>
@@ -7150,8 +7147,7 @@ motif steps.</p>
     <div class="doc doc-contents first">
 
         <p>TF to gene links from the importances.</p>
-<p><code>"threshold"</code> keeps, per target gene, the TFs at or above <code>mean + n_sd *
-sd</code> of its importances. <code>"top_k"</code> keeps the <code>k_tfs</code> strongest regulators
+<p><code>"threshold"</code> keeps, per target gene, the TFs at or above <code>mean + n_sd * sd</code> of its importances. <code>"top_k"</code> keeps the <code>k_tfs</code> strongest regulators
 per gene and / or the <code>k_genes</code> strongest targets per TF. Duplicate links
 are dropped, the first kept.</p>
 

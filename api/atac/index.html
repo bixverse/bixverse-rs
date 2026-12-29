@@ -3840,8 +3840,7 @@ the TSS insertion profile and the fragment length histogram per group, for
 <code>bv.pl.tss_profile_plot</code> and <code>bv.pl.fragment_length_plot</code>.</p>
 <p><strong>Mapping and integration.</strong> <code>project_lsi</code> puts a query onto a reference
 LSI (Seurat's <code>lsiproject</code>); <code>run_rlsi</code> integrates batches through
-reciprocal LSI anchors. <code>bv.integrate.harmony(x, "batch", embd_to_use="lsi",
-modality="atac")</code> corrects the LSI instead and writes <code>"harmony"</code> to the ATAC
+reciprocal LSI anchors. <code>bv.integrate.harmony(x, "batch", embd_to_use="lsi", modality="atac")</code> corrects the LSI instead and writes <code>"harmony"</code> to the ATAC
 cache.</p>
 <p><strong>Gotchas.</strong> <code>run_tfidf</code> computes the IDF over the kept cells: run it again,
 then the LSI, after changing them; it also clears the ATAC cache.
@@ -6160,8 +6159,7 @@ TSS), <code>r</code>, <code>p</code>, <code>fdr</code>, sorted by gene and dista
     <div class="doc doc-contents first">
 
         <p>Project the query's kept cells onto the reference LSI.</p>
-<p>Seurat's <code>ProjectSVD(mode = "lsi")</code> as <code>FindTransferAnchors(reduction =
-"lsiproject")</code> runs it: the query's own TF-IDF times the reference
+<p>Seurat's <code>ProjectSVD(mode = "lsi")</code> as <code>FindTransferAnchors(reduction = "lsiproject")</code> runs it: the query's own TF-IDF times the reference
 loadings, divided by the singular values, with no centring or scaling.
 The reference <code>"lsi"</code> embedding is z-scored, the projection is not; L2
 normalise both per cell before comparing them, as Seurat does. Components

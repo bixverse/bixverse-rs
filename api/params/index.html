@@ -5266,8 +5266,7 @@ nearest neighbours of each cell are assumed to be fully connected.</p>
           <div class="doc-md-description">
             <p>Trim the neighbours of each cell to these many top connectivities. May
 help with population independence and improve the tidiness of
-clustering. If <code>None</code>, it defaults to <code>10 * neighbours_within_batch *
-n_batches</code>, as in the reference implementation.</p>
+clustering. If <code>None</code>, it defaults to <code>10 * neighbours_within_batch * n_batches</code>, as in the reference implementation.</p>
           </div>
         </li>
         <li class="doc-section-item field-body">
@@ -6706,8 +6705,7 @@ neighbours give heavier edges. Both are scaled to <code>[0, 1]</code>.</p>
           –
           <div class="doc-md-description">
             <p><code>"snn"</code> only. Edges below this weight are dropped. For the Jaccard
-weight a threshold <code>p</code> keeps pairs that share at least a fraction <code>2p /
-(1 + p)</code> of their (self-inclusive) neighbourhoods, rounded up to whole
+weight a threshold <code>p</code> keeps pairs that share at least a fraction <code>2p / (1 + p)</code> of their (self-inclusive) neighbourhoods, rounded up to whole
 cells, so the same value means the same thing at any <code>k</code>. The default
 asks for about 12%, i.e. 2 of 16 shared cells at <code>k = 15</code>, in line with
 Seurat's <code>1/15</code>. Avoid a threshold that equals one of the discrete
@@ -8829,8 +8827,7 @@ handed back to its cells.</p>
               (<code><span title="int">int</span> | None</code>)
           –
           <div class="doc-md-description">
-            <p>Number of k-means centroids. If <code>None</code>, defaults to <code>floor(4 *
-sqrt(n_cells))</code>.</p>
+            <p>Number of k-means centroids. If <code>None</code>, defaults to <code>floor(4 * sqrt(n_cells))</code>.</p>
           </div>
         </li>
         <li class="doc-section-item field-body">
@@ -8951,8 +8948,7 @@ neighbours give heavier edges. Both are scaled to <code>[0, 1]</code>.</p>
           –
           <div class="doc-md-description">
             <p><code>"snn"</code> only. Edges below this weight are dropped. For the Jaccard
-weight a threshold <code>p</code> keeps pairs that share at least a fraction <code>2p /
-(1 + p)</code> of their (self-inclusive) neighbourhoods, rounded up to whole
+weight a threshold <code>p</code> keeps pairs that share at least a fraction <code>2p / (1 + p)</code> of their (self-inclusive) neighbourhoods, rounded up to whole
 cells, so the same value means the same thing at any <code>k</code>. The default
 asks for about 12%, i.e. 2 of 16 shared cells at <code>k = 15</code>, in line with
 Seurat's <code>1/15</code>. Avoid a threshold that equals one of the discrete
@@ -11964,8 +11960,7 @@ strictly positive.</p>
               (<code><span title="float">float</span></code>)
           –
           <div class="doc-md-description">
-            <p>Shift of the filter centre in the rescaled spectrum. Must be in <code>[0,
-1]</code>.</p>
+            <p>Shift of the filter centre in the rescaled spectrum. Must be in <code>[0, 1]</code>.</p>
           </div>
         </li>
         <li class="doc-section-item field-body">
@@ -15407,8 +15402,7 @@ populations, so it binarises badly. Ranking ties are averaged (midranks) rather
 than broken at random the way AUCell does it, which is why there is no need for
 SCENIC's trick of setting the cutoff to the 1st percentile of genes detected per
 cell. Undetected genes all collapse onto one rank well outside any sensible
-<code>max_rank</code>. Note the recovery AUC is normalised by <code>max_rank *
-length(gene_set)</code>, matching pySCENIC and AUCell's <code>normAUC = False</code>. Modern
+<code>max_rank</code>. Note the recovery AUC is normalised by <code>max_rank * length(gene_set)</code>, matching pySCENIC and AUCell's <code>normAUC = False</code>. Modern
 AUCell divides by the attainable maximum instead, so absolute values differ by a
 per-gene-set constant. Cell ordering within a regulon is unaffected.</p>
 
@@ -17360,8 +17354,7 @@ neighbours give heavier edges. Both are scaled to <code>[0, 1]</code>.</p>
           –
           <div class="doc-md-description">
             <p><code>"snn"</code> only. Edges below this weight are dropped. For the Jaccard
-weight a threshold <code>p</code> keeps pairs that share at least a fraction <code>2p /
-(1 + p)</code> of their (self-inclusive) neighbourhoods, rounded up to whole
+weight a threshold <code>p</code> keeps pairs that share at least a fraction <code>2p / (1 + p)</code> of their (self-inclusive) neighbourhoods, rounded up to whole
 cells, so the same value means the same thing at any <code>k</code>. The default
 asks for about 12%, i.e. 2 of 16 shared cells at <code>k = 15</code>, in line with
 Seurat's <code>1/15</code>. Avoid a threshold that equals one of the discrete
@@ -17858,8 +17851,7 @@ counts towards the feature-level ANOVA.</p>
               (<code><span title="float">float</span></code>)
           –
           <div class="doc-md-description">
-            <p>BH-adjusted ANOVA cutoff for keeping a feature. Must be in <code>(0,
-1]</code>.</p>
+            <p>BH-adjusted ANOVA cutoff for keeping a feature. Must be in <code>(0, 1]</code>.</p>
           </div>
         </li>
         <li class="doc-section-item field-body">
@@ -17875,8 +17867,7 @@ counts towards the feature-level ANOVA.</p>
               (<code><span title="float">float</span></code>)
           –
           <div class="doc-md-description">
-            <p>Winsorising tail fraction applied to each column. Must be in <code>[0,
-0.5)</code>.</p>
+            <p>Winsorising tail fraction applied to each column. Must be in <code>[0, 0.5)</code>.</p>
           </div>
         </li>
         <li class="doc-section-item field-body">
