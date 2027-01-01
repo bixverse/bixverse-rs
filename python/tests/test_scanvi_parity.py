@@ -126,3 +126,63 @@ def test_scvi_tools_weights_reproduce_its_loss(batch, params, train):
     after = ref.state_dict()
     for name, value in ours.state_dict().items():
         np.testing.assert_allclose(value, after[name], rtol=1e-5, atol=1e-6)
+
+
+def _check(got, new_state, want, src, rtol):
+    """Compare loss terms and the state a pass leaves behind with torch's."""
+    for name in (*TERMS, "accuracy"):
+        np.testing.assert_allclose(
+            np.asarray(got[name]), want[name], rtol=rtol, atol=rtol, err_msg=name
+        )
+    after = src.state_dict()
+    assert set(new_state) == {k for k in after if "num_batches" not in k}
+    for name, value in new_state.items():
+        np.testing.assert_allclose(
+            value, after[name], rtol=rtol, atol=rtol, err_msg=name
+        )
+
+
+@pytest.mark.parametrize("train", [False, True], ids=["eval", "train"])
+def test_torch_weights_reproduce_in_jax(batch, params, train):
+    jax = pytest.importorskip("jax")
+    from bixverse.nn import _scanvi_jax as bvj
+
+    src = _model(params, batch[0].shape[1], batch).train(train)
+    dst = bvj.torch_state_to_jax(src.state_dict(), N_BATCH)
+    x, b, x_labelled, y = (jax.numpy.asarray(t.numpy()) for t in batch)
+    with torch.no_grad():
+        want = src(*batch, KL_WEIGHT, sample=False)
+    got, state = bvj.forward(
+        dst.params,
+        dst.state,
+        x,
+        b,
+        x_labelled,
+        y,
+        KL_WEIGHT,
+        jax.random.key(0),
+        n_batch=N_BATCH,
+        dropout=0.0,
+        classification_ratio=params.classification_ratio,
+        train=train,
+        sample=False,
+    )
+    dst.state = state
+    _check(got, bvj.to_state(dst), want, src, 1e-5)
+
+
+@pytest.mark.parametrize("train", [False, True], ids=["eval", "train"])
+def test_torch_weights_reproduce_in_mlx(batch, params, train):
+    mx = pytest.importorskip("mlx.core")
+    from bixverse.nn import _scanvi_mlx as bvm
+
+    n_genes = batch[0].shape[1]
+    src = _model(params, n_genes, batch).train(train)
+    dst = bvm.ScanVae(n_genes, N_BATCH, N_LABELS, params)
+    dst.load_weights(bvm.torch_state_to_mlx(src.state_dict()), strict=True)
+    dst.train(train)
+    with torch.no_grad():
+        want = src(*batch, KL_WEIGHT, sample=False)
+    got = dst(*(mx.array(t.numpy()) for t in batch), KL_WEIGHT, sample=False)
+    got = {k: np.array(v) for k, v in got.items()}
+    _check(got, bvm.to_state(dst), want, src, 1e-4)

@@ -12,9 +12,8 @@ References:
 from __future__ import annotations
 
 import itertools
-import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import cast
@@ -25,7 +24,6 @@ import numpy as np
 import optax
 from beartype import beartype
 from jax.scipy.special import gammaln
-from tqdm.auto import tqdm
 
 from bixverse._core.repr import compact_repr
 
@@ -36,11 +34,9 @@ from ._params import (
     ScviFit,
     ScviHistory,
     ScviParams,
-    kl_weight,
     resolve_max_epochs,
 )
-
-logger = logging.getLogger(__name__)
+from ._train import run_epochs
 
 ###########
 # Globals #
@@ -117,6 +113,20 @@ def log_zinb_positive(
     )
 
 
+@beartype
+def kl_normal_std(qz_m: jax.Array, qz_v: jax.Array) -> jax.Array:
+    """KL(N(m, v) || N(0, 1)) summed over the latent axis; see the torch backend."""
+    # sqrt then square, as `torch.distributions.kl_divergence` evaluates it.
+    var_ratio = jnp.square(jnp.sqrt(qz_v))
+    return (0.5 * (var_ratio + jnp.square(qz_m) - 1 - jnp.log(var_ratio))).sum(axis=-1)
+
+
+@beartype
+def draw_normal(key: jax.Array, mean: jax.Array, var: jax.Array) -> jax.Array:
+    """A reparameterised draw from N(mean, var)."""
+    return mean + jnp.sqrt(var) * jax.random.normal(key, mean.shape)
+
+
 ###########
 # Model   #
 ###########
@@ -124,7 +134,7 @@ def log_zinb_positive(
 
 @dataclass(repr=False)
 class Vae:
-    """scVI on JAX: parameters, BatchNorm statistics and the batch count.
+    """scVI or scANVI on JAX: parameters, BatchNorm statistics and the batch count.
 
     Attributes:
         params: Trainable pytree. `px_r`, then `z_encoder` and `decoder`, each
@@ -305,6 +315,99 @@ def _stack(
 
 
 @beartype
+def encode(
+    enc: dict,
+    state: list[dict],
+    x: jax.Array,
+    cov: jax.Array | None,
+    key: jax.Array,
+    *,
+    dropout: float,
+    train: bool,
+) -> tuple[jax.Array, jax.Array, list[dict]]:
+    """Normal posterior of a latent; see the torch `_Encoder`.
+
+    Args:
+        enc: Encoder parameters, `z_encoder` or scANVI's `encoder_z2_z1`.
+        state: Its BatchNorm statistics.
+        x: Input, `log1p` counts for q(z | x).
+        cov: One-hot codes, or `None`.
+        key: PRNG key for dropout.
+        dropout: Dropout rate.
+        train: Training mode for BatchNorm and dropout.
+
+    Returns:
+        `(mean, variance, new_state)`.
+    """
+    q, state = _stack(enc["encoder"], state, x, cov, key, dropout=dropout, train=train)
+    return (
+        _linear(enc["mean_encoder"], q),
+        jnp.exp(_linear(enc["var_encoder"], q)) + VAR_EPS,
+        state,
+    )
+
+
+@beartype
+def autoencode(
+    params: dict,
+    state: dict,
+    x: jax.Array,
+    batch: jax.Array,
+    key: jax.Array,
+    *,
+    n_batch: int,
+    dropout: float,
+    train: bool,
+    sample: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, dict]:
+    """Encode, draw z and decode; see the torch `Vae.autoencode`.
+
+    Args:
+        params: Trainable pytree, as `Vae.params`.
+        state: BatchNorm statistics, as `Vae.state`.
+        x: Raw counts, `(n, g)`.
+        batch: Batch codes, `(n,)`.
+        key: PRNG key for dropout and the draw of z.
+        n_batch: Batches.
+        dropout: Encoder dropout rate.
+        train: Training mode for BatchNorm and dropout.
+        sample: Decode a draw of z rather than the posterior mean.
+
+    Returns:
+        `(qz_m, qz_v, z, reconstruction, new_state)`.
+    """
+    k_enc, k_z, k_dec = jax.random.split(key, 3)
+    dec = params["decoder"]
+    library = jnp.log(x.sum(axis=1, keepdims=True))
+    qz_m, qz_v, enc_state = encode(
+        params["z_encoder"],
+        state["z_encoder"],
+        jnp.log1p(x),
+        None,
+        k_enc,
+        dropout=dropout,
+        train=train,
+    )
+    z = draw_normal(k_z, qz_m, qz_v) if sample else qz_m
+    cov = jax.nn.one_hot(batch, n_batch, dtype=x.dtype) if n_batch > 1 else None
+    px, dec_state = _stack(
+        dec["px_decoder"], state["decoder"], z, cov, k_dec, dropout=0.0, train=train
+    )
+    px_rate = jnp.exp(library) * jax.nn.softmax(
+        _linear(dec["px_scale_decoder"], px), axis=-1
+    )
+    theta = jnp.exp(params["px_r"])
+    lgamma_x1 = gammaln(x + 1)
+    if "px_dropout_decoder" in dec:
+        pi = _linear(dec["px_dropout_decoder"], px)
+        log_px = log_zinb_positive(x, px_rate, theta, pi, lgamma_x1)
+    else:
+        log_px = log_nb_positive(x, px_rate, theta, lgamma_x1)
+    new_state = state | {"z_encoder": enc_state, "decoder": dec_state}
+    return qz_m, qz_v, z, -log_px.sum(axis=-1), new_state
+
+
+@beartype
 def forward(
     params: dict,
     state: dict,
@@ -336,46 +439,25 @@ def forward(
         `(out, new_state)`: `out` holds `loss`, per-cell `reconstruction` and
         `kl`, and `qz_m`; `new_state` the updated BatchNorm statistics.
     """
-    k_enc, k_z, k_dec = jax.random.split(key, 3)
-    enc, dec = params["z_encoder"], params["decoder"]
-    library = jnp.log(x.sum(axis=1, keepdims=True))
-    q, enc_state = _stack(
-        enc["encoder"],
-        state["z_encoder"],
-        jnp.log1p(x),
-        None,
-        k_enc,
+    qz_m, qz_v, _, reconstruction, new_state = autoencode(
+        params,
+        state,
+        x,
+        batch,
+        key,
+        n_batch=n_batch,
         dropout=dropout,
         train=train,
+        sample=sample,
     )
-    qz_m = _linear(enc["mean_encoder"], q)
-    qz_v = jnp.exp(_linear(enc["var_encoder"], q)) + VAR_EPS
-    z = qz_m + jnp.sqrt(qz_v) * jax.random.normal(k_z, qz_m.shape) if sample else qz_m
-    cov = jax.nn.one_hot(batch, n_batch, dtype=x.dtype) if n_batch > 1 else None
-    px, dec_state = _stack(
-        dec["px_decoder"], state["decoder"], z, cov, k_dec, dropout=0.0, train=train
-    )
-    px_rate = jnp.exp(library) * jax.nn.softmax(
-        _linear(dec["px_scale_decoder"], px), axis=-1
-    )
-    theta = jnp.exp(params["px_r"])
-    lgamma_x1 = gammaln(x + 1)
-    if "px_dropout_decoder" in dec:
-        pi = _linear(dec["px_dropout_decoder"], px)
-        log_px = log_zinb_positive(x, px_rate, theta, pi, lgamma_x1)
-    else:
-        log_px = log_nb_positive(x, px_rate, theta, lgamma_x1)
-    reconstruction = -log_px.sum(axis=-1)
-    # sqrt then square, as `torch.distributions.kl_divergence` evaluates it.
-    var_ratio = jnp.square(jnp.sqrt(qz_v))
-    kl = (0.5 * (var_ratio + jnp.square(qz_m) - 1 - jnp.log(var_ratio))).sum(axis=-1)
+    kl = kl_normal_std(qz_m, qz_v)
     out = {
         "loss": jnp.mean(reconstruction + kl_w * kl),
         "reconstruction": reconstruction,
         "kl": kl,
         "qz_m": qz_m,
     }
-    return out, {"z_encoder": enc_state, "decoder": dec_state}
+    return out, new_state
 
 
 ################
@@ -387,7 +469,69 @@ _TORCH_BLOCK = re.compile(r"^(.*)\.fc_layers\.Layer (\d+)\.([01])\.(\w+)$")
 
 
 @beartype
-def torch_state_to_jax(state: dict, n_batch: int) -> Vae:
+def _as_jax(state: Mapping) -> dict[str, jax.Array]:
+    """The arrays of a torch `state_dict` or `to_state` output as JAX arrays."""
+    # `jnp.array` copies: some jax versions alias a numpy buffer on CPU, which
+    # would tie the result to the torch module's in-place BatchNorm updates.
+    return {k: jnp.array(np.asarray(v)) for k, v in state.items()}
+
+
+@beartype
+def read_linear(arr: dict[str, jax.Array], prefix: str) -> dict:
+    """A torch `nn.Linear`, transposed to `(d_in, d_out)`."""
+    return {"w": arr[f"{prefix}.weight"].T, "b": arr[f"{prefix}.bias"]}
+
+
+@beartype
+def read_stack(arr: dict[str, jax.Array], prefix: str) -> tuple[list[dict], list[dict]]:
+    """The blocks and running statistics of one torch `_FcLayers`."""
+    idx = sorted(
+        {int(m[2]) for k in arr if (m := _TORCH_BLOCK.match(k)) and m[1] == prefix}
+    )
+    blocks, stats = [], []
+    for i in idx:
+        base = f"{prefix}.fc_layers.Layer {i}"
+        blocks.append(
+            {
+                "linear": read_linear(arr, f"{base}.0"),
+                "bn": {"scale": arr[f"{base}.1.weight"], "bias": arr[f"{base}.1.bias"]},
+            }
+        )
+        stats.append(
+            {"mean": arr[f"{base}.1.running_mean"], "var": arr[f"{base}.1.running_var"]}
+        )
+    return blocks, stats
+
+
+@beartype
+def write_linear(prefix: str, p: dict) -> dict[str, np.ndarray]:
+    """Undo `read_linear`."""
+    return {
+        f"{prefix}.weight": np.asarray(p["w"]).T,
+        f"{prefix}.bias": np.asarray(p["b"]),
+    }
+
+
+@beartype
+def write_stack(
+    prefix: str, blocks: list[dict], stats: list[dict]
+) -> dict[str, np.ndarray]:
+    """Undo `read_stack`."""
+    out = {}
+    for i, (block, st) in enumerate(zip(blocks, stats, strict=True)):
+        base = f"{prefix}.fc_layers.Layer {i}"
+        out |= write_linear(f"{base}.0", block["linear"])
+        out |= {
+            f"{base}.1.weight": np.asarray(block["bn"]["scale"]),
+            f"{base}.1.bias": np.asarray(block["bn"]["bias"]),
+            f"{base}.1.running_mean": np.asarray(st["mean"]),
+            f"{base}.1.running_var": np.asarray(st["var"]),
+        }
+    return out
+
+
+@beartype
+def torch_state_to_jax(state: Mapping, n_batch: int) -> Vae:
     """Convert a torch `Vae` (or matching scvi-tools) `state_dict` for JAX.
 
     Args:
@@ -397,54 +541,22 @@ def torch_state_to_jax(state: dict, n_batch: int) -> Vae:
     Returns:
         The JAX model, with the same weights and BatchNorm statistics.
     """
-    # `jnp.array` copies: some jax versions alias a numpy buffer on CPU, which
-    # would tie the result to the torch module's in-place BatchNorm updates.
-    arr = {k: jnp.array(np.asarray(v)) for k, v in state.items()}
-
-    def linear(prefix: str) -> dict:
-        """A torch `nn.Linear`, transposed to `(d_in, d_out)`."""
-        return {"w": arr[f"{prefix}.weight"].T, "b": arr[f"{prefix}.bias"]}
-
-    def stack(prefix: str) -> tuple[list[dict], list[dict]]:
-        """The blocks and running statistics of one `_FcLayers`."""
-        idx = sorted(
-            {int(m[2]) for k in arr if (m := _TORCH_BLOCK.match(k)) and m[1] == prefix}
-        )
-        blocks, stats = [], []
-        for i in idx:
-            base = f"{prefix}.fc_layers.Layer {i}"
-            blocks.append(
-                {
-                    "linear": linear(f"{base}.0"),
-                    "bn": {
-                        "scale": arr[f"{base}.1.weight"],
-                        "bias": arr[f"{base}.1.bias"],
-                    },
-                }
-            )
-            stats.append(
-                {
-                    "mean": arr[f"{base}.1.running_mean"],
-                    "var": arr[f"{base}.1.running_var"],
-                }
-            )
-        return blocks, stats
-
-    enc, enc_state = stack("z_encoder.encoder")
-    dec, dec_state = stack("decoder.px_decoder")
+    arr = _as_jax(state)
+    enc, enc_state = read_stack(arr, "z_encoder.encoder")
+    dec, dec_state = read_stack(arr, "decoder.px_decoder")
     decoder = {
         "px_decoder": dec,
-        "px_scale_decoder": linear("decoder.px_scale_decoder.0"),
+        "px_scale_decoder": read_linear(arr, "decoder.px_scale_decoder.0"),
     }
     if "decoder.px_dropout_decoder.weight" in arr:
-        decoder["px_dropout_decoder"] = linear("decoder.px_dropout_decoder")
+        decoder["px_dropout_decoder"] = read_linear(arr, "decoder.px_dropout_decoder")
     return Vae(
         params={
             "px_r": arr["px_r"],
             "z_encoder": {
                 "encoder": enc,
-                "mean_encoder": linear("z_encoder.mean_encoder"),
-                "var_encoder": linear("z_encoder.var_encoder"),
+                "mean_encoder": read_linear(arr, "z_encoder.mean_encoder"),
+                "var_encoder": read_linear(arr, "z_encoder.var_encoder"),
             },
             "decoder": decoder,
         },
@@ -511,45 +623,48 @@ def _batches(
 
 
 @beartype
-def train(
-    data: CellCounts,
-    n_batch: int,
+def fit_model(
+    model: Vae,
+    fwd: Callable,
+    batches: Callable[[int], Iterable[tuple[jax.Array, ...]]],
+    history: ScviHistory,
+    key: jax.Array,
     *,
     params: ScviParams,
-    device: str,
-    seed: int,
+    device: jax.Device,
+    n_epochs: int,
+    model_name: str,
     verbose: Verbose,
-) -> tuple[Vae, str, ScviHistory]:
-    """Fit scVI on JAX with the same Adam loop as the torch backend.
+) -> Vae:
+    """Optimise a model with the same Adam loop as the torch backend.
 
     Coupled L2 as torch's `Adam(weight_decay=...)`: the decay goes onto the
     gradient before the moments, hence `add_decayed_weights` ahead of `adam`.
-    The final short batch has its own shape, so the step compiles twice.
+    A final short batch has its own shape, so the step compiles once more for it.
 
     Args:
-        data: The cells to train on.
-        n_batch: Batches.
+        model: The initialised model.
+        fwd: Loss function in training mode, called as
+            `(params, state, *batch, kl_w, key)` and returning `(out, new_state)`.
+        batches: The training batches of an epoch, counts first.
+        history: Filled with the terms `out` holds under its names.
+        key: PRNG key of the training.
         params: Hyperparameters.
-        device: Device string, see `resolve_device`.
-        seed: Seeds the initialisation, the sampling and the shuffle.
-        verbose: `0` (`False`) silent, `1` (`True`) a progress bar over the epochs,
-            `2` also logs the loss per epoch.
+        device: The device.
+        n_epochs: Epochs to run.
+        model_name: Shown on the progress bar.
+        verbose: As for `run_epochs`.
 
     Returns:
         The fitted model.
     """
-    dev = resolve_device(device)
-    k_init, key = jax.random.split(jax.random.key(seed))
-    model = init_vae(k_init, len(data.genes), n_batch, params)
     tx = optax.chain(
         optax.add_decayed_weights(params.weight_decay),
         optax.adam(params.lr, eps=params.eps),
     )
-    weights, bn_state, key = jax.device_put((model.params, model.state, key), dev)
+    weights, bn_state, key = jax.device_put((model.params, model.state, key), device)
     opt_state = tx.init(weights)
-    fwd = partial(
-        forward, n_batch=model.n_batch, dropout=params.dropout_rate, train=True
-    )
+    names = history.terms()
 
     @partial(jax.jit, donate_argnums=(0, 1, 2, 3))
     def step(
@@ -557,23 +672,18 @@ def train(
         bn_state: dict,
         opt_state: optax.OptState,
         key: jax.Array,
-        x: jax.Array,
-        b: jax.Array,
+        batch: tuple[jax.Array, ...],
         kl_w: jax.Array,
     ) -> tuple[dict, dict, optax.OptState, jax.Array, jax.Array]:
-        """One Adam step; returns the new state, key and `[loss * n, recon, kl]`."""
+        """One Adam step; returns the new state, key and the summed terms."""
         key, sub = jax.random.split(key)
 
         def loss_fn(w: dict) -> tuple[jax.Array, tuple[dict, jax.Array]]:
             """Scalar loss, with the new BatchNorm state and summed terms."""
-            out, new_state = fwd(w, bn_state, x, b, kl_w, sub)
-            terms = jnp.stack(
-                [
-                    out["loss"] * x.shape[0],
-                    out["reconstruction"].sum(),
-                    out["kl"].sum(),
-                ]
-            )
+            out, new_state = fwd(w, bn_state, *batch, kl_w, sub)
+            n = batch[0].shape[0]
+            values = [out[name] for name in names]
+            terms = jnp.stack([v.sum() if v.ndim else v * n for v in values])
             return out["loss"], (new_state, terms)
 
         (_, (new_state, terms)), grads = jax.value_and_grad(loss_fn, has_aux=True)(
@@ -583,40 +693,75 @@ def train(
         new_weights = cast(dict, optax.apply_updates(weights, updates))
         return new_weights, new_state, opt_state, key, terms
 
-    n_epochs = resolve_max_epochs(params, len(data.cells))
-    history = ScviHistory()
-    bar = tqdm(range(n_epochs), desc="Training scVI", disable=not verbose)
-    for epoch in bar:
-        kl_w = kl_weight(epoch, params.n_epochs_kl_warmup)
-        kl_w_arr = jax.device_put(jnp.float32(kl_w), dev)
-        totals = jax.device_put(jnp.zeros(3), dev)
+    def run_epoch(epoch: int, kl_w: float) -> tuple[np.ndarray, int]:
+        """One pass over the cells."""
+        nonlocal weights, bn_state, opt_state, key
+        kl_w_arr = jax.device_put(jnp.float32(kl_w), device)
+        totals = jax.device_put(jnp.zeros(len(names)), device)
         n_seen = 0
-        for x, b in _batches(
-            data,
-            dev,
-            batch_size=params.batch_size,
-            shuffle=True,
-            seed=seed + epoch,
-        ):
-            n = x.shape[0]
+        for batch in batches(epoch):
+            n = batch[0].shape[0]
             if n < MIN_TRAIN_BATCH:
                 continue
             weights, bn_state, opt_state, key, terms = step(
-                weights, bn_state, opt_state, key, x, b, kl_w_arr
+                weights, bn_state, opt_state, key, batch, kl_w_arr
             )
             # Accumulate on device; dispatch stays asynchronous until the epoch end.
             totals = totals + terms
             n_seen += n
-        loss, recon, kl = (np.asarray(totals) / max(n_seen, 1)).tolist()
-        history.loss.append(loss)
-        history.reconstruction.append(recon)
-        history.kl.append(kl)
-        history.kl_weight.append(kl_w)
-        bar.set_postfix_str(f"loss={loss:.2f}")
-        if verbose > 1:
-            logger.info("epoch %d/%d: loss %.2f", epoch + 1, n_epochs, loss)
+        return np.asarray(totals), n_seen
 
-    model = Vae(params=weights, state=bn_state, n_batch=n_batch)
+    run_epochs(
+        run_epoch,
+        history,
+        n_epochs=n_epochs,
+        n_epochs_kl_warmup=params.n_epochs_kl_warmup,
+        model_name=model_name,
+        verbose=verbose,
+    )
+    return Vae(params=weights, state=bn_state, n_batch=model.n_batch)
+
+
+@beartype
+def train(
+    data: CellCounts,
+    n_batch: int,
+    *,
+    params: ScviParams,
+    device: str,
+    seed: int,
+    verbose: Verbose,
+) -> tuple[Vae, str, ScviHistory]:
+    """Fit scVI.
+
+    Args:
+        data: The cells to train on.
+        n_batch: Batches.
+        params: Hyperparameters.
+        device: Device string, see `resolve_device`.
+        seed: Seeds the initialisation, the sampling and the shuffle.
+        verbose: As for `run_epochs`.
+
+    Returns:
+        The fitted model, its platform and the history.
+    """
+    dev = resolve_device(device)
+    k_init, key = jax.random.split(jax.random.key(seed))
+    history = ScviHistory()
+    model = fit_model(
+        init_vae(k_init, len(data.genes), n_batch, params),
+        partial(forward, n_batch=n_batch, dropout=params.dropout_rate, train=True),
+        lambda epoch: _batches(
+            data, dev, batch_size=params.batch_size, shuffle=True, seed=seed + epoch
+        ),
+        history,
+        key,
+        params=params,
+        device=dev,
+        n_epochs=resolve_max_epochs(params, len(data.cells)),
+        model_name="scVI",
+        verbose=verbose,
+    )
     return model, dev.platform, history
 
 
@@ -654,6 +799,14 @@ def evaluate(fit: ScviFit, data: CellCounts, *, seed: int) -> dict[str, np.ndarr
 
 
 @beartype
+def encode_mean(enc: dict, state: list[dict], x: jax.Array) -> jax.Array:
+    """Posterior means of z for raw counts, in eval mode."""
+    # without dropout the key goes unused
+    key = jax.random.key(0)
+    return encode(enc, state, jnp.log1p(x), None, key, dropout=0.0, train=False)[0]
+
+
+@beartype
 def embed(fit: ScviFit, data: CellCounts) -> np.ndarray:
     """Posterior means of z, in cell order. Runs the encoder only.
 
@@ -669,23 +822,10 @@ def embed(fit: ScviFit, data: CellCounts) -> np.ndarray:
         (fit.model.params["z_encoder"], fit.model.state["z_encoder"]), dev
     )
 
-    @jax.jit
-    def encode(enc: dict, stats: list[dict], x: jax.Array) -> jax.Array:
-        """The encoder in eval mode, where the dropout key goes unused."""
-        q, _ = _stack(
-            enc["encoder"],
-            stats,
-            jnp.log1p(x),
-            None,
-            jax.random.key(0),
-            dropout=0.0,
-            train=False,
-        )
-        return _linear(enc["mean_encoder"], q)
-
+    encoder = jax.jit(encode_mean)
     return np.concatenate(
         [
-            np.asarray(encode(enc, stats, x))
+            np.asarray(encoder(enc, stats, x))
             for x, _ in _batches(data, dev, batch_size=EVAL_BATCH_SIZE, shuffle=False)
         ]
     )
@@ -708,29 +848,13 @@ def to_state(model: Vae) -> dict[str, np.ndarray]:
     """
     enc, dec = model.params["z_encoder"], model.params["decoder"]
     out = {"px_r": np.asarray(model.params["px_r"])}
-    linears = {
-        "z_encoder.mean_encoder": enc["mean_encoder"],
-        "z_encoder.var_encoder": enc["var_encoder"],
-        "decoder.px_scale_decoder.0": dec["px_scale_decoder"],
-    }
+    out |= write_stack("z_encoder.encoder", enc["encoder"], model.state["z_encoder"])
+    out |= write_linear("z_encoder.mean_encoder", enc["mean_encoder"])
+    out |= write_linear("z_encoder.var_encoder", enc["var_encoder"])
+    out |= write_stack("decoder.px_decoder", dec["px_decoder"], model.state["decoder"])
+    out |= write_linear("decoder.px_scale_decoder.0", dec["px_scale_decoder"])
     if "px_dropout_decoder" in dec:
-        linears["decoder.px_dropout_decoder"] = dec["px_dropout_decoder"]
-    for prefix, blocks, stats in (
-        ("z_encoder.encoder", enc["encoder"], model.state["z_encoder"]),
-        ("decoder.px_decoder", dec["px_decoder"], model.state["decoder"]),
-    ):
-        for i, (block, st) in enumerate(zip(blocks, stats, strict=True)):
-            base = f"{prefix}.fc_layers.Layer {i}"
-            linears[f"{base}.0"] = block["linear"]
-            out |= {
-                f"{base}.1.weight": np.asarray(block["bn"]["scale"]),
-                f"{base}.1.bias": np.asarray(block["bn"]["bias"]),
-                f"{base}.1.running_mean": np.asarray(st["mean"]),
-                f"{base}.1.running_var": np.asarray(st["var"]),
-            }
-    for prefix, p in linears.items():
-        out[f"{prefix}.weight"] = np.asarray(p["w"]).T
-        out[f"{prefix}.bias"] = np.asarray(p["b"])
+        out |= write_linear("decoder.px_dropout_decoder", dec["px_dropout_decoder"])
     return out
 
 
