@@ -10,7 +10,9 @@ use pyo3::prelude::*;
 mod annotate;
 mod atac;
 mod batch;
+mod cache;
 mod cnv;
+mod count_file;
 mod de;
 mod dialogue;
 mod doublets;
@@ -60,6 +62,7 @@ fn _bixverse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<reader::PyCellReader>()?;
     m.add_class::<loader::PyCellLoader>()?;
     m.add_class::<loader::PyCellLoaderIter>()?;
+    m.add_class::<cache::PyCountCache>()?;
     m.add_class::<pp::PyResidualFit>()?;
 
     m.add_function(wrap_pyfunction!(testing::write_synthetic_store, m)?)?;
@@ -82,6 +85,7 @@ fn _bixverse(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(io::store_feature_kind, m)?,
         wrap_pyfunction!(io::store_norm_kind, m)?,
         wrap_pyfunction!(io::store_metadata, m)?,
+        wrap_pyfunction!(count_file::write_count_file, m)?,
         wrap_pyfunction!(io::set_store_metadata, m)?,
         wrap_pyfunction!(io::verify_store, m)?,
         wrap_pyfunction!(io::check_store_pair, m)?,

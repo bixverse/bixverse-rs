@@ -2,139 +2,215 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 from collections.abc import Iterator
-from typing import Any
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from beartype import beartype
 
+from bixverse._core.repr import compact_repr
+
 from .. import _bixverse
-from .._validate import check_indices
 from ..loader import CellLoader
 
+logger = logging.getLogger(__name__)
+
+###########
+# Globals #
+###########
+
+#: Neighbouring cells shuffled as one block when training reads the store.
+SHUFFLE_BLOCK: int = 64
+#: Metadata key in an HVG file naming the cells and genes it holds.
+SELECTION_KEY: str = "scvi_selection"
+#: Cells compared with the store before an HVG file is used again.
+CHECK_CELLS: int = 256
+
+
+@dataclass(frozen=True, repr=False)
+class CellCounts:
+    """The cells a model reads, and where their counts come from.
+
+    Attributes:
+        reader: The store.
+        cells: Store cell indices.
+        genes: Store gene indices, in column order.
+        codes: Batch code per store cell, over the whole store.
+        cache: The counts in memory, or `None` to read the store.
+        block_shuffle: Shuffle a store read in blocks of neighbouring cells.
+    """
+
+    reader: _bixverse.CellReader
+    cells: np.ndarray
+    genes: np.ndarray
+    codes: np.ndarray
+    cache: _bixverse.CountCache | None = None
+    block_shuffle: bool = True
+
+    def __repr__(self) -> str:
+        return compact_repr(
+            "CellCounts",
+            n_cells=len(self.cells),
+            n_genes=len(self.genes),
+            in_memory=self.cache is not None,
+        )
+
 
 @beartype
-def encode_batches(
-    batch: Any, *, n_cells: int, categories: np.ndarray | None = None
-) -> tuple[np.ndarray, np.ndarray]:
-    """Turn per-cell batch labels into integer codes.
+def _refuse_empty(cells: np.ndarray) -> None:
+    """Stop on cells without counts: their library size would be `log(0)`.
 
     Args:
-        batch: Labels aligned with the cells, any 1-D array-like. `None` puts
-            every cell in one batch.
-        n_cells: Expected length.
-        categories: Known categories, e.g. from a fitted model. `None` takes
-            the sorted unique labels.
-
-    Returns:
-        `(codes, categories)`, codes as `int64` indexing into `categories`.
+        cells: Store indices of the empty cells.
 
     Raises:
-        ValueError: On a length mismatch or a label outside `categories`.
+        ValueError: If there are any.
     """
-    if batch is None:
-        labels = np.zeros(n_cells, dtype=np.int64)
-    else:
-        labels = np.asarray(batch)
-        if labels.ndim != 1 or labels.shape[0] != n_cells:
-            raise ValueError(
-                f"batch must be 1-D with one label per cell ({n_cells}), "
-                f"got shape {labels.shape}"
-            )
-    if categories is None:
-        categories = np.unique(labels)
-    codes = np.searchsorted(categories, labels)
-    codes = np.clip(codes, 0, len(categories) - 1)
-    if not np.array_equal(categories[codes], labels):
-        raise ValueError("batch holds labels the model was not trained on")
-    return codes.astype(np.int64), categories
+    if cells.size:
+        raise ValueError(
+            f"cell {int(cells[0])} has no counts over the selected genes "
+            f"({cells.size} such cell(s) found). Filter them out with "
+            "sc.set_cells_to_keep."
+        )
 
 
 @beartype
-def resolve_cells(reader: _bixverse.CellReader, cells: Any) -> np.ndarray:
-    """Validate cell indices, defaulting to every cell in the store.
-
-    Args:
-        reader: The store.
-        cells: Store cell indices, or `None` for all of them.
-
-    Returns:
-        A `uint32` index array.
-    """
-    if cells is None:
-        return np.arange(reader.total_cells, dtype=np.uint32)
-    return check_indices(cells, n_cells=reader.total_cells, name="cells")
-
-
-@beartype
-def resolve_genes(reader: _bixverse.CellReader, genes: Any) -> np.ndarray:
-    """Validate gene indices, defaulting to every gene in the store.
-
-    Args:
-        reader: The store.
-        genes: Store gene indices, or `None` for all of them.
-
-    Returns:
-        A `uint32` index array.
-    """
-    if genes is None:
-        return np.arange(reader.total_genes, dtype=np.uint32)
-    return check_indices(genes, n_cells=reader.total_genes, name="genes")
-
-
-@beartype
-def iterate_counts(
+def cell_counts(
     reader: _bixverse.CellReader,
     cells: np.ndarray,
     genes: np.ndarray,
-    codes: np.ndarray,
+    codes: np.ndarray | None = None,
     *,
-    batch_size: int,
-    shuffle: bool,
-    seed: int | None,
-) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """One pass over the cells as dense raw-count minibatches.
-
-    The Rust feeder subsets the genes and densifies, so each batch arrives as
-    a `(n, n_genes)` float32 array ready for a zero-copy tensor wrap.
+    memory_gb: float = 0.0,
+) -> CellCounts:
+    """Set up the counts of some cells, in memory when they fit.
 
     Args:
         reader: The store.
         cells: Store cell indices.
         genes: Store gene indices, in column order.
-        codes: Batch code per entry of `cells`.
+        codes: Batch code per entry of `cells`. `None` is one batch.
+        memory_gb: Memory the counts may take. 0 reads the store.
+
+    Returns:
+        The record `iterate_counts` takes.
+
+    Raises:
+        ValueError: If the counts are in memory and a cell has none.
+    """
+    lookup = np.zeros(reader.total_cells, dtype=np.int64)
+    if codes is not None:
+        lookup[cells] = codes
+    cache = None
+    if memory_gb > 0:
+        cache = _bixverse.CountCache.build(reader, cells, genes, int(memory_gb * 1e9))
+        if cache is None:
+            logger.info(
+                "The counts do not fit in %.1f GB: reading the store in shuffled "
+                "blocks of %d cells",
+                memory_gb,
+                SHUFFLE_BLOCK,
+            )
+        else:
+            _refuse_empty(cache.empty_cells)
+            logger.info("Holding the counts in memory: %.2f GB", cache.n_bytes / 1e9)
+    return CellCounts(reader, cells, genes, lookup, cache)
+
+
+@beartype
+def open_hvg_file(
+    reader: _bixverse.CellReader, cells: np.ndarray, genes: np.ndarray, path: Path
+) -> _bixverse.CellReader:
+    """Open a file with the counts of some genes only, writing it if missing.
+
+    Args:
+        reader: The store.
+        cells: Store cell indices, one per row of the file.
+        genes: Store gene indices, one per column of the file.
+        path: The file.
+
+    Returns:
+        A reader over the file.
+
+    Raises:
+        ValueError: If a cell has no counts over the genes, or the file holds
+            other cells, genes or counts.
+    """
+    cells, genes = (np.ascontiguousarray(x, dtype=np.uint32) for x in (cells, genes))
+    dims = f"{reader.total_cells},{reader.total_genes},{len(cells)};".encode()
+    selection = hashlib.sha256(dims + cells.tobytes() + genes.tobytes()).hexdigest()
+    if not path.exists():
+        partial = path.with_name(path.name + ".partial")
+        try:
+            _refuse_empty(
+                _bixverse.write_count_file(
+                    reader, cells, genes, partial, [(SELECTION_KEY, selection)]
+                )
+            )
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
+        logger.info("Wrote %s: %.2f GB", path, path.stat().st_size / 1e9)
+        return _bixverse.CellReader(str(path))
+
+    out = _bixverse.CellReader(str(path))
+    same = _bixverse.store_metadata(path).get(SELECTION_KEY) == selection
+    if same:
+        rows = np.linspace(0, len(cells) - 1, CHECK_CELLS, dtype=np.uint32)
+        rows = np.unique(rows)
+        stored = reader.read_csr(cells[rows], "raw", genes)
+        same = all(map(np.array_equal, out.read_csr(rows, "raw"), stored))
+    if not same:
+        raise ValueError(
+            f"{path} was written for other cells, genes or counts. Delete it or "
+            "pass another hvg_file."
+        )
+    logger.info("Reading the counts from %s", path)
+    return out
+
+
+@beartype
+def iterate_counts(
+    data: CellCounts, *, batch_size: int, shuffle: bool, seed: int | None = None
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """One pass over the cells as dense raw-count minibatches.
+
+    The Rust feeder subsets the genes and densifies, so each batch arrives as
+    a `(n, n_genes)` float32 array ready for a zero-copy tensor wrap. Shuffled
+    counts come in a fully random order, or in random blocks where
+    `data.block_shuffle` holds and they are not in memory.
+
+    Args:
+        data: The cells.
         batch_size: Cells per minibatch.
         shuffle: Shuffle the cell order.
         seed: Shuffle seed.
 
     Yields:
-        `(x, batch_codes, cell_ids)`: counts, the `int64` batch code of each
-        row and its store cell index.
+        `(x, batch_codes)`: counts and the `int64` batch code of each row.
 
     Raises:
-        ValueError: If a cell has no counts over `genes`, which would make the
-            observed library size `log(0)`.
+        ValueError: If a cell has no counts over the genes.
     """
-    lookup = np.full(reader.total_cells, -1, dtype=np.int64)
-    lookup[cells] = codes
+    blocks = shuffle and data.cache is None and data.block_shuffle
     loader = CellLoader(
-        reader,
-        cells,
+        data.reader,
+        # a block is only local on disk if its cells are neighbours there
+        np.sort(data.cells) if blocks else data.cells,
         batch_size=batch_size,
         shuffle=shuffle,
         seed=seed,
         layer="raw",
         sparse=False,
-        genes=genes,
+        genes=data.genes,
+        shuffle_block=SHUFFLE_BLOCK if blocks else None,
+        cache=data.cache,
     )
     for batch in loader:
-        x = batch.raw
-        if x is None:  # pragma: no cover - layer="raw" always fills it
-            raise ValueError("loader returned no raw layer")
-        empty = np.flatnonzero(x.sum(axis=1) == 0)
-        if empty.size:
-            raise ValueError(
-                f"cell {int(batch.cell_ids[empty[0]])} has no counts over the "
-                "selected genes; filter it out before training"
-            )
-        yield x, lookup[batch.cell_ids], batch.cell_ids
+        x = batch.values()
+        if data.cache is None:
+            _refuse_empty(batch.cell_ids[~x.any(axis=1)])
+        yield x, data.codes[batch.cell_ids]

@@ -26,9 +26,8 @@ from beartype import beartype
 from mlx.utils import tree_flatten, tree_map
 from tqdm.auto import tqdm
 
-from .._bixverse import CellReader
 from .._validate import Verbose
-from ._data import iterate_counts
+from ._data import CellCounts, iterate_counts
 from ._params import (
     MIN_TRAIN_BATCH,
     ScviFit,
@@ -360,7 +359,7 @@ def torch_state_to_mlx(state: dict) -> list[tuple[str, mx.array]]:
     """Convert a torch `Vae` (or matching scvi-tools) `state_dict` for MLX.
 
     Args:
-        state: Torch tensors keyed as in `bixverse.nn._torch.Vae`.
+        state: CPU tensors or arrays keyed as in `bixverse.nn._torch.Vae`.
 
     Returns:
         `(path, array)` pairs for `mlx.nn.Module.load_weights`.
@@ -374,7 +373,7 @@ def torch_state_to_mlx(state: dict) -> list[tuple[str, mx.array]]:
             key,
         )
         new = new.replace("px_scale_decoder.0.", "px_scale_decoder.")
-        out.append((new, mx.array(value.detach().cpu().numpy())))
+        out.append((new, mx.array(np.asarray(value))))
     return out
 
 
@@ -385,47 +384,37 @@ def torch_state_to_mlx(state: dict) -> list[tuple[str, mx.array]]:
 
 @beartype
 def _batches(
-    reader: CellReader,
-    cells: np.ndarray,
-    genes: np.ndarray,
-    codes: np.ndarray,
+    data: CellCounts,
     *,
     batch_size: int,
     shuffle: bool,
-    seed: int | None,
-) -> Iterator[tuple[mx.array, mx.array, np.ndarray]]:
+    seed: int | None = None,
+) -> Iterator[tuple[mx.array, mx.array]]:
     """Minibatches as MLX arrays.
 
     Args:
-        reader: The store.
-        cells: Store cell indices.
-        genes: Store gene indices.
-        codes: Batch code per cell.
+        data: The cells.
         batch_size: Cells per batch.
         shuffle: Shuffle the order.
         seed: Shuffle seed.
 
     Yields:
-        `(x, batch, cell_ids)`.
+        `(x, batch)`.
     """
-    for x, b, ids in iterate_counts(
-        reader, cells, genes, codes, batch_size=batch_size, shuffle=shuffle, seed=seed
-    ):
-        yield mx.array(x), mx.array(b.astype(np.int32)), ids
+    for x, b in iterate_counts(data, batch_size=batch_size, shuffle=shuffle, seed=seed):
+        yield mx.array(x), mx.array(b.astype(np.int32))
 
 
 @beartype
 def train(
-    reader: CellReader,
-    cells: np.ndarray,
-    genes: np.ndarray,
-    codes: np.ndarray,
-    categories: np.ndarray,
+    data: CellCounts,
+    n_batch: int,
     *,
     params: ScviParams,
+    device: str,
     seed: int,
     verbose: Verbose,
-) -> ScviFit:
+) -> tuple[Vae, str, ScviHistory]:
     """Fit scVI on MLX with the same Adam loop as the torch backend.
 
     MLX's `Adam` has no weight decay, so the coupled L2 term torch's `Adam`
@@ -433,12 +422,10 @@ def train(
     switched on to match torch.
 
     Args:
-        reader: The store.
-        cells: Store cell indices to train on.
-        genes: Store gene indices.
-        codes: Batch code per cell.
-        categories: Batch labels.
+        data: The cells to train on.
+        n_batch: Batches.
         params: Hyperparameters.
+        device: Ignored; MLX runs on the GPU.
         seed: Seeds the initialisation, the sampling and the shuffle.
         verbose: `0` (`False`) silent, `1` (`True`) a progress bar over the epochs,
             `2` also logs the loss per epoch.
@@ -447,7 +434,7 @@ def train(
         The fitted model, in eval mode.
     """
     mx.random.seed(seed)
-    model = Vae(len(genes), len(categories), params)
+    model = Vae(len(data.genes), n_batch, params)
     mx.eval(model.parameters())
     optimiser = optim.Adam(
         learning_rate=params.lr, eps=params.eps, bias_correction=True
@@ -477,7 +464,7 @@ def train(
         optimiser.update(model, grads)
         return loss, terms
 
-    n_epochs = resolve_max_epochs(params, len(cells))
+    n_epochs = resolve_max_epochs(params, len(data.cells))
     history = ScviHistory()
 
     model.train()
@@ -487,11 +474,8 @@ def train(
         kl_w_arr = mx.array(kl_w)
         totals = mx.zeros(3)
         n_seen = 0
-        for x, b, _ in _batches(
-            reader,
-            cells,
-            genes,
-            codes,
+        for x, b in _batches(
+            data,
             batch_size=params.batch_size,
             shuffle=True,
             seed=seed + epoch,
@@ -513,61 +497,103 @@ def train(
             logger.info("epoch %d/%d: loss %.2f", epoch + 1, n_epochs, loss)
 
     model.eval()
-    return ScviFit(
-        model=model,
-        backend="mlx",
-        params=params,
-        genes=genes,
-        batch_categories=categories,
-        device="gpu",
-        history=history,
-    )
+    return model, "gpu", history
 
 
 @beartype
-def evaluate(
-    fit: ScviFit,
-    reader: CellReader,
-    cells: np.ndarray,
-    codes: np.ndarray,
-    *,
-    seed: int,
-) -> dict[str, np.ndarray]:
-    """Run the trained model forward, in cell order; see the torch `evaluate`.
+def evaluate(fit: ScviFit, data: CellCounts, *, seed: int) -> dict[str, np.ndarray]:
+    """Score cells with the trained model; see the torch `evaluate`.
 
     Args:
         fit: An MLX `ScviFit`.
-        reader: The store.
-        cells: Store cell indices.
-        codes: Batch code per cell.
+        data: The cells.
         seed: Seeds the draw of z.
 
     Returns:
-        `latent`, and per-cell `reconstruction` and `kl`.
+        Per-cell `reconstruction` and `kl`.
     """
     mx.random.seed(seed)
-    model = fit.model
-    model.eval()
-    latent, recon, kl = [], [], []
-    for x, b, _ in _batches(
-        reader,
-        cells,
-        fit.genes,
-        codes,
-        batch_size=EVAL_BATCH_SIZE,
-        shuffle=False,
-        seed=None,
-    ):
-        out = model(x, b, 1.0)
-        mx.eval(out)
-        latent.append(np.array(out["qz_m"]))
+    recon, kl = [], []
+    for x, b in _batches(data, batch_size=EVAL_BATCH_SIZE, shuffle=False):
+        out = fit.model(x, b, 1.0)
+        mx.eval(out["reconstruction"], out["kl"])
         recon.append(np.array(out["reconstruction"]))
         kl.append(np.array(out["kl"]))
-    return {
-        "latent": np.concatenate(latent),
-        "reconstruction": np.concatenate(recon),
-        "kl": np.concatenate(kl),
-    }
+    return {"reconstruction": np.concatenate(recon), "kl": np.concatenate(kl)}
+
+
+@beartype
+def embed(fit: ScviFit, data: CellCounts) -> np.ndarray:
+    """Posterior means of z, in cell order. Runs the encoder only.
+
+    Args:
+        fit: An MLX `ScviFit`.
+        data: The cells.
+
+    Returns:
+        `(n, n_latent)`.
+    """
+    return np.concatenate(
+        [
+            np.array(fit.model.z_encoder(mx.log1p(x))[0])
+            for x, _ in _batches(data, batch_size=EVAL_BATCH_SIZE, shuffle=False)
+        ]
+    )
+
+
+###############
+# Persistence #
+###############
+
+#: MLX parameter path fragment -> torch `state_dict` key fragment.
+_MLX_BLOCK = re.compile(r"\.layers\.(\d+)\.(linear|bn)\.")
+
+
+@beartype
+def to_state(model: Vae) -> dict[str, np.ndarray]:
+    """The weights under the torch names, undoing `torch_state_to_mlx`.
+
+    Args:
+        model: The model.
+
+    Returns:
+        One array per weight and BatchNorm statistic.
+    """
+    out = {}
+    for path, value in tree_flatten(model.parameters()):
+        key = _MLX_BLOCK.sub(
+            lambda m: f".fc_layers.Layer {m[1]}.{0 if m[2] == 'linear' else 1}.", path
+        )
+        key = key.replace("px_scale_decoder.", "px_scale_decoder.0.")
+        out[key] = np.array(value)
+    return out
+
+
+@beartype
+def from_state(
+    state: dict[str, np.ndarray],
+    n_input: int,
+    n_batch: int,
+    params: ScviParams,
+    device: str,
+) -> tuple[Vae, str]:
+    """Rebuild a model from `to_state` output of any backend.
+
+    Args:
+        state: The weights.
+        n_input: Genes.
+        n_batch: Batches.
+        params: Hyperparameters.
+        device: Ignored; MLX runs on the GPU.
+
+    Returns:
+        The model in eval mode, and its device.
+    """
+    model = Vae(n_input, n_batch, params)
+    model.load_weights(torch_state_to_mlx(state), strict=True)
+    mx.eval(model.parameters())
+    model.eval()
+    return model, "gpu"
 
 
 @beartype

@@ -25,9 +25,8 @@ from torch import nn
 from torch.nn import functional as F  # noqa: N812 - torch convention
 from tqdm.auto import tqdm
 
-from .._bixverse import CellReader
 from .._validate import Verbose
-from ._data import iterate_counts
+from ._data import CellCounts, iterate_counts
 from ._params import (
     MIN_TRAIN_BATCH,
     ScviFit,
@@ -368,62 +367,47 @@ def resolve_device(device: str) -> torch.device:
 
 @beartype
 def _batches(
-    reader: CellReader,
-    cells: np.ndarray,
-    genes: np.ndarray,
-    codes: np.ndarray,
+    data: CellCounts,
     device: torch.device,
     *,
     batch_size: int,
     shuffle: bool,
-    seed: int | None,
-) -> Iterator[tuple[torch.Tensor, torch.Tensor, np.ndarray]]:
+    seed: int | None = None,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Minibatches moved onto the device.
 
     Args:
-        reader: The store.
-        cells: Store cell indices.
-        genes: Store gene indices.
-        codes: Batch code per cell.
+        data: The cells.
         device: Target device.
         batch_size: Cells per batch.
         shuffle: Shuffle the order.
         seed: Shuffle seed.
 
     Yields:
-        `(x, batch, cell_ids)`.
+        `(x, batch)`.
     """
-    for x, b, ids in iterate_counts(
-        reader, cells, genes, codes, batch_size=batch_size, shuffle=shuffle, seed=seed
-    ):
+    for x, b in iterate_counts(data, batch_size=batch_size, shuffle=shuffle, seed=seed):
         yield (
             torch.from_numpy(x).to(device, non_blocking=True),
             torch.from_numpy(b).to(device, non_blocking=True),
-            ids,
         )
 
 
 @beartype
 def train(
-    reader: CellReader,
-    cells: np.ndarray,
-    genes: np.ndarray,
-    codes: np.ndarray,
-    categories: np.ndarray,
+    data: CellCounts,
+    n_batch: int,
     *,
     params: ScviParams,
     device: str,
     seed: int,
     verbose: Verbose,
-) -> ScviFit:
+) -> tuple[Vae, str, ScviHistory]:
     """Fit scVI with a plain Adam loop.
 
     Args:
-        reader: The store.
-        cells: Store cell indices to train on.
-        genes: Store gene indices.
-        codes: Batch code per cell.
-        categories: Batch labels.
+        data: The cells to train on.
+        n_batch: Batches.
         params: Hyperparameters.
         device: Device string, see `resolve_device`.
         seed: Seeds the initialisation, the sampling and the shuffle.
@@ -435,14 +419,14 @@ def train(
     """
     dev = resolve_device(device)
     torch.manual_seed(seed)
-    model = Vae(len(genes), len(categories), params).to(dev)
+    model = Vae(len(data.genes), n_batch, params).to(dev)
     optimiser = torch.optim.Adam(
         model.parameters(),
         lr=params.lr,
         eps=params.eps,
         weight_decay=params.weight_decay,
     )
-    n_epochs = resolve_max_epochs(params, len(cells))
+    n_epochs = resolve_max_epochs(params, len(data.cells))
     history = ScviHistory()
 
     model.train()
@@ -451,11 +435,8 @@ def train(
         kl_w = kl_weight(epoch, params.n_epochs_kl_warmup)
         totals = torch.zeros(3, device=dev)
         n_seen = 0
-        for x, b, _ in _batches(
-            reader,
-            cells,
-            genes,
-            codes,
+        for x, b in _batches(
+            data,
             dev,
             batch_size=params.batch_size,
             shuffle=True,
@@ -486,63 +467,102 @@ def train(
         if verbose > 1:
             logger.info("epoch %d/%d: loss %.2f", epoch + 1, n_epochs, loss)
 
-    model.eval()
-    return ScviFit(
-        model=model,
-        backend="torch",
-        params=params,
-        genes=genes,
-        batch_categories=categories,
-        device=str(dev),
-        history=history,
-    )
+    return model.eval(), str(dev), history
 
 
 @beartype
-def evaluate(
-    fit: ScviFit,
-    reader: CellReader,
-    cells: np.ndarray,
-    codes: np.ndarray,
-    *,
-    seed: int,
-) -> dict[str, np.ndarray]:
-    """Run the trained model forward, in cell order.
+def evaluate(fit: ScviFit, data: CellCounts, *, seed: int) -> dict[str, np.ndarray]:
+    """Score cells with the trained model, in cell order.
 
     Args:
         fit: A torch `ScviFit`.
-        reader: The store.
-        cells: Store cell indices.
-        codes: Batch code per cell.
+        data: The cells.
         seed: Seeds the draw of z.
 
     Returns:
-        `latent` (`(n, n_latent)`, the posterior mean), and per-cell
-        `reconstruction` (on one draw of z, as scvi-tools' `get_elbo`) and
-        `kl` at KL weight 1.
+        Per-cell `reconstruction` (on one draw of z, as scvi-tools' `get_elbo`)
+        and `kl`, at KL weight 1.
     """
     torch.manual_seed(seed)
-    model = fit.model
-    model.eval()
-    dev = torch.device(fit.device)
-    latent, recon, kl = [], [], []
+    recon, kl = [], []
     with torch.inference_mode():
-        for x, b, _ in _batches(
-            reader,
-            cells,
-            fit.genes,
-            codes,
-            dev,
-            batch_size=EVAL_BATCH_SIZE,
-            shuffle=False,
-            seed=None,
+        for x, b in _batches(
+            data, torch.device(fit.device), batch_size=EVAL_BATCH_SIZE, shuffle=False
         ):
-            out = model(x, b, 1.0)
-            latent.append(out["qz_m"].cpu().numpy())
+            out = fit.model(x, b, 1.0)
             recon.append(out["reconstruction"].cpu().numpy())
             kl.append(out["kl"].cpu().numpy())
+    return {"reconstruction": np.concatenate(recon), "kl": np.concatenate(kl)}
+
+
+@beartype
+def embed(fit: ScviFit, data: CellCounts) -> np.ndarray:
+    """Posterior means of z, in cell order. Runs the encoder only.
+
+    Args:
+        fit: A torch `ScviFit`.
+        data: The cells.
+
+    Returns:
+        `(n, n_latent)`.
+    """
+    latent = []
+    with torch.inference_mode():
+        for x, _ in _batches(
+            data, torch.device(fit.device), batch_size=EVAL_BATCH_SIZE, shuffle=False
+        ):
+            latent.append(fit.model.z_encoder(torch.log1p(x))[0].cpu().numpy())
+    return np.concatenate(latent)
+
+
+###############
+# Persistence #
+###############
+
+
+@beartype
+def to_state(model: Vae) -> dict[str, np.ndarray]:
+    """The weights under this module's `state_dict` names.
+
+    Args:
+        model: The model.
+
+    Returns:
+        One array per weight and BatchNorm statistic.
+    """
     return {
-        "latent": np.concatenate(latent),
-        "reconstruction": np.concatenate(recon),
-        "kl": np.concatenate(kl),
+        k: v.cpu().numpy()
+        for k, v in model.state_dict().items()
+        if not k.endswith("num_batches_tracked")
     }
+
+
+@beartype
+def from_state(
+    state: dict[str, np.ndarray],
+    n_input: int,
+    n_batch: int,
+    params: ScviParams,
+    device: str,
+) -> tuple[Vae, str]:
+    """Rebuild a model from `to_state` output of any backend.
+
+    Args:
+        state: The weights.
+        n_input: Genes.
+        n_batch: Batches.
+        params: Hyperparameters.
+        device: Device string, see `resolve_device`.
+
+    Returns:
+        The model in eval mode, and its device.
+    """
+    dev = resolve_device(device)
+    model = Vae(n_input, n_batch, params)
+    # momentum is fixed, so BatchNorm never reads the batch counter left out
+    counters = {
+        k: v for k, v in model.state_dict().items() if k.endswith("num_batches_tracked")
+    }
+    weights = {k: torch.from_numpy(v.copy()) for k, v in state.items()}
+    model.load_state_dict(weights | counters, strict=True)
+    return model.to(dev).eval(), str(dev)

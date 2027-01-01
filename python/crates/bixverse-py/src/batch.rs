@@ -1,8 +1,7 @@
 //! Batch materialisation for the single-cell data loader.
 //!
-//! Takes decompressed [`CsrCellChunk`]s coming out of the reader and packs
-//! them into numpy-friendly buffers: either the three component vectors of a
-//! CSR matrix (`data`, `indices`, `indptr`), or a dense row-major
+//! Takes the CSR batch the crate's fused reader builds and hands it on either
+//! as it is (`data`, `indices`, `indptr`), or scattered into a dense row-major
 //! `(n_rows, n_genes)` buffer.
 //!
 //! Sparse is the default and the cheap path. Dense costs a zero-fill and a
@@ -10,14 +9,14 @@
 //! batch actually holds, which at typical droplet sparsity is roughly twenty
 //! times the memory traffic for the same information.
 //!
-//! The work is sequential on purpose. The reader already parallelises
-//! decompression across rayon workers; wrapping this pass in another rayon
-//! call would oversubscribe the pool with no throughput win.
+//! One read covers several batches, see [`cut_batches`]: a minibatch alone is too
+//! little work to spread over the cores.
 
 use bixverse_sc_data::store::{
-    chunk::{CsrCellChunk, DataLayerReturn, INDEX_DROPPED, gene_subset_map},
+    chunk::{DataLayerReturn, gene_subset_map},
     reader::CsrBatch,
 };
+use rayon::prelude::*;
 
 //////////////////
 // Layer select //
@@ -53,24 +52,6 @@ impl Layer {
                 "unknown layer '{other}': expected one of 'raw', 'norm', 'both'"
             )),
         }
-    }
-
-    /// Whether the raw layer is requested.
-    ///
-    /// ### Returns
-    ///
-    /// `true` for [`Layer::Raw`] and [`Layer::Both`].
-    fn wants_raw(self) -> bool {
-        matches!(self, Layer::Raw | Layer::Both)
-    }
-
-    /// Whether the normalised layer is requested.
-    ///
-    /// ### Returns
-    ///
-    /// `true` for [`Layer::Norm`] and [`Layer::Both`].
-    fn wants_norm(self) -> bool {
-        matches!(self, Layer::Norm | Layer::Both)
     }
 
     /// The crate's equivalent layer selector.
@@ -115,19 +96,11 @@ pub struct PreparedBatch {
     pub n_cols: usize,
 }
 
-///////////////
-// GeneRemap //
-///////////////
+/////////////////
+// Gene subset //
+/////////////////
 
-/// Store gene index to output column, for loading a gene subset.
-pub struct GeneRemap {
-    /// One entry per store gene: its output column, or [`INDEX_DROPPED`].
-    pub map: Vec<u32>,
-    /// The kept store genes, in output column order.
-    pub genes: Vec<usize>,
-}
-
-/// Build the remap for a gene subset.
+/// Check a gene subset.
 ///
 /// ### Params
 ///
@@ -136,12 +109,12 @@ pub struct GeneRemap {
 ///
 /// ### Returns
 ///
-/// The [`GeneRemap`], or an `Err` naming the first out-of-range or repeated
+/// The genes as `usize`, or an `Err` naming the first out-of-range or repeated
 /// gene index.
-pub fn gene_remap(genes: &[u32], n_genes: usize) -> Result<GeneRemap, String> {
+pub fn gene_subset(genes: &[u32], n_genes: usize) -> Result<Vec<usize>, String> {
     let genes: Vec<usize> = genes.iter().map(|&g| g as usize).collect();
-    let map = gene_subset_map(&genes, n_genes).map_err(|e| e.to_string())?;
-    Ok(GeneRemap { map, genes })
+    gene_subset_map(&genes, n_genes).map_err(|e| e.to_string())?;
+    Ok(genes)
 }
 
 //////////////////
@@ -172,69 +145,80 @@ pub fn adopt_csr(batch: CsrBatch) -> PreparedBatch {
     }
 }
 
-/// Scatter the chunks into a zero-filled dense row-major buffer.
+/// Cut the cells of one read into batches, in parallel over the batches.
 ///
 /// ### Params
 ///
-/// * `chunks` - Cell chunks in row order.
-/// * `n_genes` - Total genes in the store.
-/// * `remap` - Optional gene subset, as built by [`gene_remap`]. `None` keeps
-///   every gene in store order.
-/// * `layer` - Which data layer(s) to emit.
+/// * `read` - Consecutive batches, read in one go.
+/// * `cells` - Store index of each row of `read`.
+/// * `batch_size` - Rows per batch. The last one takes what is left.
+/// * `sparse` - CSR batches when `true`, dense row-major ones when `false`.
 ///
 /// ### Returns
 ///
-/// A [`PreparedBatch`] with `indices` and `indptr` left `None`. The column
-/// stride is the number of kept genes.
-pub fn prepare_dense(
-    chunks: &[CsrCellChunk],
-    n_genes: usize,
-    remap: Option<&GeneRemap>,
-    layer: Layer,
-) -> PreparedBatch {
-    let n_rows = chunks.len();
-    let n_cols = remap.map_or(n_genes, |r| r.genes.len());
-    let total = n_rows.saturating_mul(n_cols);
-    // Identity map when no subset was asked for, so the scatter has one shape.
-    let identity: Vec<u32>;
-    let map: &[u32] = match remap {
-        Some(r) => &r.map,
-        None => {
-            identity = (0..n_genes as u32).collect();
-            &identity
-        }
-    };
-
-    let mut raw = layer.wants_raw().then(|| vec![0f32; total]);
-    let mut norm = layer.wants_norm().then(|| vec![0f32; total]);
-
-    for (row, chunk) in chunks.iter().enumerate() {
-        let row_start = row * n_cols;
-        if let Some(buf) = raw.as_mut() {
-            for (value, &col) in chunk.data_raw.iter().zip(chunk.indices.iter()) {
-                let out = map[col as usize];
-                if out != INDEX_DROPPED {
-                    buf[row_start + out as usize] = value as f32;
-                }
+/// The batches, in row order.
+pub fn cut_batches(
+    read: CsrBatch,
+    cells: &[usize],
+    batch_size: usize,
+    sparse: bool,
+) -> Vec<PreparedBatch> {
+    let ids = |cells: &[usize]| cells.iter().map(|&i| i as u32).collect();
+    if sparse && cells.len() <= batch_size {
+        return vec![PreparedBatch {
+            cell_ids: ids(cells),
+            ..adopt_csr(read)
+        }];
+    }
+    let n_cols = read.shape.1;
+    cells
+        .par_chunks(batch_size)
+        .enumerate()
+        .map(|(k, cells)| {
+            let first = k * batch_size;
+            let indptr = &read.indptr[first..=first + cells.len()];
+            let span = indptr[0] as usize..indptr[cells.len()] as usize;
+            let layer = |values: &Option<Vec<f32>>| {
+                values.as_ref().map(|values| {
+                    if sparse {
+                        values[span.clone()].to_vec()
+                    } else {
+                        scatter(indptr, &read.indices, values, n_cols)
+                    }
+                })
+            };
+            PreparedBatch {
+                cell_ids: ids(cells),
+                raw: layer(&read.data_raw),
+                norm: layer(&read.data_norm),
+                indices: sparse.then(|| read.indices[span.clone()].to_vec()),
+                indptr: sparse.then(|| indptr.iter().map(|&p| p - indptr[0]).collect()),
+                n_rows: cells.len(),
+                n_cols,
             }
-        }
-        if let Some(buf) = norm.as_mut() {
-            for (value, &col) in chunk.data_norm.iter().zip(chunk.indices.iter()) {
-                let out = map[col as usize];
-                if out != INDEX_DROPPED {
-                    buf[row_start + out as usize] = *value;
-                }
-            }
+        })
+        .collect()
+}
+
+/// Scatter CSR rows into a zero-filled dense row-major buffer.
+///
+/// ### Params
+///
+/// * `indptr` - Row pointers of the rows, into `indices` and `values`.
+/// * `indices` - Column indices.
+/// * `values` - Values, one per column index.
+/// * `n_cols` - Columns of the dense buffer.
+///
+/// ### Returns
+///
+/// The buffer, `n_cols` values per row.
+fn scatter(indptr: &[u64], indices: &[u32], values: &[f32], n_cols: usize) -> Vec<f32> {
+    let mut out = vec![0f32; (indptr.len() - 1) * n_cols];
+    for (row, out) in indptr.windows(2).zip(out.chunks_exact_mut(n_cols.max(1))) {
+        let span = row[0] as usize..row[1] as usize;
+        for (&col, &value) in indices[span.clone()].iter().zip(&values[span]) {
+            out[col as usize] = value;
         }
     }
-
-    PreparedBatch {
-        cell_ids: Vec::new(),
-        raw,
-        norm,
-        indices: None,
-        indptr: None,
-        n_rows,
-        n_cols,
-    }
+    out
 }

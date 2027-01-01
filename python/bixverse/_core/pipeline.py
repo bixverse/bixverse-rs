@@ -24,6 +24,7 @@ import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -47,9 +48,11 @@ from bixverse._core.metacells_generate import (
 from bixverse._core.multimodal import CacheModality, Modality
 from bixverse._core.pp import calculate_pca, find_hvg
 from bixverse._core.repr import compact_repr
-from bixverse._core.single_cells import SingleCells
+from bixverse._core.single_cells import Selection, SingleCells
 from bixverse._core.subset import SingleCellsSubset
 from bixverse._validate import Verbose
+from bixverse.nn._api import scvi
+from bixverse.nn._params import Backend, ScviParams
 from bixverse.params import (
     BbknnParams,
     FastmnnParams,
@@ -732,6 +735,56 @@ def step_fast_mnn(
             "batch_hvg_genes": batch_hvg_genes,
             "fastmnn_params": fastmnn_params,
             "use_precomputed_pca": use_precomputed_pca,
+            "seed": seed,
+            "verbose": verbose,
+        },
+    )
+
+
+@beartype
+def step_scvi(
+    batch_column: str | None = None,
+    *,
+    genes: Selection | None = None,
+    train_cells: Selection | None = None,
+    scvi_params: ScviParams | None = None,
+    backend: Backend = "torch",
+    device: str = "auto",
+    memory_gb: float | int = 8.0,
+    hvg_file: Path | str | None = None,
+    key_added: str = "scvi",
+    seed: int = 42,
+    verbose: Verbose = True,
+) -> Step:
+    """Pipeline step for `bixverse.nn.scvi`. The fitted model is not kept.
+
+    Args:
+        batch_column: obs column with the batch, forwarded.
+        genes: Gene indices or ids to model, forwarded.
+        train_cells: Cells to train on, forwarded.
+        scvi_params: The hyperparameters, forwarded.
+        backend: `"torch"`, `"mlx"` or `"jax"`, forwarded.
+        device: The device, forwarded.
+        memory_gb: Memory the training counts may take, forwarded.
+        hvg_file: File for the counts of the modelled genes, forwarded.
+        key_added: The embedding name to write, forwarded.
+        seed: Seed, forwarded.
+        verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
+            method has it, forwarded.
+    """
+    return Step(
+        "scvi",
+        scvi,
+        {
+            "batch_column": batch_column,
+            "genes": genes,
+            "train_cells": train_cells,
+            "scvi_params": scvi_params,
+            "backend": backend,
+            "device": device,
+            "memory_gb": memory_gb,
+            "hvg_file": hvg_file,
+            "key_added": key_added,
             "seed": seed,
             "verbose": verbose,
         },

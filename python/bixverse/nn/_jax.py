@@ -29,9 +29,8 @@ from tqdm.auto import tqdm
 
 from bixverse._core.repr import compact_repr
 
-from .._bixverse import CellReader
 from .._validate import Verbose
-from ._data import iterate_counts
+from ._data import CellCounts, iterate_counts
 from ._params import (
     MIN_TRAIN_BATCH,
     ScviFit,
@@ -392,7 +391,7 @@ def torch_state_to_jax(state: dict, n_batch: int) -> Vae:
     """Convert a torch `Vae` (or matching scvi-tools) `state_dict` for JAX.
 
     Args:
-        state: Torch tensors keyed as in `bixverse.nn._torch.Vae`.
+        state: CPU tensors or arrays keyed as in `bixverse.nn._torch.Vae`.
         n_batch: Batches the model was built with.
 
     Returns:
@@ -400,7 +399,7 @@ def torch_state_to_jax(state: dict, n_batch: int) -> Vae:
     """
     # `jnp.array` copies: some jax versions alias a numpy buffer on CPU, which
     # would tie the result to the torch module's in-place BatchNorm updates.
-    arr = {k: jnp.array(v.detach().cpu().numpy()) for k, v in state.items()}
+    arr = {k: jnp.array(np.asarray(v)) for k, v in state.items()}
 
     def linear(prefix: str) -> dict:
         """A torch `nn.Linear`, transposed to `(d_in, d_out)`."""
@@ -488,54 +487,39 @@ def resolve_device(device: str) -> jax.Device:
 
 @beartype
 def _batches(
-    reader: CellReader,
-    cells: np.ndarray,
-    genes: np.ndarray,
-    codes: np.ndarray,
+    data: CellCounts,
     device: jax.Device,
     *,
     batch_size: int,
     shuffle: bool,
-    seed: int | None,
-) -> Iterator[tuple[jax.Array, jax.Array, np.ndarray]]:
+    seed: int | None = None,
+) -> Iterator[tuple[jax.Array, jax.Array]]:
     """Minibatches placed on the device.
 
     Args:
-        reader: The store.
-        cells: Store cell indices.
-        genes: Store gene indices.
-        codes: Batch code per cell.
+        data: The cells.
         device: Target device.
         batch_size: Cells per batch.
         shuffle: Shuffle the order.
         seed: Shuffle seed.
 
     Yields:
-        `(x, batch, cell_ids)`.
+        `(x, batch)`.
     """
-    for x, b, ids in iterate_counts(
-        reader, cells, genes, codes, batch_size=batch_size, shuffle=shuffle, seed=seed
-    ):
-        yield (
-            jax.device_put(x, device),
-            jax.device_put(b.astype(np.int32), device),
-            ids,
-        )
+    for x, b in iterate_counts(data, batch_size=batch_size, shuffle=shuffle, seed=seed):
+        yield jax.device_put(x, device), jax.device_put(b.astype(np.int32), device)
 
 
 @beartype
 def train(
-    reader: CellReader,
-    cells: np.ndarray,
-    genes: np.ndarray,
-    codes: np.ndarray,
-    categories: np.ndarray,
+    data: CellCounts,
+    n_batch: int,
     *,
     params: ScviParams,
     device: str,
     seed: int,
     verbose: Verbose,
-) -> ScviFit:
+) -> tuple[Vae, str, ScviHistory]:
     """Fit scVI on JAX with the same Adam loop as the torch backend.
 
     Coupled L2 as torch's `Adam(weight_decay=...)`: the decay goes onto the
@@ -543,11 +527,8 @@ def train(
     The final short batch has its own shape, so the step compiles twice.
 
     Args:
-        reader: The store.
-        cells: Store cell indices to train on.
-        genes: Store gene indices.
-        codes: Batch code per cell.
-        categories: Batch labels.
+        data: The cells to train on.
+        n_batch: Batches.
         params: Hyperparameters.
         device: Device string, see `resolve_device`.
         seed: Seeds the initialisation, the sampling and the shuffle.
@@ -559,7 +540,7 @@ def train(
     """
     dev = resolve_device(device)
     k_init, key = jax.random.split(jax.random.key(seed))
-    model = init_vae(k_init, len(genes), len(categories), params)
+    model = init_vae(k_init, len(data.genes), n_batch, params)
     tx = optax.chain(
         optax.add_decayed_weights(params.weight_decay),
         optax.adam(params.lr, eps=params.eps),
@@ -602,7 +583,7 @@ def train(
         new_weights = cast(dict, optax.apply_updates(weights, updates))
         return new_weights, new_state, opt_state, key, terms
 
-    n_epochs = resolve_max_epochs(params, len(cells))
+    n_epochs = resolve_max_epochs(params, len(data.cells))
     history = ScviHistory()
     bar = tqdm(range(n_epochs), desc="Training scVI", disable=not verbose)
     for epoch in bar:
@@ -610,11 +591,8 @@ def train(
         kl_w_arr = jax.device_put(jnp.float32(kl_w), dev)
         totals = jax.device_put(jnp.zeros(3), dev)
         n_seen = 0
-        for x, b, _ in _batches(
-            reader,
-            cells,
-            genes,
-            codes,
+        for x, b in _batches(
+            data,
             dev,
             batch_size=params.batch_size,
             shuffle=True,
@@ -638,37 +616,21 @@ def train(
         if verbose > 1:
             logger.info("epoch %d/%d: loss %.2f", epoch + 1, n_epochs, loss)
 
-    return ScviFit(
-        model=Vae(params=weights, state=bn_state, n_batch=model.n_batch),
-        backend="jax",
-        params=params,
-        genes=genes,
-        batch_categories=categories,
-        device=dev.platform,
-        history=history,
-    )
+    model = Vae(params=weights, state=bn_state, n_batch=n_batch)
+    return model, dev.platform, history
 
 
 @beartype
-def evaluate(
-    fit: ScviFit,
-    reader: CellReader,
-    cells: np.ndarray,
-    codes: np.ndarray,
-    *,
-    seed: int,
-) -> dict[str, np.ndarray]:
-    """Run the trained model forward, in cell order; see the torch `evaluate`.
+def evaluate(fit: ScviFit, data: CellCounts, *, seed: int) -> dict[str, np.ndarray]:
+    """Score cells with the trained model; see the torch `evaluate`.
 
     Args:
         fit: A JAX `ScviFit`.
-        reader: The store.
-        cells: Store cell indices.
-        codes: Batch code per cell.
+        data: The cells.
         seed: Seeds the draw of z.
 
     Returns:
-        `latent`, and per-cell `reconstruction` and `kl`.
+        Per-cell `reconstruction` and `kl`.
     """
     dev = resolve_device(fit.device)
     model = fit.model
@@ -682,24 +644,115 @@ def evaluate(
     )
     weights, bn_state = jax.device_put((model.params, model.state), dev)
     key = jax.random.key(seed)
-    latent, recon, kl = [], [], []
-    for x, b, _ in _batches(
-        reader,
-        cells,
-        fit.genes,
-        codes,
-        dev,
-        batch_size=EVAL_BATCH_SIZE,
-        shuffle=False,
-        seed=None,
-    ):
+    recon, kl = [], []
+    for x, b in _batches(data, dev, batch_size=EVAL_BATCH_SIZE, shuffle=False):
         key, sub = jax.random.split(key)
         out, _ = fwd(weights, bn_state, x, b, 1.0, sub)
-        latent.append(np.asarray(out["qz_m"]))
         recon.append(np.asarray(out["reconstruction"]))
         kl.append(np.asarray(out["kl"]))
-    return {
-        "latent": np.concatenate(latent),
-        "reconstruction": np.concatenate(recon),
-        "kl": np.concatenate(kl),
+    return {"reconstruction": np.concatenate(recon), "kl": np.concatenate(kl)}
+
+
+@beartype
+def embed(fit: ScviFit, data: CellCounts) -> np.ndarray:
+    """Posterior means of z, in cell order. Runs the encoder only.
+
+    Args:
+        fit: A JAX `ScviFit`.
+        data: The cells.
+
+    Returns:
+        `(n, n_latent)`.
+    """
+    dev = resolve_device(fit.device)
+    enc, stats = jax.device_put(
+        (fit.model.params["z_encoder"], fit.model.state["z_encoder"]), dev
+    )
+
+    @jax.jit
+    def encode(enc: dict, stats: list[dict], x: jax.Array) -> jax.Array:
+        """The encoder in eval mode, where the dropout key goes unused."""
+        q, _ = _stack(
+            enc["encoder"],
+            stats,
+            jnp.log1p(x),
+            None,
+            jax.random.key(0),
+            dropout=0.0,
+            train=False,
+        )
+        return _linear(enc["mean_encoder"], q)
+
+    return np.concatenate(
+        [
+            np.asarray(encode(enc, stats, x))
+            for x, _ in _batches(data, dev, batch_size=EVAL_BATCH_SIZE, shuffle=False)
+        ]
+    )
+
+
+###############
+# Persistence #
+###############
+
+
+@beartype
+def to_state(model: Vae) -> dict[str, np.ndarray]:
+    """The weights under the torch names, undoing `torch_state_to_jax`.
+
+    Args:
+        model: The model.
+
+    Returns:
+        One array per weight and BatchNorm statistic.
+    """
+    enc, dec = model.params["z_encoder"], model.params["decoder"]
+    out = {"px_r": np.asarray(model.params["px_r"])}
+    linears = {
+        "z_encoder.mean_encoder": enc["mean_encoder"],
+        "z_encoder.var_encoder": enc["var_encoder"],
+        "decoder.px_scale_decoder.0": dec["px_scale_decoder"],
     }
+    if "px_dropout_decoder" in dec:
+        linears["decoder.px_dropout_decoder"] = dec["px_dropout_decoder"]
+    for prefix, blocks, stats in (
+        ("z_encoder.encoder", enc["encoder"], model.state["z_encoder"]),
+        ("decoder.px_decoder", dec["px_decoder"], model.state["decoder"]),
+    ):
+        for i, (block, st) in enumerate(zip(blocks, stats, strict=True)):
+            base = f"{prefix}.fc_layers.Layer {i}"
+            linears[f"{base}.0"] = block["linear"]
+            out |= {
+                f"{base}.1.weight": np.asarray(block["bn"]["scale"]),
+                f"{base}.1.bias": np.asarray(block["bn"]["bias"]),
+                f"{base}.1.running_mean": np.asarray(st["mean"]),
+                f"{base}.1.running_var": np.asarray(st["var"]),
+            }
+    for prefix, p in linears.items():
+        out[f"{prefix}.weight"] = np.asarray(p["w"]).T
+        out[f"{prefix}.bias"] = np.asarray(p["b"])
+    return out
+
+
+@beartype
+def from_state(
+    state: dict[str, np.ndarray],
+    n_input: int,
+    n_batch: int,
+    params: ScviParams,
+    device: str,
+) -> tuple[Vae, str]:
+    """Rebuild a model from `to_state` output of any backend.
+
+    Args:
+        state: The weights, which fix the layer widths.
+        n_input: Unused.
+        n_batch: Batches.
+        params: Unused.
+        device: Device string, see `resolve_device`.
+
+    Returns:
+        The model, and its platform.
+    """
+    del n_input, params
+    return torch_state_to_jax(state, n_batch), resolve_device(device).platform

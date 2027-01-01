@@ -34,6 +34,7 @@ numpy.workspace = true
 pyo3.workspace = true
 pythonize.workspace = true
 rand.workspace = true
+rayon.workspace = true
 bixverse-sc-export = { workspace = true, features = ["zarr"] }
 serde_json.workspace = true
 

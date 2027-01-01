@@ -103,6 +103,10 @@ class CellLoader:
     Sparse is the default. A dense batch costs a zero-fill and a scatter over
     `batch_size * n_genes` floats no matter how few non-zeros it holds, which
     at droplet sparsity is roughly twenty times the memory traffic.
+
+    A full shuffle reads single cells from all over the file. That is fine while
+    the store fits in the page cache; past it, `shuffle_block` shuffles blocks of
+    neighbouring cells instead, which come off the disk in large reads.
     """
 
     @beartype
@@ -119,6 +123,8 @@ class CellLoader:
         prefetch: int = 4,
         drop_last: bool = False,
         genes: Any = None,
+        shuffle_block: int | None = None,
+        cache: _bixverse.CountCache | None = None,
     ) -> None:
         """Build a loader.
 
@@ -134,6 +140,14 @@ class CellLoader:
             drop_last: Drop a trailing partial batch.
             genes: Store gene indices to keep, in the column order wanted.
                 `None` keeps every gene.
+            shuffle_block: Shuffle blocks of this many neighbours in `indices`,
+                then the cells of some hundreds of blocks at a time, rather than
+                all cells at once. Sort `indices` so that neighbours are
+                neighbours on disk. Cells of one block tend to share batches, so
+                the order is less random than a full shuffle.
+            cache: Raw counts in memory to serve the batches from, built over
+                `genes` and covering `indices`. Needs `layer="raw"` and
+                `sparse=False`.
 
         Raises:
             ValueError: For a gene-major store, an unusable parameter, an
@@ -147,6 +161,8 @@ class CellLoader:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
         if prefetch <= 0:
             raise ValueError(f"prefetch must be positive, got {prefetch}")
+        if shuffle_block is not None and shuffle_block <= 0:
+            raise ValueError(f"shuffle_block must be positive, got {shuffle_block}")
 
         if indices is None:
             resolved = np.arange(reader.total_cells, dtype=np.uint32)
@@ -171,6 +187,8 @@ class CellLoader:
             prefetch,
             drop_last,
             resolved_genes,
+            shuffle_block,
+            cache,
         )
 
     @property

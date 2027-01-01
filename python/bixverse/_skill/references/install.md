@@ -149,8 +149,8 @@ silently dropping the MLX functions.
 
 ## bixverse.nn backends
 
-`import bixverse.nn` needs no framework. The framework is imported when
-`train_scvi(..., backend=...)` runs, and a missing one raises
+`bv.nn` needs no framework to import. The framework is imported when
+`bv.nn.scvi(..., backend=...)` runs, and a missing one raises
 `ImportError: the <backend> backend needs pip install bixverse[<backend>]`.
 
 | `backend` | Extra | `device` |
