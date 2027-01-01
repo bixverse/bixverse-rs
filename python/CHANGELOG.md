@@ -3,6 +3,41 @@
 Versions here track the Python package, not the `bixverse-rs` crate. A wheel
 reports the crate it vendored as `bixverse.__core_version__`.
 
+## 0.8.0
+
+Builds against the `bixverse-rs` workspace at 0.16.1. scVI moves onto the
+experiment object. Results do not change at the same seed, unless the training
+counts exceed `memory_gb`.
+
+**Breaking**
+
+- `bv.nn.train_scvi` and `bv.nn.scvi_latent` are gone. `bv.nn.scvi(sc, "sample_id")`
+  trains on the HVGs of a `SingleCells` or subset and writes the embedding to
+  `sc.cache.embeddings["scvi"]`. `bv.nn.scvi_embed` embeds with a trained model.
+- `bv.nn.scvi_elbo` takes the experiment first, then the fit, and reads the batches
+  from the obs column used in training.
+- `ScviFit.genes` (store indices) is now `ScviFit.gene_ids`. `ScviFit` also has
+  `batch_column`.
+
+**Features**
+
+- `bv.nn.save_scvi` and `bv.nn.load_scvi` keep a model in one `.npz`, which opens on
+  any of the three backends.
+- scVI holds the training counts in memory up to `memory_gb` (8 by default). Past
+  that it reads the store in shuffled blocks of neighbouring cells.
+- `hvg_file=` in `bv.nn.scvi` writes the counts of the modelled genes to a small file
+  and trains off that in a full shuffle. Later runs on the same cells and genes use
+  it again.
+- `bv.pipeline.step_scvi`.
+- `bv.CellLoader` takes `shuffle_block=` to shuffle blocks of neighbouring cells, for
+  stores larger than memory.
+
+**Changed**
+
+- `bv.CellLoader` is faster. Batches do not change.
+- `bv.nn` is imported with `bixverse`. The frameworks are still only imported when
+  used.
+
 ## 0.7.0
 
 Builds against the `bixverse-rs` workspace at 0.16.0 (ann-search-rs 0.15.1,
