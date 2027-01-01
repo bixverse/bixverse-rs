@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +15,7 @@ from bixverse._core.repr import compact_repr
 
 from .. import _bixverse
 from ..loader import CellLoader
+from ._params import MIN_TRAIN_BATCH
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ class CellCounts:
         reader: The store.
         cells: Store cell indices.
         genes: Store gene indices, in column order.
-        codes: Batch code per store cell, over the whole store.
+        codes: Batch (or label) code per store cell, over the whole store.
         cache: The counts in memory, or `None` to read the store.
         block_shuffle: Shuffle a store read in blocks of neighbouring cells.
     """
@@ -214,3 +215,46 @@ def iterate_counts(
         if data.cache is None:
             _refuse_empty(batch.cell_ids[~x.any(axis=1)])
         yield x, data.codes[batch.cell_ids]
+
+
+@beartype
+def iterate_labelled(
+    data: CellCounts, *, batch_size: int, n_samples_per_label: int | None, seed: int
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Endless shuffled minibatches of labelled cells, for one epoch of training.
+
+    Starts over in a new order whenever the cells run out.
+
+    Args:
+        data: The labelled cells, with label codes.
+        batch_size: Cells per minibatch.
+        n_samples_per_label: Cells drawn per label. `None` uses all.
+        seed: Seeds the draw and the shuffles.
+
+    Yields:
+        `(x, label_codes)`, as `iterate_counts`.
+
+    Raises:
+        ValueError: If there are too few cells for a training batch.
+    """
+    rng = np.random.default_rng(seed)
+    cells = data.cells
+    if n_samples_per_label is not None:
+        cells = rng.permutation(cells)
+        codes = data.codes[cells]
+        order = np.argsort(codes, kind="stable")
+        sizes = np.bincount(codes)
+        rank = np.arange(len(codes)) - np.repeat(np.cumsum(sizes) - sizes, sizes)
+        cells = cells[order[rank < n_samples_per_label]]
+    if min(len(cells), batch_size) < MIN_TRAIN_BATCH:
+        raise ValueError(
+            f"scANVI needs batches of at least {MIN_TRAIN_BATCH} labelled cells."
+        )
+    data = replace(data, cells=cells)
+    while True:
+        pass_seed = int(rng.integers(2**32))
+        for x, y in iterate_counts(
+            data, batch_size=batch_size, shuffle=True, seed=pass_seed
+        ):
+            if len(x) >= MIN_TRAIN_BATCH:
+                yield x, y
