@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,7 @@ from bixverse._core.state import RESERVED_EMBEDDINGS
 from bixverse._core.subset import ScOrScSubset
 
 from .._validate import Verbose
-from ._data import cell_counts
+from ._data import CellCounts, cell_counts, open_hvg_file
 from ._params import Backend, ScviFit, ScviHistory, ScviParams
 
 logger = logging.getLogger(__name__)
@@ -131,10 +131,9 @@ def _model_genes(sc: ScOrScSubset, fit: ScviFit) -> np.ndarray:
 
 @beartype
 def _store_latent(
-    sc: ScOrScSubset, fit: ScviFit, genes: np.ndarray, key_added: str
+    sc: ScOrScSubset, fit: ScviFit, data: CellCounts, key_added: str
 ) -> None:
-    """Embed the kept cells, cache the result and stamp it."""
-    data = cell_counts(sc.reader, sc.cells_to_keep, genes)
+    """Embed the kept cells, which `data` holds, cache the result and stamp it."""
     sc.cache.embeddings[key_added] = _backend(fit.backend).embed(fit, data)
     sc.stamp(key_added)
 
@@ -155,6 +154,7 @@ def scvi(
     backend: Backend = "torch",
     device: str = "auto",
     memory_gb: float | int = 8.0,
+    hvg_file: Path | str | None = None,
     key_added: str = "scvi",
     seed: int = 42,
     verbose: Verbose = True,
@@ -182,6 +182,10 @@ def scvi(
             per non-zero. They are read once and shuffled in memory. Past the
             limit, or at 0, every epoch reads the store in shuffled blocks of
             neighbouring cells instead.
+        hvg_file: A small file for the counts of the kept cells over the modelled
+            genes, read instead of the store and in a full shuffle. `memory_gb`
+            is then ignored. Written if it does not exist, used again if it
+            does, so delete it when you are done. For data past `memory_gb`.
         key_added: The embedding name to write.
         seed: Seeds initialisation, sampling and shuffling.
         verbose: `0` (`False`) silent, `1` (`True`) a progress bar over the epochs,
@@ -192,8 +196,8 @@ def scvi(
 
     Raises:
         ValueError: If there are no HVGs and no `genes`, the batch column is
-            missing or incomplete, a training cell is not kept, or a cell has
-            no counts over the genes.
+            missing or incomplete, a training cell is not kept, a cell has no
+            counts over the genes, or `hvg_file` holds something else.
         ImportError: If the backend's framework is not installed.
 
     References:
@@ -213,7 +217,18 @@ def scvi(
     categories, codes = np.unique(labels, return_inverse=True)
     params = scvi_params or ScviParams()
 
-    data = cell_counts(sc.reader, cells, selected, codes, memory_gb=float(memory_gb))
+    kept = sc.cells_to_keep
+    if hvg_file is None:
+        data = cell_counts(
+            sc.reader, cells, selected, codes, memory_gb=float(memory_gb)
+        )
+        embedded = cell_counts(sc.reader, kept, selected)
+    else:
+        reader = open_hvg_file(sc.reader, kept, selected, Path(hvg_file))
+        columns = np.arange(len(selected), dtype=np.uint32)
+        rows = np.searchsorted(kept, cells).astype(np.uint32)
+        data = replace(cell_counts(reader, rows, columns, codes), block_shuffle=False)
+        embedded = cell_counts(reader, np.arange(len(kept), dtype=np.uint32), columns)
     model, used_device, history = mod.train(
         data,
         len(categories),
@@ -232,7 +247,7 @@ def scvi(
         device=used_device,
         history=history,
     )
-    _store_latent(sc, fit, selected, key_added)
+    _store_latent(sc, fit, embedded, key_added)
     return fit
 
 
@@ -259,7 +274,8 @@ def scvi_embed(sc: ScOrScSubset, fit: ScviFit, *, key_added: str = "scvi") -> No
         >>> bv.nn.scvi_embed(sc, fit)
     """
     _check_target(sc, key_added)
-    _store_latent(sc, fit, _model_genes(sc, fit), key_added)
+    data = cell_counts(sc.reader, sc.cells_to_keep, _model_genes(sc, fit))
+    _store_latent(sc, fit, data, key_added)
 
 
 @beartype

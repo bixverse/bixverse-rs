@@ -203,3 +203,49 @@ def test_counts_past_sixteen_bits_survive_the_cache(tmp_path):
     assert data.cache is not None
     x = next(_data.iterate_counts(data, batch_size=3, shuffle=False))[0]
     np.testing.assert_array_equal(x, counts)
+
+
+def test_hvg_file_trains_as_the_counts_in_memory(sc, tmp_path):
+    pytest.importorskip("torch")
+    path, train = tmp_path / "hvg.bin", sc.cells_to_keep[5:300]
+    bv.nn.scvi(sc, "batch", train_cells=train, **RUN)
+    for key in ("written", "reused"):
+        bv.nn.scvi(sc, "batch", train_cells=train, hvg_file=path, key_added=key, **RUN)
+        np.testing.assert_array_equal(
+            sc.cache.embeddings[key], sc.cache.embeddings["scvi"]
+        )
+    assert [p.name for p in tmp_path.glob("hvg*")] == ["hvg.bin"]
+
+
+def test_hvg_file_follows_a_subset_and_the_gene_order(sc, tmp_path):
+    pytest.importorskip("torch")
+    sub = bv.SingleCellsSubset(sc, "batch", "x")
+    genes = sc.map.hvg[::-1].copy()
+    bv.nn.scvi(sub, genes=genes, **RUN)
+    bv.nn.scvi(sub, genes=genes, hvg_file=tmp_path / "h", key_added="f", **RUN)
+    np.testing.assert_array_equal(
+        sub.cache.embeddings["f"], sub.cache.embeddings["scvi"]
+    )
+
+
+def test_hvg_file_refuses_other_cells_genes_and_counts(reader, tmp_path):
+    cells, genes = np.arange(100, dtype=np.uint32), np.arange(40, dtype=np.uint32)
+    _data.open_hvg_file(reader, cells, genes, tmp_path / "h")
+    for c, g in ((cells[1:], genes), (cells, genes[::-1])):
+        with pytest.raises(ValueError, match="other cells, genes or counts"):
+            _data.open_hvg_file(reader, c, g, tmp_path / "h")
+    bv._bixverse._write_synthetic_store(str(tmp_path / "o"), 200, 50, 0.3, 1)
+    other = bv.CellReader(str(tmp_path / "o"))
+    with pytest.raises(ValueError, match="other cells, genes or counts"):
+        _data.open_hvg_file(other, cells, genes, tmp_path / "h")
+
+
+def test_hvg_file_is_not_left_behind_for_empty_cells(reader, tmp_path):
+    with pytest.raises(ValueError, match="no counts"):
+        _data.open_hvg_file(
+            reader,
+            np.arange(200, dtype=np.uint32),
+            np.array([0], dtype=np.uint32),
+            tmp_path / "h",
+        )
+    assert list(tmp_path.iterdir()) == []

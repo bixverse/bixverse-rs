@@ -24,6 +24,7 @@ import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -750,6 +751,7 @@ def step_scvi(
     backend: Backend = "torch",
     device: str = "auto",
     memory_gb: float | int = 8.0,
+    hvg_file: Path | str | None = None,
     key_added: str = "scvi",
     seed: int = 42,
     verbose: Verbose = True,
@@ -764,6 +766,7 @@ def step_scvi(
         backend: `"torch"`, `"mlx"` or `"jax"`, forwarded.
         device: The device, forwarded.
         memory_gb: Memory the training counts may take, forwarded.
+        hvg_file: File for the counts of the modelled genes, forwarded.
         key_added: The embedding name to write, forwarded.
         seed: Seed, forwarded.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
@@ -780,6 +783,7 @@ def step_scvi(
             "backend": backend,
             "device": device,
             "memory_gb": memory_gb,
+            "hvg_file": hvg_file,
             "key_added": key_added,
             "seed": seed,
             "verbose": verbose,

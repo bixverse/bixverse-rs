@@ -12,6 +12,7 @@ mod atac;
 mod batch;
 mod cache;
 mod cnv;
+mod count_file;
 mod de;
 mod dialogue;
 mod doublets;
@@ -84,6 +85,7 @@ fn _bixverse(m: &Bound<'_, PyModule>) -> PyResult<()> {
         wrap_pyfunction!(io::store_feature_kind, m)?,
         wrap_pyfunction!(io::store_norm_kind, m)?,
         wrap_pyfunction!(io::store_metadata, m)?,
+        wrap_pyfunction!(count_file::write_count_file, m)?,
         wrap_pyfunction!(io::set_store_metadata, m)?,
         wrap_pyfunction!(io::verify_store, m)?,
         wrap_pyfunction!(io::check_store_pair, m)?,

@@ -69,6 +69,17 @@ out of the loop. If that needs more than `memory_gb` (8 by default), training re
 the store instead, in shuffled blocks of 64 neighbouring cells rather than one
 random cell at a time.
 
+For data that big you can also put the HVG counts into a small file of their own:
+
+```python
+fit = bv.nn.scvi(sc, "sample_id", hvg_file="hvg_counts.bin")
+```
+
+The first run writes it, later ones with the same cells and genes read it again,
+say for another seed or another `train_cells`. It is a fraction of the store's
+size and gets a full shuffle rather than blocks. With other cells or genes it
+raises rather than training on the wrong counts. It is yours to delete.
+
 ## What's in, what's out
 
 The defaults are scvi-tools 1.5.1's `SCVI` plus its `TrainingPlan`: ZINB

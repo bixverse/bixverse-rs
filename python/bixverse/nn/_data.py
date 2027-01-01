@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from beartype import beartype
@@ -22,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 #: Neighbouring cells shuffled as one block when training reads the store.
 SHUFFLE_BLOCK: int = 64
+#: Metadata key in an HVG file naming the cells and genes it holds.
+SELECTION_KEY: str = "scvi_selection"
+#: Cells compared with the store before an HVG file is used again.
+CHECK_CELLS: int = 256
 
 
 @dataclass(frozen=True, repr=False)
@@ -34,6 +40,7 @@ class CellCounts:
         genes: Store gene indices, in column order.
         codes: Batch code per store cell, over the whole store.
         cache: The counts in memory, or `None` to read the store.
+        block_shuffle: Shuffle a store read in blocks of neighbouring cells.
     """
 
     reader: _bixverse.CellReader
@@ -41,6 +48,7 @@ class CellCounts:
     genes: np.ndarray
     codes: np.ndarray
     cache: _bixverse.CountCache | None = None
+    block_shuffle: bool = True
 
     def __repr__(self) -> str:
         return compact_repr(
@@ -113,6 +121,58 @@ def cell_counts(
 
 
 @beartype
+def open_hvg_file(
+    reader: _bixverse.CellReader, cells: np.ndarray, genes: np.ndarray, path: Path
+) -> _bixverse.CellReader:
+    """Open a file with the counts of some genes only, writing it if missing.
+
+    Args:
+        reader: The store.
+        cells: Store cell indices, one per row of the file.
+        genes: Store gene indices, one per column of the file.
+        path: The file.
+
+    Returns:
+        A reader over the file.
+
+    Raises:
+        ValueError: If a cell has no counts over the genes, or the file holds
+            other cells, genes or counts.
+    """
+    cells, genes = (np.ascontiguousarray(x, dtype=np.uint32) for x in (cells, genes))
+    dims = f"{reader.total_cells},{reader.total_genes},{len(cells)};".encode()
+    selection = hashlib.sha256(dims + cells.tobytes() + genes.tobytes()).hexdigest()
+    if not path.exists():
+        partial = path.with_name(path.name + ".partial")
+        try:
+            _refuse_empty(
+                _bixverse.write_count_file(
+                    reader, cells, genes, partial, [(SELECTION_KEY, selection)]
+                )
+            )
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
+        logger.info("Wrote %s: %.2f GB", path, path.stat().st_size / 1e9)
+        return _bixverse.CellReader(str(path))
+
+    out = _bixverse.CellReader(str(path))
+    same = _bixverse.store_metadata(path).get(SELECTION_KEY) == selection
+    if same:
+        rows = np.linspace(0, len(cells) - 1, CHECK_CELLS, dtype=np.uint32)
+        rows = np.unique(rows)
+        stored = reader.read_csr(cells[rows], "raw", genes)
+        same = all(map(np.array_equal, out.read_csr(rows, "raw"), stored))
+    if not same:
+        raise ValueError(
+            f"{path} was written for other cells, genes or counts. Delete it or "
+            "pass another hvg_file."
+        )
+    logger.info("Reading the counts from %s", path)
+    return out
+
+
+@beartype
 def iterate_counts(
     data: CellCounts, *, batch_size: int, shuffle: bool, seed: int | None = None
 ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
@@ -120,8 +180,8 @@ def iterate_counts(
 
     The Rust feeder subsets the genes and densifies, so each batch arrives as
     a `(n, n_genes)` float32 array ready for a zero-copy tensor wrap. Shuffled
-    counts in memory come in a fully random order, those on disk in random
-    blocks.
+    counts come in a fully random order, or in random blocks where
+    `data.block_shuffle` holds and they are not in memory.
 
     Args:
         data: The cells.
@@ -135,7 +195,7 @@ def iterate_counts(
     Raises:
         ValueError: If a cell has no counts over the genes.
     """
-    blocks = shuffle and data.cache is None
+    blocks = shuffle and data.cache is None and data.block_shuffle
     loader = CellLoader(
         data.reader,
         # a block is only local on disk if its cells are neighbours there
