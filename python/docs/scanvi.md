@@ -71,15 +71,26 @@ the control cells, then scored against the published types:
 
 | arm | device | scVI, s | label transfer, s | accuracy | macro F1 |
 | --- | --- | --- | --- | --- | --- |
-| scvi-tools `SCANVI` | mps | 20.6 | 55.4 | 0.930 | 0.836 |
-| bixverse torch | mps | 8.3 | 21.3 | 0.935 | 0.852 |
-| bixverse MLX | gpu | 6.7 | 14.1 | 0.932 | 0.843 |
-| bixverse JAX | cpu | 14.4 | 22.4 | 0.932 | 0.854 |
+| scvi-tools `SCANVI` | mps | 639 | 52.6 | 0.933 (0.930 to 0.936) | 0.854 (0.839 to 0.862) |
+| bixverse torch | mps | 259 | 20.7 | 0.933 (0.930 to 0.937) | 0.860 (0.854 to 0.863) |
+| bixverse MLX | gpu | 229 | 8.7 | 0.932 (0.931 to 0.934) | 0.859 (0.855 to 0.862) |
+| bixverse JAX | cpu | 352 | 22.1 | 0.933 (0.933 to 0.934) | 0.860 (0.858 to 0.863) |
 | Seurat anchors | cpu | | 3.7 | 0.924 | 0.846 |
-| Symphony | cpu | | 0.6 | 0.872 | 0.756 |
+| Symphony | cpu | | 0.6 | 0.890 (0.872 to 0.904) | 0.778 (0.756 to 0.796) |
 
-One seed on an M1 Max, with scVI cut to 10 epochs and the default 10 for scANVI. Read
-the differences between the four scANVI arms as noise. Seurat and Symphony are the
-bixverse ports, each with the HVGs of its reference.
+Means over three seeds on an M1 Max, with the range in brackets, 326 epochs of scVI and
+10 of scANVI. The four scANVI arms differ by less than two seeds of the same arm do.
+Seurat and Symphony are the bixverse ports, each with the HVGs of its reference. Seurat
+gives the same answer for every seed, and comes close at a fraction of the time.
+
+The MLX times are from a run of that arm alone (226 to 232 s). In the run with the other
+arms the same training took 96, 184 and 201 s, with identical predictions. We don't know
+why, so don't read much into MLX against torch on the scVI part.
+
+Where does the gap to scvi-tools on the same device come from? Two thirds of it is work
+per step that isn't the model. Of 26.5 ms per scANVI step, about 6 go to the argument
+checks of `torch.distributions` and 4 to the accuracy, F1 and calibration error it logs
+for every batch. Our step takes 10.4 ms. Loading is not it: 0.3 ms per step there, less
+here.
 
 `dev/scvi_validation/run_scanvi.py` reproduces the table.
