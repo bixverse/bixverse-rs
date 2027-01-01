@@ -84,7 +84,7 @@ Seurat and Symphony are the bixverse ports, each with the HVGs of its reference.
 gives the same answer for every seed, and comes close at a fraction of the time.
 
 The scVI time on MLX is all over the place: 201, 96 and 184 s for the three seeds, and 226
-to 232 s in a later run of that arm alone on a machine that may not have been idle. The
+to 232 s in a later run of that arm alone. Nothing else heavy ran either time, and the
 predictions were identical. We don't know why, so don't read much into MLX against torch
 on the scVI part.
 
