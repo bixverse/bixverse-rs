@@ -183,7 +183,7 @@ fit = bv.nn.scvi(sc, "sample_id", backend="torch")  # obs column with the batch
 bv.graph.find_neighbours(sc, embd_to_use="scvi")
 
 bv.nn.save_scvi(fit, "model.npz")
-fit = bv.nn.load_scvi("model.npz", backend="jax")   # opens on any backend
+fit = bv.nn.load_scvi("model.npz", backend="jax")  # opens on any backend
 ```
 
 The HVG counts are held in memory if they fit into `memory_gb` (8 by default).
