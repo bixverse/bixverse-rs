@@ -91,7 +91,8 @@ scvi-tools' epoch heuristic (`min(round(20000 / n_cells * 400), 400)`).
 
 Not there, and not coming until something asks for it: Poisson and Gaussian
 likelihoods, learned library size, batch-, label- or cell-wise dispersion,
-extra covariates, labels (so no scANVI), minified data and scArches surgery.
+extra covariates, minified data and scArches surgery. Got labels? That is
+[scANVI](scanvi.md).
 
 Library size is the sum over the genes you pass, like scvi-tools on an HVG
 AnnData. A cell with no counts over those genes raises rather than training on

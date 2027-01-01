@@ -928,6 +928,27 @@ bv.nn.scvi_elbo(sc, fit, cells=held_out)
 - The training counts sit in memory up to `memory_gb` (8); past that, epochs
   read the store in shuffled blocks.
 - `max_epochs=None` uses `min(round(20000 / n_cells * 400), 400)`.
+
+### scANVI label transfer
+
+Labelled and unlabelled cells in one experiment; null (or `unlabelled=`) marks the ones
+to label. Start from a scVI, which fixes genes, batches and network.
+
+```python
+vae = bv.nn.scvi(sc, "sample_id")
+fit = bv.nn.scanvi(sc, "cell_type", unlabelled="Unknown", pretrained=vae)
+bv.nn.save_scanvi(fit, "scanvi.npz")
+pred = bv.nn.scanvi_predict(other_sc, bv.nn.load_scanvi("scanvi.npz"))
+```
+
+- Writes `predicted_cell_type` and `confidence_cell_type` to the obs of every kept
+  cell and `sc.cache.embeddings["scanvi"]`. `scanvi_predict` also returns a
+  `score_<label>` column per label.
+- Needs two labels and three labelled cells among the training cells.
+- No scArches: `scanvi_predict` does not correct for a batch the model never saw.
+  Train with the query in, unlabelled, when there is a batch effect.
+- The confidence runs high on wrong calls too, and a type missing from the labels is
+  forced into one of the others.
 - Not supported: learned library size, covariates, labels (no scANVI).
 - Torch, MLX and JAX were not installed when this file was checked; the `nn`
   API above is read from source (`bixverse/nn/_api.py`), not executed.

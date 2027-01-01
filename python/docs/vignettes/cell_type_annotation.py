@@ -880,6 +880,9 @@ plt.show()
 # `None` if there is none). `save_symphony_ref()` and `load_symphony_ref()` write
 # the reference to a single `.npz` and back.
 #
+# Query a long way from the reference? scANVI trains on both together, see
+# [Label transfer with scANVI](scanvi_label_transfer.ipynb).
+#
 # ## Clean up
 
 # %%

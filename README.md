@@ -182,14 +182,14 @@ experiment directories as R, so a directory written on one side opens on the
 other. The
 [`bixverse-gpu`](https://github.com/bixverse/bixverse-rs/tree/main/python/gpu)
 wheel adds GPU twins on `bixverse-gpu` and `bixverse-sc-gpu`. On top sit a
-minibatch loader and scVI on torch, MLX or JAX, trained straight off the store: from
+minibatch loader, scVI and scANVI on torch, MLX or JAX, trained straight off the store: from
 memory if the HVG counts fit, from disk if not.
 
 ```bash
 uv pip install bixverse                  # the suite
 uv pip install "bixverse[embed,plots]"   # plus UMAP & co and matplotlib plots
 uv pip install "bixverse[gpu]"           # plus the GPU twins
-uv pip install "bixverse[torch]"         # scVI on torch; also [mlx], [jax]
+uv pip install "bixverse[torch]"         # scVI and scANVI on torch; also [mlx], [jax]
 ```
 
 What's in each module is in the
@@ -236,7 +236,7 @@ versioned on its own line, see its
 
 - [x] Data loader to pull the counts out of the binary files and expose them to
   Python-based deep learning frameworks (PyTorch, MLX, JAX).
-- [x] scVI trained straight off the binary files, on torch, MLX and JAX.
+- [x] scVI and scANVI trained straight off the binary files, on torch, MLX and JAX.
 - [x] The R single cell suite ported.
 - [x] Single cell ATAC, from fragments to differential accessibility.
 - [x] GPU twins of the expensive methods in a separate wheel.

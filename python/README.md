@@ -8,10 +8,10 @@ A single cell suite for Python, with the numerics in Rust
 ([`bixverse-rs`](https://github.com/bixverse/bixverse-rs)).
 
 It works on the store, not in memory, so it scales past what fits in RAM. On top
-sit a minibatch loader and a barebone scVI that train straight off that store,
+sit a minibatch loader and barebone scVI and scANVI that train straight off that store,
 and a separate wheel with GPU twins of the expensive methods.
 
-Docs, API reference and 26 vignettes: <https://bixverse.github.io/bixverse-rs/>
+Docs, API reference and 27 vignettes: <https://bixverse.github.io/bixverse-rs/>
 
 ## Install
 
@@ -19,7 +19,7 @@ Docs, API reference and 26 vignettes: <https://bixverse.github.io/bixverse-rs/>
 uv pip install bixverse                         # the suite
 uv pip install "bixverse[embed,plots]"          # plus UMAP & co and matplotlib plots
 uv pip install "bixverse[gpu]"                  # plus the GPU twins
-uv pip install "bixverse[torch]"                # scVI on torch; also [mlx], [jax]
+uv pip install "bixverse[torch]"                # scVI and scANVI on torch; also [mlx], [jax]
 uv pip install "bixverse[sparse]"               # scipy, for the scipy_csr exports
 ```
 
@@ -89,7 +89,7 @@ lines but not what Rust prints.
 | `bv.mm` | ADT counts, DSB and CLR, WNN |
 | `bv.atac` | ATAC peaks or tiles from 10x h5 or fragments, fragment QC, AMULET, peak calling, TF-IDF, LSI, rLSI, gene activity |
 | `bv.lr`, `bv.dialogue` | CellPhoneDB, NicheNet-style ligand-receptor; DIALOGUE |
-| `bv.nn` | scVI on torch, MLX or JAX (`torch`, `mlx`, `jax` extras) |
+| `bv.nn` | scVI and scANVI on torch, MLX or JAX (`torch`, `mlx`, `jax` extras) |
 | `bv.pl` | matplotlib plots (`plots` extra) and the `extract_*` frames behind them |
 | `bv.pipeline` | chained steps with `>>`, per-group pipelines |
 | `bv.params` | every parameter set as a frozen dataclass |
@@ -191,6 +191,13 @@ Past that, training reads the store in shuffled blocks. Or pass
 `hvg_file="hvg_counts.bin"`: the first run writes the HVG counts to a small file of
 their own, and training reads that in a full shuffle. Later runs on the same cells
 and genes use it again.
+
+scANVI transfers labels on top of it. Cells with null in the label column get theirs
+from the ones that have one:
+
+```python
+bv.nn.scanvi(sc, "cell_type", pretrained=fit)  # predicted_ and confidence_cell_type
+```
 
 The docs have the details and the [validation against scvi-tools](https://bixverse.github.io/bixverse-rs/scvi/).
 

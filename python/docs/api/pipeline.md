@@ -70,6 +70,10 @@ Worked through in [Sub-clustering and per-group pipelines](../vignettes/single_c
     options:
       heading_level: 3
 
+::: bixverse.pipeline.step_scanvi
+    options:
+      heading_level: 3
+
 ## Meta cells
 
 ::: bixverse.pipeline.step_metacells
