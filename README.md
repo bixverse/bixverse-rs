@@ -182,7 +182,8 @@ experiment directories as R, so a directory written on one side opens on the
 other. The
 [`bixverse-gpu`](https://github.com/bixverse/bixverse-rs/tree/main/python/gpu)
 wheel adds GPU twins on `bixverse-gpu` and `bixverse-sc-gpu`. On top sit a
-minibatch loader and scVI on torch, MLX or JAX, trained straight off the store.
+minibatch loader and scVI on torch, MLX or JAX, trained straight off the store: from
+memory if the HVG counts fit, from disk if not.
 
 ```bash
 uv pip install bixverse                  # the suite
@@ -193,7 +194,7 @@ uv pip install "bixverse[torch]"         # scVI on torch; also [mlx], [jax]
 
 What's in each module is in the
 [Python README](https://github.com/bixverse/bixverse-rs/blob/main/python/README.md),
-with docs and 25 vignettes
+with docs and 26 vignettes
 [here](https://bixverse.github.io/bixverse-rs/). The Python package is
 versioned on its own line, see its
 [changelog](https://github.com/bixverse/bixverse-rs/blob/main/python/CHANGELOG.md).

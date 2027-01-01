@@ -11,7 +11,7 @@ It works on the store, not in memory, so it scales past what fits in RAM. On top
 sit a minibatch loader and a barebone scVI that train straight off that store,
 and a separate wheel with GPU twins of the expensive methods.
 
-Docs, API reference and 25 vignettes: <https://bixverse.github.io/bixverse-rs/>
+Docs, API reference and 26 vignettes: <https://bixverse.github.io/bixverse-rs/>
 
 ## Install
 
@@ -89,6 +89,7 @@ lines but not what Rust prints.
 | `bv.mm` | ADT counts, DSB and CLR, WNN |
 | `bv.atac` | ATAC peaks or tiles from 10x h5 or fragments, fragment QC, AMULET, peak calling, TF-IDF, LSI, rLSI, gene activity |
 | `bv.lr`, `bv.dialogue` | CellPhoneDB, NicheNet-style ligand-receptor; DIALOGUE |
+| `bv.nn` | scVI on torch, MLX or JAX (`torch`, `mlx`, `jax` extras) |
 | `bv.pl` | matplotlib plots (`plots` extra) and the `extract_*` frames behind them |
 | `bv.pipeline` | chained steps with `>>`, per-group pipelines |
 | `bv.params` | every parameter set as a frozen dataclass |
@@ -157,7 +158,14 @@ Pass an index array for a train / validation split and `genes=` to subset or
 reorder the columns. `cell_ids` on a batch joins per-cell covariates back on after
 the shuffle. Batches are sparse by default and you want that: a dense batch pays a
 zero-fill and a scatter over `batch_size * n_genes` floats, however few counts it
-holds. A few things to watch:
+holds.
+
+Store bigger than your RAM? A full shuffle then reads single cells from all over
+the disk. `shuffle_block=64` shuffles blocks of 64 neighbouring cells instead,
+which come off the disk in larger reads. The order is less random than a full
+shuffle.
+
+A few things to watch:
 
 - Cell-major stores only. A gene-major file raises on construction.
 - `Ctrl-C` can't interrupt a batch mid-decode, because the GIL is released while
@@ -165,18 +173,26 @@ holds. A few things to watch:
 - The reader hints random access: right for a shuffled loader, wrong for a
   sequential full scan.
 
-`bixverse.nn` trains scVI off the same store on torch, MLX or JAX, with scvi-tools
-1.5.1's defaults, and a trained scvi-tools module loads into it and reproduces its
-loss.
+`bv.nn` trains scVI on the experiment itself, on torch, MLX or JAX, with scvi-tools
+1.5.1's defaults. The tests load a trained scvi-tools module into it and check that
+it reproduces the loss.
 
 ```python
-import bixverse.nn as bvnn
+bv.pp.find_hvg(sc, hvg_no=2000)
+fit = bv.nn.scvi(sc, "sample_id", backend="torch")  # obs column with the batch
+bv.graph.find_neighbours(sc, embd_to_use="scvi")
 
-fit = bvnn.train_scvi(reader, cells, hvg, batch, backend="torch")
-latent = bvnn.scvi_latent(fit, reader, cells, batch)
+bv.nn.save_scvi(fit, "model.npz")
+fit = bv.nn.load_scvi("model.npz", backend="jax")   # opens on any backend
 ```
 
-The docs have the [validation against scvi-tools](https://bixverse.github.io/bixverse-rs/scvi/).
+The HVG counts are held in memory if they fit into `memory_gb` (8 by default).
+Past that, training reads the store in shuffled blocks. Or pass
+`hvg_file="hvg_counts.bin"`: the first run writes the HVG counts to a small file of
+their own, and training reads that in a full shuffle. Later runs on the same cells
+and genes use it again.
+
+The docs have the details and the [validation against scvi-tools](https://bixverse.github.io/bixverse-rs/scvi/).
 
 ## Agent skill
 
@@ -197,7 +213,7 @@ copy is outdated; `--force` updates it.
 
 ## Vignettes
 
-25 notebooks. Start with "Thinking the bixverse way" and "Analysing PBMCs". Each is a jupytext `.py` in
+26 notebooks. Start with "Thinking the bixverse way" and "Analysing PBMCs". Each is a jupytext `.py` in
 `docs/vignettes/` with its executed `.ipynb` next to it, and the data sets download
 themselves on first use.
 
