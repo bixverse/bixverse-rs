@@ -96,7 +96,8 @@ class ScviFit:
             JAX `Vae` record).
         backend: Which backend `model` belongs to.
         params: The hyperparameters it was trained with.
-        genes: Store gene indices the model was trained on, in column order.
+        gene_ids: Ids of the genes the model was trained on, in column order.
+        batch_column: The obs column the batches came from, `None` for none.
         batch_categories: Batch labels, in the order of the one-hot columns.
         device: Torch device string, `"gpu"` for MLX, or the JAX platform.
         history: Per-epoch training means. Empty for a fit wrapped around
@@ -106,7 +107,8 @@ class ScviFit:
     model: Any  # torch, MLX or JAX model; none is importable here
     backend: Backend
     params: ScviParams
-    genes: np.ndarray
+    gene_ids: np.ndarray
+    batch_column: str | None
     batch_categories: np.ndarray
     device: str
     history: ScviHistory = field(default_factory=ScviHistory)
@@ -116,7 +118,7 @@ class ScviFit:
             "ScviFit",
             backend=self.backend,
             device=self.device,
-            n_genes=len(self.genes),
+            n_genes=len(self.gene_ids),
             n_batches=len(self.batch_categories),
             n_latent=self.params.n_latent,
             n_epochs=len(self.history.loss),

@@ -1,6 +1,6 @@
 # scVI
 
-`bixverse.nn` carries a barebone scVI (Lopez et al., Nature Methods, 2018) for
+`bv.nn` carries a barebone scVI (Lopez et al., Nature Methods, 2018) for
 batch correction. It trains straight off a bixverse store: counts stream through
 the Rust loader, so there's no AnnData, no Lightning and no registry in the way.
 Three backends with the same network on all of them: torch (cuda, mps or cpu),
@@ -12,35 +12,62 @@ pip install "bixverse[torch]"   # or bixverse[mlx] on Apple Silicon, bixverse[ja
 
 ## Train and embed
 
-You hand it the store, the cells to use, the genes to model and one batch label
-per cell. Indices are the store's own, 0-based.
+Load, QC and pick the HVGs as usual, then hand it the experiment and the obs
+column with the batch.
 
 ```python
-import numpy as np
-import bixverse.nn as bvnn
+import bixverse as bv
 
-store = "counts_cells.bin"
-cells = np.array([...])  # store cell indices, e.g. the QC survivors
-hvg = np.array([...])  # store gene indices, e.g. 2000 HVGs
-batch = np.array([...])  # one label per entry of `cells`
+bv.pp.find_hvg(sc, hvg_no=2000)
+fit = bv.nn.scvi(sc, "sample_id", backend="torch", seed=42)
 
-fit = bvnn.train_scvi(store, cells, hvg, batch, backend="torch", seed=42)
-latent = bvnn.scvi_latent(fit, store, cells, batch)  # (n_cells, 10)
+bv.graph.find_neighbours(sc, embd_to_use="scvi")
+bv.graph.find_clusters(sc)
 ```
 
-`latent` comes back in the order of `cells`, and is the posterior mean of z,
-same as scvi-tools' `get_latent_representation()`. Feed it to whatever builds
-your kNN graph.
+The embedding lands in `sc.cache.embeddings["scvi"]`, one row per kept cell. It's
+the posterior mean of z, same as scvi-tools' `get_latent_representation()`.
+Everything that takes an embedding by name takes this one: the neighbours, UMAP,
+the integration metrics. It's stamped like the others, so change the cell filter
+and it goes stale. `SingleCellsSubset` works too.
+
+By default it models `sc.map.hvg`; pass `genes=` for something else.
 
 Training shows a tqdm bar over the epochs with the current loss. `verbose=2` also
 logs one line per epoch, `verbose=False` turns it all off.
 
-Want a held-out score? Train on a subset of the cells and score the rest:
+Want a held-out score? Train on a subset of the cells and score the rest. All kept
+cells get embedded either way:
 
 ```python
-bvnn.scvi_elbo(fit, store, test_cells, test_batch)
+fit = bv.nn.scvi(sc, "sample_id", train_cells=train)
+bv.nn.scvi_elbo(sc, fit, cells=held_out)
 # {'elbo': ..., 'reconstruction': ..., 'kl': ...}, means per cell
 ```
+
+## Save and reuse a model
+
+`bv.io.save(sc)` keeps the embedding. The model goes into its own file:
+
+```python
+bv.nn.save_scvi(fit, "model.npz")
+fit = bv.nn.load_scvi("model.npz", backend="jax")
+bv.nn.scvi_embed(other_sc, fit)
+```
+
+The weights have the same names whatever they were trained on, so train on MLX
+and open it on torch or JAX if you like. `scvi_embed` matches the genes by id and
+wants all of them there. Two things it doesn't do: resume training (the optimiser
+isn't saved), and correct for batches the model has never seen. That would be
+scArches.
+
+## Where the counts live
+
+The model only sees the HVGs, so their counts are read once and held in memory, at
+about four bytes per non-zero. Every epoch then shuffles in memory and the disk is
+out of the loop. If that needs more than `memory_gb` (8 by default), training reads
+the store instead, in shuffled blocks of 64 neighbouring cells rather than one
+random cell at a time.
 
 ## What's in, what's out
 

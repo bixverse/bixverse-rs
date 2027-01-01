@@ -490,6 +490,7 @@ Pipelines: the preprocessing calls you repeat on every subset, written once.
 - `step_metacells`: Pipeline step for a meta cell generator.
 - `step_neighbours`: Pipeline step for `bixverse.graph.find_neighbours`.
 - `step_pca`: Pipeline step for `bixverse.pp.calculate_pca`.
+- `step_scvi`: Pipeline step for `bixverse.nn.scvi`. The fitted model is not kept.
 - `validate_pipeline`: Check that a pipeline can run on an object of class `cls`.
 
 ## bv.pl
@@ -535,9 +536,11 @@ Neural network models trained straight off a bixverse store.
 - `ScviFit`: A trained scVI model plus what is needed to use it again.
 - `ScviHistory`: Per-epoch training means, one entry per epoch.
 - `ScviParams`: scVI hyperparameters.
+- `load_scvi`: Read a model written by `save_scvi`.
+- `save_scvi`: Write a model to one `.npz`, readable without pickling.
+- `scvi`: Train scVI on the raw counts and embed the kept cells.
 - `scvi_elbo`: Mean per-cell negative ELBO and its two terms, at KL weight 1.
-- `scvi_latent`: The scVI embedding: the posterior mean of z, as `get_latent_representation`.
-- `train_scvi`: Train scVI on raw counts streamed from a bixverse store.
+- `scvi_embed`: Embed the kept cells with a trained model.
 
 ## bv.params
 

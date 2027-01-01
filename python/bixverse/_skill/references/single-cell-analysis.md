@@ -904,28 +904,29 @@ JAX. Training needs the extra (`bixverse[torch]`, `[mlx]`, `[jax]`); a missing
 framework raises `ImportError` naming it.
 
 ```python
-import bixverse.nn as bvnn
-
-obs = sc.obs(cols=["cell_idx", "sample_id"], filtered=True)
-cells, batch = obs["cell_idx"].to_numpy(), obs["sample_id"].to_numpy()
-store = str(sc.cells_path)
-fit = bvnn.train_scvi(
-    store,
-    cells,
-    sc.map.hvg,
-    batch,
-    params=bvnn.ScviParams(n_latent=10),
-    backend="torch",
+bv.pp.find_hvg(sc, hvg_no=2000)
+fit = bv.nn.scvi(
+    sc, "sample_id", scvi_params=bv.nn.ScviParams(n_latent=10), backend="torch"
 )
-latent = bvnn.scvi_latent(fit, store, cells, batch)  # (n_cells, 10)
-bvnn.scvi_elbo(fit, store, held_out_cells, held_out_batch)
+bv.graph.find_neighbours(sc, embd_to_use="scvi")
+
+bv.nn.save_scvi(fit, "model.npz")
+fit = bv.nn.load_scvi("model.npz", backend="jax")  # any backend opens it
+bv.nn.scvi_embed(other_sc, fit)  # genes matched by id
+
+fit = bv.nn.scvi(sc, "sample_id", train_cells=train)  # embeds every kept cell
+bv.nn.scvi_elbo(sc, fit, cells=held_out)
 ```
 
-- Trains on **raw** counts. Library size is the sum over the genes passed; a
-  cell with zero counts over them raises.
-- `batch` has one label per entry of `cells`; scoring labels must come from
-  training.
-- `latent` follows `cells` order and is not stored on the object.
+- The embedding goes to `sc.cache.embeddings["scvi"]` (`key_added`), stamped,
+  for the kept cells. `bv.io.save` keeps it, not the model.
+- Trains on **raw** counts of `sc.map.hvg`, or of `genes`. Library size is the
+  sum over these; a cell with zero counts over them raises.
+- `train_cells` and `cells` must be kept cells. `scvi_elbo` reads the batches
+  from the training obs column and refuses an unseen batch; `scvi_embed` does
+  not need the batch.
+- The training counts sit in memory up to `memory_gb` (8); past that, epochs
+  read the store in shuffled blocks.
 - `max_epochs=None` uses `min(round(20000 / n_cells * 400), 400)`.
 - Not supported: learned library size, covariates, labels (no scANVI).
 - Torch, MLX and JAX were not installed when this file was checked; the `nn`

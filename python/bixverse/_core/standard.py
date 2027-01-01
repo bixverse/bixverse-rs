@@ -48,9 +48,9 @@ logger = logging.getLogger(__name__)
 # var columns that can hold gene symbols; a 10x MTX load calls them `column1`
 SYMBOL_COLUMNS = ("gene_name", "gene_symbols", "symbol", "feature_name", "column1")
 
-# the batch-corrected embeddings `bv.integrate` and `bv.annotate` write
+# the batch-corrected embeddings `bv.integrate`, `bv.annotate` and `bv.nn` write
 # shortcut: a fixed list, an embedding under another name is not asked about
-CORRECTED = ("harmony", "harmony_v1", "mnn", "cca", "rpca", "symphony")
+CORRECTED = ("harmony", "harmony_v1", "mnn", "cca", "rpca", "symphony", "scvi")
 
 ###############
 # Load and QC #

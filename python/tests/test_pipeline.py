@@ -10,7 +10,7 @@ import pytest
 from beartype.roar import BeartypeCallHintParamViolation
 
 import bixverse as bv
-from bixverse import graph, integrate, pipeline, pp
+from bixverse import graph, integrate, nn, pipeline, pp
 from bixverse.params import (
     BtMetacellsParams,
     MinQualityParams,
@@ -105,6 +105,7 @@ def test_step_arguments_bind_up_front():
         (pipeline.step_harmony_v1, integrate.harmony_v1, ()),
         (pipeline.step_bbknn, integrate.bbknn, ()),
         (pipeline.step_fast_mnn, integrate.fast_mnn, ()),
+        (pipeline.step_scvi, nn.scvi, ()),
     ],
 )
 def test_step_defaults_match_their_functions(step, fn, skip):

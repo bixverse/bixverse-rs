@@ -48,8 +48,9 @@ bv.pipeline.apply_pipeline(bv.pipeline.step_hvg(hvg_no=500) >> gpu_pca, sc)
 fails there, and the class check runs before the first step does, so a bad
 chain fails before the expensive part. Order is on you otherwise: clusters and
 meta cells need `step_neighbours` first, which needs the PCA. The integration
-steps (`step_harmony`, `step_harmony_v1`, `step_bbknn`, `step_fast_mnn`) take a
-`SingleCells` or a subset, not `MetaCells`, so they go before `step_metacells`.
+steps (`step_harmony`, `step_harmony_v1`, `step_bbknn`, `step_fast_mnn`,
+`step_scvi`) take a `SingleCells` or a subset, not `MetaCells`, so they go before
+`step_metacells`. `step_scvi` keeps the embedding and drops the model.
 `step_fast_mnn` wants the batch-aware HVGs from `bv.pp.find_hvg_batch_aware`.
 After `step_harmony`, point `step_neighbours` at it with
 `embd_to_use="harmony"`. Applied to a `SingleCells`, a pipeline writes into that
@@ -71,6 +72,7 @@ from bixverse._core.pipeline import (
     step_metacells,
     step_neighbours,
     step_pca,
+    step_scvi,
     validate_pipeline,
 )
 
@@ -89,5 +91,6 @@ __all__ = [
     "step_metacells",
     "step_neighbours",
     "step_pca",
+    "step_scvi",
     "validate_pipeline",
 ]

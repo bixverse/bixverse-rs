@@ -61,11 +61,11 @@ def build_adata(out_dir: Path, cells: pd.DataFrame, genes: pd.DataFrame) -> ad.A
 
 
 def scvi_as_fit(
-    module: torch.nn.Module, genes: np.ndarray, cats: np.ndarray
+    module: torch.nn.Module, gene_ids: np.ndarray, cats: np.ndarray
 ) -> bvnn.ScviFit:
     """Wrap scvi-tools' trained module weights in a `bixverse.nn` fit."""
     params = bvnn.ScviParams(gene_likelihood=module.gene_likelihood)
-    vae = bvt.Vae(len(genes), len(cats), params)
+    vae = bvt.Vae(len(gene_ids), len(cats), params)
     state = module.state_dict()
     vae.load_state_dict({k: state[k].cpu() for k in vae.state_dict()}, strict=True)
     vae.eval()
@@ -73,7 +73,8 @@ def scvi_as_fit(
         model=vae,
         backend="torch",
         params=params,
-        genes=genes,
+        gene_ids=gene_ids,
+        batch_column="exp_id",
         batch_categories=cats,
         device="cpu",
     )
@@ -100,10 +101,13 @@ def main() -> None:
     cells = pd.read_csv(out / "cells.tsv", sep="\t")
     genes = pd.read_csv(out / "genes.tsv", sep="\t")
     store = (out / "store_path.txt").read_text().strip()
-    reader = bv.CellReader(store)
+    sc = bv.io.load_existing(Path(store).parent)
     store_cells = cells["store_idx"].to_numpy()
     store_genes = genes["store_idx"].to_numpy()
     batch = cells["exp_id"].astype(str).to_numpy()
+    sc.set_cells_to_keep(store_cells)
+    assert np.array_equal(sc.cells_to_keep, store_cells), "the cells were reordered"
+    gene_ids = np.asarray(sc.gene_ids(store_genes), dtype=str)
 
     rng = np.random.default_rng(SPLIT_SEED)
     perm = rng.permutation(len(cells))
@@ -141,10 +145,8 @@ def main() -> None:
                     a_full = adata.copy()
                     scvi.model.SCVI.setup_anndata(a_full, batch_key="exp_id")
                     latent = m.get_latent_representation(a_full)
-                    fit = scvi_as_fit(m.module.cpu(), store_genes, np.unique(batch))
-                    elbo = bvnn.scvi_elbo(
-                        fit, reader, store_cells[test_pos], batch[test_pos]
-                    )
+                    fit = scvi_as_fit(m.module.cpu(), gene_ids, np.unique(batch))
+                    elbo = bvnn.scvi_elbo(sc, fit, cells=store_cells[test_pos])
                 case "scvi_mlx":
                     import scvi
 
@@ -159,21 +161,20 @@ def main() -> None:
                     scvi.model.mlxSCVI.setup_anndata(a_full, batch_key="exp_id")
                     latent = np.asarray(m.get_latent_representation(a_full))
                 case "bv_torch" | "bv_mlx" | "bv_jax":
-                    fit = bvnn.train_scvi(
-                        reader,
-                        store_cells[train_pos],
-                        store_genes,
-                        batch[train_pos],
-                        params=params,
+                    # embeds too, so `train_s` carries one forward pass
+                    fit = bvnn.scvi(
+                        sc,
+                        "exp_id",
+                        genes=store_genes,
+                        train_cells=store_cells[train_pos],
+                        scvi_params=params,
                         backend=arm.removeprefix("bv_"),
                         device=args.jax_device if arm == "bv_jax" else args.device,
                         seed=seed,
                     )
                     train_s = time.perf_counter() - t0
-                    latent = bvnn.scvi_latent(fit, reader, store_cells, batch)
-                    elbo = bvnn.scvi_elbo(
-                        fit, reader, store_cells[test_pos], batch[test_pos]
-                    )
+                    latent = sc.cache.embeddings["scvi"]
+                    elbo = bvnn.scvi_elbo(sc, fit, cells=store_cells[test_pos])
                 case _:
                     raise ValueError(f"unknown arm {arm}")
 
