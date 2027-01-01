@@ -490,6 +490,7 @@ Pipelines: the preprocessing calls you repeat on every subset, written once.
 - `step_metacells`: Pipeline step for a meta cell generator.
 - `step_neighbours`: Pipeline step for `bixverse.graph.find_neighbours`.
 - `step_pca`: Pipeline step for `bixverse.pp.calculate_pca`.
+- `step_scanvi`: Pipeline step for `bixverse.nn.scanvi`. The fitted model is not kept.
 - `step_scvi`: Pipeline step for `bixverse.nn.scvi`. The fitted model is not kept.
 - `validate_pipeline`: Check that a pipeline can run on an object of class `cls`.
 
@@ -533,11 +534,18 @@ Minibatch iteration over a cell-major store.
 
 Neural network models trained straight off a bixverse store.
 
+- `ScanviFit`: A trained scANVI model plus what is needed to use it again.
+- `ScanviHistory`: Per-epoch training means, one entry per epoch.
+- `ScanviParams`: scANVI hyperparameters: those of `ScviParams` and three of its own.
 - `ScviFit`: A trained scVI model plus what is needed to use it again.
 - `ScviHistory`: Per-epoch training means, one entry per epoch.
 - `ScviParams`: scVI hyperparameters.
+- `load_scanvi`: Read a model written by `save_scanvi`.
 - `load_scvi`: Read a model written by `save_scvi`.
+- `save_scanvi`: Write a scANVI model to one `.npz`, readable without pickling.
 - `save_scvi`: Write a model to one `.npz`, readable without pickling.
+- `scanvi`: Train scANVI on partly labelled cells and label all of them.
+- `scanvi_predict`: Label and embed the kept cells with a trained scANVI.
 - `scvi`: Train scVI on the raw counts and embed the kept cells.
 - `scvi_elbo`: Mean per-cell negative ELBO and its two terms, at KL weight 1.
 - `scvi_embed`: Embed the kept cells with a trained model.

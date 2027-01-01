@@ -50,7 +50,16 @@ SYMBOL_COLUMNS = ("gene_name", "gene_symbols", "symbol", "feature_name", "column
 
 # the batch-corrected embeddings `bv.integrate`, `bv.annotate` and `bv.nn` write
 # shortcut: a fixed list, an embedding under another name is not asked about
-CORRECTED = ("harmony", "harmony_v1", "mnn", "cca", "rpca", "symphony", "scvi")
+CORRECTED = (
+    "harmony",
+    "harmony_v1",
+    "mnn",
+    "cca",
+    "rpca",
+    "symphony",
+    "scvi",
+    "scanvi",
+)
 
 ###############
 # Load and QC #

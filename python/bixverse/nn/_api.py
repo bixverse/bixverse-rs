@@ -34,11 +34,12 @@ SCVI_FORMAT: int = 1
 
 
 @beartype
-def _backend(name: Backend) -> Any:
+def _backend(name: Backend, *, scanvi: bool = False) -> Any:
     """Import a backend module, naming the extra when it is missing.
 
     Args:
         name: `"torch"`, `"mlx"` or `"jax"`.
+        scanvi: The module of scANVI rather than of scVI.
 
     Returns:
         The backend module.
@@ -49,27 +50,32 @@ def _backend(name: Backend) -> Any:
     try:
         match name:
             case "torch":
-                from . import _torch as mod
+                from . import _scanvi_torch, _torch
+
+                return _scanvi_torch if scanvi else _torch
             case "mlx":
-                from . import _mlx as mod
+                from . import _mlx, _scanvi_mlx
+
+                return _scanvi_mlx if scanvi else _mlx
             case "jax":
-                from . import _jax as mod
+                from . import _jax, _scanvi_jax
+
+                return _scanvi_jax if scanvi else _jax
     except ImportError as e:
         raise ImportError(
             f"the {name} backend needs `pip install bixverse[{name}]`"
         ) from e
-    return mod
 
 
 @beartype
-def _check_target(sc: ScOrScSubset, key_added: str) -> None:
+def _check_target(sc: ScOrScSubset, key_added: str, model_name: str) -> None:
     """Refuse what would only fail after the training.
 
     Raises:
         ValueError: If the store does not hold RNA counts, no cell is kept or
             `key_added` is reserved.
     """
-    check_rna_counts(sc, "scVI", refuse=False)
+    check_rna_counts(sc, model_name, refuse=False)
     if sc.n_cells == 0:
         raise ValueError("No cells are kept.")
     if key_added in RESERVED_EMBEDDINGS:
@@ -113,13 +119,13 @@ def _batch_labels(
 
 
 @beartype
-def _model_genes(sc: ScOrScSubset, fit: ScviFit) -> np.ndarray:
+def _model_genes(sc: ScOrScSubset, gene_ids: np.ndarray) -> np.ndarray:
     """0-based indices of the model's genes in this experiment.
 
     Raises:
         ValueError: If the experiment lacks one.
     """
-    wanted = [str(g) for g in fit.gene_ids]
+    wanted = gene_ids.tolist()
     missing = set(wanted).difference(sc.gene_ids())
     if missing:
         raise ValueError(
@@ -127,6 +133,66 @@ def _model_genes(sc: ScOrScSubset, fit: ScviFit) -> np.ndarray:
             f"experiment, e.g. '{min(missing)}'."
         )
     return sc.gene_indices(wanted)
+
+
+@beartype
+def _genes_to_model(sc: ScOrScSubset, genes: Selection | None) -> np.ndarray:
+    """Indices of the genes asked for, or of the HVGs.
+
+    Raises:
+        ValueError: If there are none.
+    """
+    selected = sc.map.hvg if genes is None else sc._resolve_genes(genes)
+    if selected is None or len(selected) == 0:
+        raise ValueError("No genes to model. Run bv.pp.find_hvg or pass genes.")
+    return selected
+
+
+@beartype
+def _batch_codes(categories: np.ndarray, labels: np.ndarray) -> np.ndarray:
+    """Codes of batch labels in a trained model's categories.
+
+    Raises:
+        ValueError: If the model was not trained on one of them.
+    """
+    unknown = np.setdiff1d(labels, categories)
+    if unknown.size:
+        raise ValueError(f"The model was not trained on batch '{unknown[0]}'.")
+    return np.searchsorted(categories, labels)
+
+
+@beartype
+def _training_counts(
+    sc: ScOrScSubset,
+    cells: np.ndarray,
+    genes: np.ndarray,
+    codes: np.ndarray,
+    *,
+    memory_gb: float | int,
+    hvg_file: Path | str | None,
+) -> tuple[CellCounts, CellCounts]:
+    """The counts to train on, and those of every kept cell to embed.
+
+    Args:
+        sc: The experiment.
+        cells: Store indices of the training cells.
+        genes: Store indices of the modelled genes.
+        codes: Batch code per training cell.
+        memory_gb: Memory the training counts may take.
+        hvg_file: File for the counts of the modelled genes, or `None`.
+
+    Returns:
+        `(training, kept)`. The rows of `training.cells` follow `cells`.
+    """
+    kept = sc.cells_to_keep
+    if hvg_file is None:
+        data = cell_counts(sc.reader, cells, genes, codes, memory_gb=float(memory_gb))
+        return data, cell_counts(sc.reader, kept, genes)
+    reader = open_hvg_file(sc.reader, kept, genes, Path(hvg_file))
+    columns = np.arange(len(genes), dtype=np.uint32)
+    rows = np.searchsorted(kept, cells).astype(np.uint32)
+    data = replace(cell_counts(reader, rows, columns, codes), block_shuffle=False)
+    return data, cell_counts(reader, np.arange(len(kept), dtype=np.uint32), columns)
 
 
 @beartype
@@ -208,27 +274,15 @@ def scvi(
         >>> fit = bv.nn.scvi(sc, "sample_id")
         >>> bv.graph.find_neighbours(sc, embd_to_use="scvi")
     """
-    _check_target(sc, key_added)
+    _check_target(sc, key_added, "scVI")
     mod = _backend(backend)
-    selected = sc.map.hvg if genes is None else sc._resolve_genes(genes)
-    if selected is None or len(selected) == 0:
-        raise ValueError("No genes to model. Run bv.pp.find_hvg or pass genes.")
+    selected = _genes_to_model(sc, genes)
     cells, labels = _batch_labels(sc, batch_column, train_cells)
     categories, codes = np.unique(labels, return_inverse=True)
     params = scvi_params or ScviParams()
-
-    kept = sc.cells_to_keep
-    if hvg_file is None:
-        data = cell_counts(
-            sc.reader, cells, selected, codes, memory_gb=float(memory_gb)
-        )
-        embedded = cell_counts(sc.reader, kept, selected)
-    else:
-        reader = open_hvg_file(sc.reader, kept, selected, Path(hvg_file))
-        columns = np.arange(len(selected), dtype=np.uint32)
-        rows = np.searchsorted(kept, cells).astype(np.uint32)
-        data = replace(cell_counts(reader, rows, columns, codes), block_shuffle=False)
-        embedded = cell_counts(reader, np.arange(len(kept), dtype=np.uint32), columns)
+    data, embedded = _training_counts(
+        sc, cells, selected, codes, memory_gb=memory_gb, hvg_file=hvg_file
+    )
     model, used_device, history = mod.train(
         data,
         len(categories),
@@ -273,8 +327,8 @@ def scvi_embed(sc: ScOrScSubset, fit: ScviFit, *, key_added: str = "scvi") -> No
         >>> fit = bv.nn.load_scvi("model.npz")
         >>> bv.nn.scvi_embed(sc, fit)
     """
-    _check_target(sc, key_added)
-    data = cell_counts(sc.reader, sc.cells_to_keep, _model_genes(sc, fit))
+    _check_target(sc, key_added, "scVI")
+    data = cell_counts(sc.reader, sc.cells_to_keep, _model_genes(sc, fit.gene_ids))
     _store_latent(sc, fit, data, key_added)
 
 
@@ -311,11 +365,8 @@ def scvi_elbo(
         >>> bv.nn.scvi_elbo(sc, fit, cells=held_out)
     """
     idx, labels = _batch_labels(sc, fit.batch_column, cells)
-    unknown = np.setdiff1d(labels, fit.batch_categories)
-    if unknown.size:
-        raise ValueError(f"The model was not trained on batch '{unknown[0]}'.")
-    codes = np.searchsorted(fit.batch_categories, labels)
-    data = cell_counts(sc.reader, idx, _model_genes(sc, fit), codes)
+    codes = _batch_codes(fit.batch_categories, labels)
+    data = cell_counts(sc.reader, idx, _model_genes(sc, fit.gene_ids), codes)
     out = _backend(fit.backend).evaluate(fit, data, seed=seed)
     recon, kl = float(out["reconstruction"].mean()), float(out["kl"].mean())
     return {"elbo": recon + kl, "reconstruction": recon, "kl": kl}
@@ -324,6 +375,49 @@ def scvi_elbo(
 ###############
 # Persistence #
 ###############
+
+
+@beartype
+def _write_model(
+    path: Path | str,
+    model_name: str,
+    state: dict[str, np.ndarray],
+    arrays: dict[str, np.ndarray],
+    meta: dict[str, Any],
+) -> None:
+    """Write weights, labelling arrays and JSON metadata to one `.npz`."""
+    meta = {"format": SCVI_FORMAT, "model": model_name} | meta
+    arrays = arrays | {f"weights/{k}": v for k, v in state.items()}
+    arrays["meta"] = np.frombuffer(json.dumps(meta).encode(), dtype=np.uint8)
+    with Path(path).open("wb") as fh:
+        np.savez(fh, **arrays)
+
+
+@beartype
+def _read_model(
+    path: Path | str, model_name: str
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, Any]]:
+    """Undo `_write_model`.
+
+    Returns:
+        `(state, arrays, meta)`.
+
+    Raises:
+        ValueError: If the file holds no such model of this format.
+    """
+    with np.load(Path(path), allow_pickle=False) as fh:
+        if "meta" not in fh:
+            raise ValueError(f"{path} is not a saved {model_name} model.")
+        meta = json.loads(fh["meta"].tobytes())
+        if meta.get("format") != SCVI_FORMAT or meta.get("model") != model_name:
+            raise ValueError(
+                f"{path} is not a saved {model_name} model of format {SCVI_FORMAT}."
+            )
+        arrays = {k: fh[k] for k in fh.files if k != "meta"}
+    prefix = "weights/"
+    names = [k for k in arrays if k.startswith(prefix)]
+    state = {k.removeprefix(prefix): arrays.pop(k) for k in names}
+    return state, arrays, meta
 
 
 @beartype
@@ -341,20 +435,18 @@ def save_scvi(fit: ScviFit, path: Path | str) -> None:
     Examples:
         >>> bv.nn.save_scvi(fit, "model.npz")
     """
-    state = _backend(fit.backend).to_state(fit.model)
-    arrays = {f"weights/{k}": v for k, v in state.items()}
-    arrays["gene_ids"] = fit.gene_ids
-    arrays["batch_categories"] = fit.batch_categories
-    meta = {
-        "format": SCVI_FORMAT,
-        "backend": fit.backend,
-        "batch_column": fit.batch_column,
-        "params": asdict(fit.params),
-        "history": asdict(fit.history),
-    }
-    arrays["meta"] = np.frombuffer(json.dumps(meta).encode(), dtype=np.uint8)
-    with Path(path).open("wb") as fh:
-        np.savez(fh, **arrays)
+    _write_model(
+        path,
+        "scVI",
+        _backend(fit.backend).to_state(fit.model),
+        {"gene_ids": fit.gene_ids, "batch_categories": fit.batch_categories},
+        {
+            "backend": fit.backend,
+            "batch_column": fit.batch_column,
+            "params": asdict(fit.params),
+            "history": asdict(fit.history),
+        },
+    )
 
 
 @beartype
@@ -379,22 +471,13 @@ def load_scvi(
     Examples:
         >>> fit = bv.nn.load_scvi("model.npz", backend="torch", device="cpu")
     """
-    with np.load(Path(path), allow_pickle=False) as fh:
-        if "meta" not in fh:
-            raise ValueError(f"{path} is not a saved scVI model.")
-        meta = json.loads(fh["meta"].tobytes())
-        if meta.get("format") != SCVI_FORMAT or "params" not in meta:
-            raise ValueError(
-                f"{path} is not a saved scVI model of format {SCVI_FORMAT}."
-            )
-        arrays = {k: fh[k] for k in fh.files if k != "meta"}
-    gene_ids, categories = arrays.pop("gene_ids"), arrays.pop("batch_categories")
+    state, arrays, meta = _read_model(path, "scVI")
     params = ScviParams(**meta["params"])
     name: Backend = backend or meta["backend"]
     model, used_device = _backend(name).from_state(
-        {k.removeprefix("weights/"): v for k, v in arrays.items()},
-        len(gene_ids),
-        len(categories),
+        state,
+        len(arrays["gene_ids"]),
+        len(arrays["batch_categories"]),
         params,
         device,
     )
@@ -402,9 +485,9 @@ def load_scvi(
         model=model,
         backend=name,
         params=params,
-        gene_ids=gene_ids,
+        gene_ids=arrays["gene_ids"],
         batch_column=meta["batch_column"],
-        batch_categories=categories,
+        batch_categories=arrays["batch_categories"],
         device=used_device,
         history=ScviHistory(**meta["history"]),
     )

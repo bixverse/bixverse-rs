@@ -114,7 +114,7 @@ class ScanVae(Vae):
         self.encoder_z2_z1 = _Encoder(params.n_latent, params, n_cov=n_labels)
         self.decoder_z1_z2 = _LatentDecoder(n_labels, params)
 
-    def __call__(
+    def __call__(  # ty: ignore[incompatible-method-override]
         self,
         x: mx.array,
         batch: mx.array,

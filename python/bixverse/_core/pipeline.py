@@ -52,7 +52,8 @@ from bixverse._core.single_cells import Selection, SingleCells
 from bixverse._core.subset import SingleCellsSubset
 from bixverse._validate import Verbose
 from bixverse.nn._api import scvi
-from bixverse.nn._params import Backend, ScviParams
+from bixverse.nn._params import Backend, ScanviParams, ScviFit, ScviParams
+from bixverse.nn._scanvi import scanvi
 from bixverse.params import (
     BbknnParams,
     FastmnnParams,
@@ -780,6 +781,65 @@ def step_scvi(
             "genes": genes,
             "train_cells": train_cells,
             "scvi_params": scvi_params,
+            "backend": backend,
+            "device": device,
+            "memory_gb": memory_gb,
+            "hvg_file": hvg_file,
+            "key_added": key_added,
+            "seed": seed,
+            "verbose": verbose,
+        },
+    )
+
+
+@beartype
+def step_scanvi(
+    label_column: str,
+    batch_column: str | None = None,
+    *,
+    unlabelled: str | None = None,
+    pretrained: ScviFit | None = None,
+    genes: Selection | None = None,
+    train_cells: Selection | None = None,
+    scanvi_params: ScanviParams | None = None,
+    backend: Backend | None = None,
+    device: str = "auto",
+    memory_gb: float | int = 8.0,
+    hvg_file: Path | str | None = None,
+    key_added: str = "scanvi",
+    seed: int = 42,
+    verbose: Verbose = True,
+) -> Step:
+    """Pipeline step for `bixverse.nn.scanvi`. The fitted model is not kept.
+
+    Args:
+        label_column: obs column with the labels, forwarded.
+        batch_column: obs column with the batch, forwarded.
+        unlabelled: The label that means unlabelled, forwarded.
+        pretrained: A scVI to start from, forwarded.
+        genes: Gene indices or ids to model, forwarded.
+        train_cells: Cells to train on, forwarded.
+        scanvi_params: The hyperparameters, forwarded.
+        backend: `"torch"`, `"mlx"` or `"jax"`, forwarded.
+        device: The device, forwarded.
+        memory_gb: Memory the training counts may take, forwarded.
+        hvg_file: File for the counts of the modelled genes, forwarded.
+        key_added: The embedding name to write, forwarded.
+        seed: Seed, forwarded.
+        verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
+            method has it, forwarded.
+    """
+    return Step(
+        "scanvi",
+        scanvi,
+        {
+            "label_column": label_column,
+            "batch_column": batch_column,
+            "unlabelled": unlabelled,
+            "pretrained": pretrained,
+            "genes": genes,
+            "train_cells": train_cells,
+            "scanvi_params": scanvi_params,
             "backend": backend,
             "device": device,
             "memory_gb": memory_gb,
