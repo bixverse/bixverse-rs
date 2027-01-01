@@ -33,7 +33,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 
-use crate::batch::{Layer, PreparedBatch, adopt_csr, densify, gene_subset};
+use crate::batch::{Layer, PreparedBatch, cut_batches, gene_subset};
 use crate::cache::{CountCache, PyCountCache};
 use crate::reader::PyCellReader;
 use py_common::convert::{CSlice, indptr_out};
@@ -61,6 +61,13 @@ const DEFAULT_PREFETCH: usize = 4;
 /// costs page cache, not decoded cells. Not tuned beyond holding hundreds of
 /// blocks.
 const SHUFFLE_POOL: usize = 32_768;
+
+/// Cells decoded in one read, rounded down to whole batches.
+///
+/// Spreading a read over the cores has a fixed cost, which outweighs the decode
+/// of a single minibatch. Larger reads dilute it, but hold more batches in
+/// memory and delay the first one.
+const READ_CELLS: usize = 2_048;
 
 ////////////////
 // Batch send //
@@ -275,10 +282,11 @@ impl PyCellLoader {
     fn __iter__(&self) -> PyCellLoaderIter {
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
 
-        // Whole batches, so cutting the pools cuts the same batches.
+        // Whole batches, so cutting the pools and reads cuts the same batches.
+        let read_size = (READ_CELLS / self.batch_size).max(1) * self.batch_size;
         let pool = match self.shuffle_block {
             Some(_) if self.shuffle => SHUFFLE_POOL.div_ceil(self.batch_size) * self.batch_size,
-            _ => self.batch_size,
+            _ => read_size,
         };
         let mut order;
         if self.shuffle {
@@ -314,24 +322,30 @@ impl PyCellLoader {
         let handle = std::thread::spawn(move || {
             let genes = genes.as_deref().map(Vec::as_slice);
             for cells in order.chunks(pool) {
-                if pool > batch_size && cache.is_none() {
+                if pool > read_size && cache.is_none() {
                     reader.prefetch_cells(cells);
                 }
-                for batch in cells.chunks(batch_size) {
-                    let msg = match &cache {
-                        Some(cache) => Ok(cache.dense(batch)),
-                        None => reader
-                            .read_cells_csr(batch, genes, &layer.as_data_layer())
-                            .map(if sparse { adopt_csr } else { densify }),
+                if let Some(cache) = &cache {
+                    for batch in cells.chunks(batch_size) {
+                        if sender.send(Ok(cache.dense(batch))).is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                for read in cells.chunks(read_size) {
+                    let batches = match reader.read_cells_csr(read, genes, &layer.as_data_layer()) {
+                        Ok(csr) => cut_batches(csr, read, batch_size, sparse),
+                        Err(e) => {
+                            let _ = sender.send(Err(e));
+                            return;
+                        }
                     };
-                    let msg = msg.map(|mut b| {
-                        b.cell_ids = batch.iter().map(|&i| i as u32).collect();
-                        b
-                    });
-                    let failed = msg.is_err();
-                    // A send error means the consumer went away; stop quietly.
-                    if sender.send(msg).is_err() || failed {
-                        return;
+                    for batch in batches {
+                        // The consumer went away; stop quietly.
+                        if sender.send(Ok(batch)).is_err() {
+                            return;
+                        }
                     }
                 }
             }

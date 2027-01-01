@@ -201,7 +201,7 @@ impl CountCache {
     ///
     /// ### Returns
     ///
-    /// The batch, its `cell_ids` left empty.
+    /// The batch.
     pub fn dense(&self, cells: &[usize]) -> PreparedBatch {
         let n_cols = self.genes.len();
         let mut raw = vec![0f32; cells.len() * n_cols];
@@ -210,7 +210,7 @@ impl CountCache {
             self.blocks[row / BLOCK_CELLS].scatter(row % BLOCK_CELLS, out);
         }
         PreparedBatch {
-            cell_ids: Vec::new(),
+            cell_ids: cells.iter().map(|&i| i as u32).collect(),
             raw: Some(raw),
             norm: None,
             indices: None,

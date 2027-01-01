@@ -250,3 +250,23 @@ def test_block_shuffle_visits_every_cell_once(reader, truth):
 def test_rejects_an_empty_shuffle_block(reader):
     with pytest.raises(ValueError, match="shuffle_block"):
         bv.CellLoader(reader, shuffle_block=0)
+
+
+@pytest.mark.parametrize("sparse", [True, False])
+@pytest.mark.parametrize("batch_size", [1, 7, 64, 3000])
+def test_batches_cut_from_one_read_hold_their_own_cells(tmp_path, batch_size, sparse):
+    path = tmp_path / "counts.bin"
+    truth = np.asarray(bv._bixverse._write_synthetic_store(str(path), 5000, 20, 0.3, 1))
+    loader = bv.CellLoader(
+        bv.CellReader(str(path)),
+        batch_size=batch_size,
+        seed=2,
+        layer="raw",
+        sparse=sparse,
+    )
+    batches = list(loader)
+    assert [len(b.cell_ids) for b in batches[:-1]] == [batch_size] * (len(loader) - 1)
+    ids = np.concatenate([b.cell_ids for b in batches])
+    np.testing.assert_array_equal(np.sort(ids), np.arange(5000))
+    rows = [b.scipy_csr().toarray() if sparse else b.raw for b in batches]
+    np.testing.assert_array_equal(np.vstack(rows), truth[ids])

@@ -9,14 +9,14 @@
 //! batch actually holds, which at typical droplet sparsity is roughly twenty
 //! times the memory traffic for the same information.
 //!
-//! The work is sequential on purpose. The reader already parallelises
-//! decompression across rayon workers; wrapping this pass in another rayon
-//! call would oversubscribe the pool with no throughput win.
+//! One read covers several batches, see [`cut_batches`]: a minibatch alone is too
+//! little work to spread over the cores.
 
 use bixverse_sc_data::store::{
     chunk::{DataLayerReturn, gene_subset_map},
     reader::CsrBatch,
 };
+use rayon::prelude::*;
 
 //////////////////
 // Layer select //
@@ -145,38 +145,80 @@ pub fn adopt_csr(batch: CsrBatch) -> PreparedBatch {
     }
 }
 
-/// Scatter a CSR batch into zero-filled dense row-major buffers.
+/// Cut the cells of one read into batches, in parallel over the batches.
 ///
 /// ### Params
 ///
-/// * `batch` - The batch as built by [`ParallelSparseReader::read_cells_csr`].
-///
-/// [`ParallelSparseReader::read_cells_csr`]: bixverse_sc_data::store::reader::ParallelSparseReader::read_cells_csr
+/// * `read` - Consecutive batches, read in one go.
+/// * `cells` - Store index of each row of `read`.
+/// * `batch_size` - Rows per batch. The last one takes what is left.
+/// * `sparse` - CSR batches when `true`, dense row-major ones when `false`.
 ///
 /// ### Returns
 ///
-/// A [`PreparedBatch`] with `indices` and `indptr` left `None`.
-pub fn densify(batch: CsrBatch) -> PreparedBatch {
-    let (n_rows, n_cols) = batch.shape;
-    let scatter = |values: Vec<f32>| {
-        let mut out = vec![0f32; n_rows * n_cols];
-        for (row, span) in batch.indptr.windows(2).enumerate() {
-            let span = span[0] as usize..span[1] as usize;
-            let out_row = &mut out[row * n_cols..(row + 1) * n_cols];
-            for (&col, &value) in batch.indices[span.clone()].iter().zip(&values[span]) {
-                out_row[col as usize] = value;
-            }
-        }
-        out
-    };
-
-    PreparedBatch {
-        cell_ids: Vec::new(),
-        raw: batch.data_raw.map(scatter),
-        norm: batch.data_norm.map(scatter),
-        indices: None,
-        indptr: None,
-        n_rows,
-        n_cols,
+/// The batches, in row order.
+pub fn cut_batches(
+    read: CsrBatch,
+    cells: &[usize],
+    batch_size: usize,
+    sparse: bool,
+) -> Vec<PreparedBatch> {
+    let ids = |cells: &[usize]| cells.iter().map(|&i| i as u32).collect();
+    if sparse && cells.len() <= batch_size {
+        return vec![PreparedBatch {
+            cell_ids: ids(cells),
+            ..adopt_csr(read)
+        }];
     }
+    let n_cols = read.shape.1;
+    cells
+        .par_chunks(batch_size)
+        .enumerate()
+        .map(|(k, cells)| {
+            let first = k * batch_size;
+            let indptr = &read.indptr[first..=first + cells.len()];
+            let span = indptr[0] as usize..indptr[cells.len()] as usize;
+            let layer = |values: &Option<Vec<f32>>| {
+                values.as_ref().map(|values| {
+                    if sparse {
+                        values[span.clone()].to_vec()
+                    } else {
+                        scatter(indptr, &read.indices, values, n_cols)
+                    }
+                })
+            };
+            PreparedBatch {
+                cell_ids: ids(cells),
+                raw: layer(&read.data_raw),
+                norm: layer(&read.data_norm),
+                indices: sparse.then(|| read.indices[span.clone()].to_vec()),
+                indptr: sparse.then(|| indptr.iter().map(|&p| p - indptr[0]).collect()),
+                n_rows: cells.len(),
+                n_cols,
+            }
+        })
+        .collect()
+}
+
+/// Scatter CSR rows into a zero-filled dense row-major buffer.
+///
+/// ### Params
+///
+/// * `indptr` - Row pointers of the rows, into `indices` and `values`.
+/// * `indices` - Column indices.
+/// * `values` - Values, one per column index.
+/// * `n_cols` - Columns of the dense buffer.
+///
+/// ### Returns
+///
+/// The buffer, `n_cols` values per row.
+fn scatter(indptr: &[u64], indices: &[u32], values: &[f32], n_cols: usize) -> Vec<f32> {
+    let mut out = vec![0f32; (indptr.len() - 1) * n_cols];
+    for (row, out) in indptr.windows(2).zip(out.chunks_exact_mut(n_cols.max(1))) {
+        let span = row[0] as usize..row[1] as usize;
+        for (&col, &value) in indices[span.clone()].iter().zip(&values[span]) {
+            out[col as usize] = value;
+        }
+    }
+    out
 }

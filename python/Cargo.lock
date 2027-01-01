@@ -757,6 +757,7 @@ dependencies = [
  "pyo3",
  "pythonize",
  "rand 0.10.5",
+ "rayon",
  "serde_json",
 ]
 
