@@ -7,6 +7,13 @@
 //! channel blocks the feeder, which is what stops a slow consumer from
 //! materialising the whole epoch in memory.
 //!
+//! A full shuffle reads single cells from all over the file. `shuffle_block`
+//! trades some randomness for locality: whole blocks of neighbouring cells are
+//! shuffled, and the cells of [`SHUFFLE_POOL`] worth of blocks are mixed before
+//! they are cut into batches. Each pool is announced to the reader, so it comes
+//! in as a few large reads. A [`CountCache`] takes the store out of the loop
+//! altogether.
+//!
 //! One feeder, not several. The reader's `read_cells_parallel` already
 //! saturates the rayon pool; a second feeder would nest rayon calls and
 //! oversubscribe the cores for no throughput gain. Prefetch depth buys
@@ -26,7 +33,8 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 
-use crate::batch::{GeneRemap, Layer, PreparedBatch, adopt_csr, gene_remap, prepare_dense};
+use crate::batch::{Layer, PreparedBatch, adopt_csr, densify, gene_subset};
+use crate::cache::{CountCache, PyCountCache};
 use crate::reader::PyCellReader;
 use py_common::convert::{CSlice, indptr_out};
 use py_common::error::BvErr;
@@ -46,6 +54,13 @@ const DEFAULT_BATCH_SIZE: usize = 256;
 /// a decode without pinning much memory: at 256 cells and 20k genes a sparse
 /// batch is a couple of MB, so the whole queue costs single-digit MB.
 const DEFAULT_PREFETCH: usize = 4;
+
+/// Cells mixed at a time under `shuffle_block`, rounded up to whole batches.
+///
+/// A larger pool mixes blocks from more places in the file into each batch. It
+/// costs page cache, not decoded cells. Not tuned beyond holding hundreds of
+/// blocks.
+const SHUFFLE_POOL: usize = 32_768;
 
 ////////////////
 // Batch send //
@@ -124,10 +139,12 @@ pub struct PyCellLoader {
     prefetch: usize,
     /// Whether a trailing partial batch is dropped.
     drop_last: bool,
-    /// Total genes, cached so the feeder does not touch the header.
-    n_genes: usize,
     /// Gene subset to keep, shared with each feeder. `None` keeps every gene.
-    remap: Option<Arc<GeneRemap>>,
+    genes: Option<Arc<Vec<usize>>>,
+    /// Neighbouring cells shuffled as one block. `None` shuffles single cells.
+    shuffle_block: Option<usize>,
+    /// Counts in memory, read instead of the store.
+    cache: Option<Arc<CountCache>>,
     /// Epochs started so far, mixed into the shuffle seed.
     epoch: AtomicU64,
 }
@@ -150,6 +167,10 @@ impl PyCellLoader {
     /// * `drop_last` - Drop a trailing partial batch.
     /// * `genes` - Optional store gene indices to keep, as a contiguous
     ///   `uint32` array. Output columns follow its order.
+    /// * `shuffle_block` - Shuffle blocks of this many neighbours in `indices`
+    ///   rather than single cells.
+    /// * `cache` - Counts in memory to serve the batches from. Needs
+    ///   `layer = "raw"`, `sparse = false`, and covers `genes` and `indices`.
     ///
     /// ### Returns
     ///
@@ -167,6 +188,8 @@ impl PyCellLoader {
         prefetch = DEFAULT_PREFETCH,
         drop_last = false,
         genes = None,
+        shuffle_block = None,
+        cache = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -180,42 +203,43 @@ impl PyCellLoader {
         prefetch: usize,
         drop_last: bool,
         genes: Option<PyReadonlyArray1<'_, u32>>,
+        shuffle_block: Option<usize>,
+        cache: Option<&PyCountCache>,
     ) -> PyResult<Self> {
-        if !reader.cell_based {
-            return Err(BvErr::from(ScDataErrors::ReaderModeMismatch {
-                actual: "gene-based",
-                requested: "cell-based",
-            })
-            .into());
-        }
         if batch_size == 0 {
             return Err(PyValueError::new_err("batch_size must be positive"));
         }
         if prefetch == 0 {
             return Err(PyValueError::new_err("prefetch must be positive"));
         }
+        if shuffle_block == Some(0) {
+            return Err(PyValueError::new_err("shuffle_block must be positive"));
+        }
 
         let layer = Layer::parse(layer).map_err(PyValueError::new_err)?;
 
-        let slice = indices.c_slice()?;
-        let total_cells = reader.total_cells;
-        if let Some(&bad) = slice.iter().find(|&&i| i as usize >= total_cells) {
-            return Err(PyValueError::new_err(format!(
-                "cell index {bad} is out of range for a store of {total_cells} cells"
-            )));
-        }
-
-        let remap = genes
-            .map(|g| -> PyResult<Arc<GeneRemap>> {
-                let remap =
-                    gene_remap(g.c_slice()?, reader.total_genes).map_err(PyValueError::new_err)?;
-                Ok(Arc::new(remap))
-            })
+        let indices = reader.check_cells(indices.c_slice()?)?;
+        let genes = genes
+            .map(|g| gene_subset(g.c_slice()?, reader.total_genes).map_err(PyValueError::new_err))
             .transpose()?;
+        if let Some(cache) = cache {
+            if layer != Layer::Raw || sparse {
+                return Err(PyValueError::new_err(
+                    "a count cache serves dense raw batches only",
+                ));
+            }
+            if genes.as_ref() != Some(&cache.inner.genes)
+                || !indices.iter().all(|&i| cache.inner.contains(i))
+            {
+                return Err(PyValueError::new_err(
+                    "the count cache covers other cells or genes",
+                ));
+            }
+        }
 
         Ok(Self {
             reader: Arc::clone(&reader.inner),
-            indices: slice.iter().map(|&i| i as usize).collect(),
+            indices,
             batch_size,
             shuffle,
             seed,
@@ -223,8 +247,9 @@ impl PyCellLoader {
             sparse,
             prefetch,
             drop_last,
-            n_genes: reader.total_genes,
-            remap,
+            genes: genes.map(Arc::new),
+            shuffle_block,
+            cache: cache.map(|c| Arc::clone(&c.inner)),
             epoch: AtomicU64::new(0),
         })
     }
@@ -250,11 +275,31 @@ impl PyCellLoader {
     fn __iter__(&self) -> PyCellLoaderIter {
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
 
-        let mut order = self.indices.clone();
+        // Whole batches, so cutting the pools cuts the same batches.
+        let pool = match self.shuffle_block {
+            Some(_) if self.shuffle => SHUFFLE_POOL.div_ceil(self.batch_size) * self.batch_size,
+            _ => self.batch_size,
+        };
+        let mut order;
         if self.shuffle {
             let base = self.seed.unwrap_or_else(rand::random);
             let mut rng = StdRng::seed_from_u64(base ^ epoch);
-            order.shuffle(&mut rng);
+            match self.shuffle_block {
+                Some(block) => {
+                    let mut blocks: Vec<&[usize]> = self.indices.chunks(block).collect();
+                    blocks.shuffle(&mut rng);
+                    order = blocks.concat();
+                    for cells in order.chunks_mut(pool) {
+                        cells.shuffle(&mut rng);
+                    }
+                }
+                None => {
+                    order = self.indices.clone();
+                    order.shuffle(&mut rng);
+                }
+            }
+        } else {
+            order = self.indices.clone();
         }
         if self.drop_last {
             order.truncate((order.len() / self.batch_size) * self.batch_size);
@@ -262,33 +307,32 @@ impl PyCellLoader {
 
         let (sender, receiver) = bounded::<BatchMsg>(self.prefetch);
         let reader = Arc::clone(&self.reader);
-        let (batch_size, n_genes, layer, sparse) =
-            (self.batch_size, self.n_genes, self.layer, self.sparse);
-        let remap = self.remap.clone();
+        let (batch_size, layer, sparse) = (self.batch_size, self.layer, self.sparse);
+        let genes = self.genes.clone();
+        let cache = self.cache.clone();
 
         let handle = std::thread::spawn(move || {
-            for batch in order.chunks(batch_size) {
-                // The sparse path goes through the crate's fused reader, which
-                // walks the decompressed bytes once instead of building a
-                // `CsrCellChunk` per cell and copying out of it again.
-                let msg = if sparse {
-                    let genes = remap.as_deref().map(|r| r.genes.as_slice());
-                    reader
-                        .read_cells_csr(batch, genes, &layer.as_data_layer())
-                        .map(adopt_csr)
-                } else {
-                    reader
-                        .read_cells_parallel(batch)
-                        .map(|chunks| prepare_dense(&chunks, n_genes, remap.as_deref(), layer))
-                };
-                let msg = msg.map(|mut b| {
-                    b.cell_ids = batch.iter().map(|&i| i as u32).collect();
-                    b
-                });
-                let failed = msg.is_err();
-                // A send error means the consumer went away; stop quietly.
-                if sender.send(msg).is_err() || failed {
-                    break;
+            let genes = genes.as_deref().map(Vec::as_slice);
+            for cells in order.chunks(pool) {
+                if pool > batch_size && cache.is_none() {
+                    reader.prefetch_cells(cells);
+                }
+                for batch in cells.chunks(batch_size) {
+                    let msg = match &cache {
+                        Some(cache) => Ok(cache.dense(batch)),
+                        None => reader
+                            .read_cells_csr(batch, genes, &layer.as_data_layer())
+                            .map(if sparse { adopt_csr } else { densify }),
+                    };
+                    let msg = msg.map(|mut b| {
+                        b.cell_ids = batch.iter().map(|&i| i as u32).collect();
+                        b
+                    });
+                    let failed = msg.is_err();
+                    // A send error means the consumer went away; stop quietly.
+                    if sender.send(msg).is_err() || failed {
+                        return;
+                    }
                 }
             }
         });

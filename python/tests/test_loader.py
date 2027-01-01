@@ -1,5 +1,7 @@
 """Batching, shuffling and the CSR contract."""
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -186,3 +188,65 @@ def test_rejects_repeated_genes(reader):
 def test_rejects_out_of_range_genes(reader):
     with pytest.raises(ValueError, match="out of range"):
         bv.CellLoader(reader, genes=np.array([N_GENES], dtype=np.uint32))
+
+
+def _cache(reader, cells, genes, max_bytes=10**9):
+    return bv._bixverse.CountCache.build(reader, cells, genes, max_bytes)
+
+
+def test_cached_counts_give_the_batches_of_the_store(reader):
+    cells = np.array([190, 5, 9, 2, 150, 77, 31], dtype=np.uint32)
+    genes = np.array([40, 3, 17, 0, 49], dtype=np.uint32)
+    kwargs: dict[str, Any] = {
+        "batch_size": 3,
+        "seed": 5,
+        "layer": "raw",
+        "sparse": False,
+    }
+    stored = bv.CellLoader(reader, cells, genes=genes, **kwargs)
+    cached = bv.CellLoader(
+        reader, cells, genes=genes, cache=_cache(reader, cells, genes), **kwargs
+    )
+    for a, b in zip(stored, cached, strict=True):
+        np.testing.assert_array_equal(a.cell_ids, b.cell_ids)
+        np.testing.assert_array_equal(a.raw, b.raw)
+
+
+def test_count_cache_reports_size_and_empty_cells(reader, truth):
+    cells = np.arange(N_CELLS, dtype=np.uint32)
+    genes = np.array([0, 1], dtype=np.uint32)
+    cache = _cache(reader, cells, genes)
+    np.testing.assert_array_equal(
+        cache.empty_cells, np.flatnonzero(truth[:, :2].sum(axis=1) == 0)
+    )
+    assert cache.n_bytes > 0
+    assert _cache(reader, cells, genes, cache.n_bytes) is not None
+    assert _cache(reader, cells, genes, cache.n_bytes - 1) is None
+
+
+def test_count_cache_refuses_other_cells_genes_and_layers(reader):
+    cells, genes = np.arange(10, dtype=np.uint32), np.arange(5, dtype=np.uint32)
+    cache = _cache(reader, cells, genes)
+    with pytest.raises(ValueError, match="other cells or genes"):
+        bv.CellLoader(reader, genes=genes, layer="raw", sparse=False, cache=cache)
+    with pytest.raises(ValueError, match="other cells or genes"):
+        bv.CellLoader(reader, cells, layer="raw", sparse=False, cache=cache)
+    with pytest.raises(ValueError, match="dense raw"):
+        bv.CellLoader(reader, cells, genes=genes, cache=cache)
+
+
+def test_block_shuffle_visits_every_cell_once(reader, truth):
+    loader = bv.CellLoader(
+        reader, batch_size=33, seed=7, layer="raw", sparse=False, shuffle_block=8
+    )
+    batches = list(loader)
+    assert [len(b.cell_ids) for b in batches] == [33] * 6 + [2]
+    ids = np.concatenate([b.cell_ids for b in batches])
+    assert not np.array_equal(ids, np.arange(N_CELLS))
+    np.testing.assert_array_equal(np.sort(ids), np.arange(N_CELLS))
+    np.testing.assert_array_equal(np.vstack([b.raw for b in batches]), truth[ids])
+
+
+def test_rejects_an_empty_shuffle_block(reader):
+    with pytest.raises(ValueError, match="shuffle_block"):
+        bv.CellLoader(reader, shuffle_block=0)

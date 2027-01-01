@@ -14,7 +14,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::batch::{Layer, adopt_csr, gene_remap};
+use crate::batch::{Layer, adopt_csr, gene_subset};
 use py_common::convert::{CSlice, indptr_out};
 use py_common::error::BvErr;
 
@@ -33,6 +33,35 @@ pub struct PyCellReader {
     pub(crate) total_genes: usize,
     /// Whether the store is cell-major (CSR) rather than gene-major (CSC).
     pub(crate) cell_based: bool,
+}
+
+impl PyCellReader {
+    /// Check a cell selection against a cell-major store.
+    ///
+    /// ### Params
+    ///
+    /// * `cells` - Store cell indices.
+    ///
+    /// ### Returns
+    ///
+    /// The cells as `usize`, or an exception for a gene-major store or an
+    /// out-of-range index.
+    pub(crate) fn check_cells(&self, cells: &[u32]) -> PyResult<Vec<usize>> {
+        if !self.cell_based {
+            return Err(BvErr::from(ScDataErrors::ReaderModeMismatch {
+                actual: "gene-based",
+                requested: "cell-based",
+            })
+            .into());
+        }
+        let total_cells = self.total_cells;
+        if let Some(&bad) = cells.iter().find(|&&i| i as usize >= total_cells) {
+            return Err(PyValueError::new_err(format!(
+                "cell index {bad} is out of range for a store of {total_cells} cells"
+            )));
+        }
+        Ok(cells.iter().map(|&i| i as usize).collect())
+    }
 }
 
 #[pymethods]
@@ -113,13 +142,6 @@ impl PyCellReader {
         layer: &str,
         genes: Option<PyReadonlyArray1<'py, u32>>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        if !self.cell_based {
-            return Err(BvErr::from(ScDataErrors::ReaderModeMismatch {
-                actual: "gene-based",
-                requested: "cell-based",
-            })
-            .into());
-        }
         let layer = match Layer::parse(layer).map_err(PyValueError::new_err)? {
             Layer::Both => {
                 return Err(PyValueError::new_err(
@@ -129,23 +151,16 @@ impl PyCellReader {
             l => l,
         };
 
-        let total_cells = self.total_cells;
-        let cells: Vec<usize> = cells.c_slice()?.iter().map(|&i| i as usize).collect();
-        if let Some(&bad) = cells.iter().find(|&&i| i >= total_cells) {
-            return Err(PyValueError::new_err(format!(
-                "cell index {bad} is out of range for a store of {total_cells} cells"
-            )));
-        }
-        let remap = genes
-            .map(|g| gene_remap(g.c_slice()?, self.total_genes).map_err(PyValueError::new_err))
+        let cells = self.check_cells(cells.c_slice()?)?;
+        let genes = genes
+            .map(|g| gene_subset(g.c_slice()?, self.total_genes).map_err(PyValueError::new_err))
             .transpose()?;
 
         let reader = Arc::clone(&self.inner);
         let batch = py
             .detach(|| {
-                let genes = remap.as_ref().map(|r| r.genes.as_slice());
                 reader
-                    .read_cells_csr(&cells, genes, &layer.as_data_layer())
+                    .read_cells_csr(&cells, genes.as_deref(), &layer.as_data_layer())
                     .map(adopt_csr)
             })
             .map_err(BvErr::from)?;

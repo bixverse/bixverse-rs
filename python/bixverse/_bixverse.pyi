@@ -54,9 +54,21 @@ class CellLoader:
         prefetch: int = ...,
         drop_last: bool = ...,
         genes: np.ndarray | None = ...,
+        shuffle_block: int | None = ...,
+        cache: CountCache | None = ...,
     ) -> None: ...
     def __len__(self) -> int: ...
     def __iter__(self) -> CellLoaderIter: ...
+
+class CountCache:
+    @staticmethod
+    def build(
+        reader: CellReader, cells: np.ndarray, genes: np.ndarray, max_bytes: int
+    ) -> CountCache | None: ...
+    @property
+    def n_bytes(self) -> int: ...
+    @property
+    def empty_cells(self) -> np.ndarray: ...
 
 def _write_synthetic_store(
     path: str,
