@@ -47,6 +47,7 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - scVI: scvi.md
+  - scANVI: scanvi.md
   - Vignettes:
       - Getting started:
           - Design choices: vignettes/design_single_cell.ipynb
@@ -63,6 +64,7 @@ nav:
           - Ambient RNA removal: vignettes/cell_sweep.ipynb
           - Batch correction: vignettes/single_cell_batch_corrections.ipynb
           - Clustering and annotation: vignettes/cell_type_annotation.ipynb
+          - Label transfer with scANVI: vignettes/scanvi_label_transfer.ipynb
           - Subsets and per-group pipelines: vignettes/single_cell_subsets.ipynb
           - Meta cells: vignettes/meta_cells.ipynb
           - Multi-modal analysis: vignettes/multi_modal_single_cells.ipynb

@@ -106,6 +106,7 @@ def test_step_arguments_bind_up_front():
         (pipeline.step_bbknn, integrate.bbknn, ()),
         (pipeline.step_fast_mnn, integrate.fast_mnn, ()),
         (pipeline.step_scvi, nn.scvi, ()),
+        (pipeline.step_scanvi, nn.scanvi, ()),
     ],
 )
 def test_step_defaults_match_their_functions(step, fn, skip):

@@ -76,8 +76,8 @@ shuffled minibatches, sparse CSR by default. A feeder thread decodes ahead of
 your training step with the GIL released, so there is no Python-side decode
 and no materialised experiment.
 
-`bixverse.nn` builds on it: a barebone scVI that trains straight off a store,
-on torch, MLX or JAX. See [scVI](scvi.md).
+`bixverse.nn` builds on it: barebone scVI and scANVI that train straight off a store,
+on torch, MLX or JAX. See [scVI](scvi.md) and [scANVI](scanvi.md).
 
 ## GPU wheel
 

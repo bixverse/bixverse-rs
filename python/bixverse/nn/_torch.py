@@ -15,15 +15,13 @@ from __future__ import annotations
 
 import collections
 import itertools
-import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 import numpy as np
 import torch
 from beartype import beartype
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 - torch convention
-from tqdm.auto import tqdm
 
 from .._validate import Verbose
 from ._data import CellCounts, iterate_counts
@@ -32,11 +30,9 @@ from ._params import (
     ScviFit,
     ScviHistory,
     ScviParams,
-    kl_weight,
     resolve_max_epochs,
 )
-
-logger = logging.getLogger(__name__)
+from ._train import run_epochs
 
 ###########
 # Globals #
@@ -145,6 +141,12 @@ def kl_normal_std(qz_m: torch.Tensor, qz_v: torch.Tensor) -> torch.Tensor:
     return (0.5 * (var_ratio + qz_m.pow(2) - 1 - var_ratio.log())).sum(-1)
 
 
+@beartype
+def draw_normal(mean: torch.Tensor, var: torch.Tensor) -> torch.Tensor:
+    """A reparameterised draw from N(mean, var)."""
+    return mean + var.sqrt() * torch.randn_like(mean)
+
+
 #############
 # Modules   #
 #############
@@ -185,12 +187,12 @@ class _FcLayers(nn.Module):
             blocks.append((f"Layer {i}", nn.Sequential(*parts)))
         self.fc_layers = nn.Sequential(collections.OrderedDict(blocks))
 
-    def forward(self, x: torch.Tensor, cov: torch.Tensor | None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cov: torch.Tensor | None = None) -> torch.Tensor:
         """Run the stack.
 
         Args:
             x: Input, `(n, n_in)`.
-            cov: One-hot batch, `(n, n_cov)`, or `None` when `n_cov == 0`.
+            cov: One-hot codes, `(n, n_cov)`, or `None` when `n_cov == 0`.
 
         Returns:
             Activations, `(n, n_out)`.
@@ -203,32 +205,39 @@ class _FcLayers(nn.Module):
 
 
 class _Encoder(nn.Module):
-    """q(z | x): blind to batch, as scvi-tools' default `encode_covariates=False`."""
+    """Normal posterior of a latent: q(z | x), or q(z2 | z1, y) in scANVI.
 
-    def __init__(self, n_input: int, params: ScviParams) -> None:
+    q(z | x) is blind to batch, as scvi-tools' default `encode_covariates=False`.
+    """
+
+    def __init__(self, n_input: int, params: ScviParams, n_cov: int = 0) -> None:
         """Build the encoder.
 
         Args:
-            n_input: Genes.
+            n_input: Input width, the genes for q(z | x).
             params: Hyperparameters.
+            n_cov: One-hot width injected per layer, 0 for none.
         """
         super().__init__()
         self.encoder = _FcLayers(
-            n_input, params.n_hidden, 0, params, params.dropout_rate
+            n_input, params.n_hidden, n_cov, params, params.dropout_rate
         )
         self.mean_encoder = nn.Linear(params.n_hidden, params.n_latent)
         self.var_encoder = nn.Linear(params.n_hidden, params.n_latent)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, cov: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Posterior parameters.
 
         Args:
-            x: `log1p` counts, `(n, g)`.
+            x: Input, `(n, n_input)`: `log1p` counts for q(z | x).
+            cov: One-hot codes, or `None` when `n_cov == 0`.
 
         Returns:
             `(mean, variance)`, each `(n, n_latent)`.
         """
-        q = self.encoder(x, None)
+        q = self.encoder(x, cov)
         return self.mean_encoder(q), torch.exp(self.var_encoder(q)) + VAR_EPS
 
 
@@ -304,6 +313,32 @@ class Vae(nn.Module):
             return None
         return F.one_hot(batch, self.n_batch).float()
 
+    def autoencode(
+        self, x: torch.Tensor, batch: torch.Tensor, sample: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode, draw z and decode.
+
+        Args:
+            x: Raw counts, `(n, g)`.
+            batch: Batch codes, `(n,)`.
+            sample: Decode a draw of z rather than the posterior mean.
+
+        Returns:
+            `(qz_m, qz_v, z, reconstruction)`, the last one per cell.
+        """
+        library = torch.log(x.sum(1, keepdim=True))
+        qz_m, qz_v = self.z_encoder(torch.log1p(x))
+        z = draw_normal(qz_m, qz_v) if sample else qz_m
+        px_scale, px_dropout = self.decoder(z, self._one_hot(batch))
+        px_rate = torch.exp(library) * px_scale
+        theta = torch.exp(self.px_r)
+        lgamma_x1 = torch.lgamma(x + 1)
+        if px_dropout is None:
+            log_px = log_nb_positive(x, px_rate, theta, lgamma_x1)
+        else:
+            log_px = log_zinb_positive(x, px_rate, theta, px_dropout, lgamma_x1)
+        return qz_m, qz_v, z, -log_px.sum(-1)
+
     def forward(
         self, x: torch.Tensor, batch: torch.Tensor, kl_w: float, sample: bool = True
     ) -> dict[str, torch.Tensor]:
@@ -320,18 +355,7 @@ class Vae(nn.Module):
             `loss` (scalar, the mean over cells of reconstruction plus weighted
             KL), and per-cell `reconstruction`, `kl` and the posterior mean `qz_m`.
         """
-        library = torch.log(x.sum(1, keepdim=True))
-        qz_m, qz_v = self.z_encoder(torch.log1p(x))
-        z = qz_m + qz_v.sqrt() * torch.randn_like(qz_m) if sample else qz_m
-        px_scale, px_dropout = self.decoder(z, self._one_hot(batch))
-        px_rate = torch.exp(library) * px_scale
-        theta = torch.exp(self.px_r)
-        lgamma_x1 = torch.lgamma(x + 1)
-        if px_dropout is None:
-            log_px = log_nb_positive(x, px_rate, theta, lgamma_x1)
-        else:
-            log_px = log_zinb_positive(x, px_rate, theta, px_dropout, lgamma_x1)
-        reconstruction = -log_px.sum(-1)
+        qz_m, qz_v, _, reconstruction = self.autoencode(x, batch, sample)
         kl = kl_normal_std(qz_m, qz_v)
         return {
             "loss": torch.mean(reconstruction + kl_w * kl),
@@ -394,6 +418,66 @@ def _batches(
 
 
 @beartype
+def fit_model(
+    model: Vae,
+    batches: Callable[[int], Iterable[tuple[torch.Tensor, ...]]],
+    history: ScviHistory,
+    *,
+    params: ScviParams,
+    n_epochs: int,
+    model_name: str,
+    verbose: Verbose,
+) -> None:
+    """Optimise a model in place with a plain Adam loop, leaving it in eval mode.
+
+    Args:
+        model: The model, on its device. Called on each batch and the KL weight.
+        batches: The training batches of an epoch, counts first.
+        history: Filled with the terms the model returns under its names.
+        params: Hyperparameters.
+        n_epochs: Epochs to run.
+        model_name: Shown on the progress bar.
+        verbose: As for `run_epochs`.
+    """
+    optimiser = torch.optim.Adam(
+        model.parameters(),
+        lr=params.lr,
+        eps=params.eps,
+        weight_decay=params.weight_decay,
+    )
+    terms = history.terms()
+
+    def run_epoch(epoch: int, kl_w: float) -> tuple[torch.Tensor, int]:
+        """One pass over the cells."""
+        totals = torch.zeros(len(terms), device=model.px_r.device)
+        n_seen = 0
+        for batch in batches(epoch):
+            n = batch[0].shape[0]
+            if n < MIN_TRAIN_BATCH:
+                continue
+            out = model(*batch, kl_w)
+            optimiser.zero_grad(set_to_none=True)
+            out["loss"].backward()
+            optimiser.step()
+            # Accumulate on device: a `.item()` per step would sync every batch.
+            values = [out[name].detach() for name in terms]
+            totals += torch.stack([v.sum() if v.ndim else v * n for v in values])
+            n_seen += n
+        return totals, n_seen
+
+    model.train()
+    run_epochs(
+        run_epoch,
+        history,
+        n_epochs=n_epochs,
+        n_epochs_kl_warmup=params.n_epochs_kl_warmup,
+        model_name=model_name,
+        verbose=verbose,
+    )
+    model.eval()
+
+
+@beartype
 def train(
     data: CellCounts,
     n_batch: int,
@@ -403,7 +487,7 @@ def train(
     seed: int,
     verbose: Verbose,
 ) -> tuple[Vae, str, ScviHistory]:
-    """Fit scVI with a plain Adam loop.
+    """Fit scVI.
 
     Args:
         data: The cells to train on.
@@ -411,63 +495,27 @@ def train(
         params: Hyperparameters.
         device: Device string, see `resolve_device`.
         seed: Seeds the initialisation, the sampling and the shuffle.
-        verbose: `0` (`False`) silent, `1` (`True`) a progress bar over the epochs,
-            `2` also logs the loss per epoch.
+        verbose: As for `run_epochs`.
 
     Returns:
-        The fitted model, in eval mode.
+        The fitted model in eval mode, its device and the history.
     """
     dev = resolve_device(device)
     torch.manual_seed(seed)
     model = Vae(len(data.genes), n_batch, params).to(dev)
-    optimiser = torch.optim.Adam(
-        model.parameters(),
-        lr=params.lr,
-        eps=params.eps,
-        weight_decay=params.weight_decay,
-    )
-    n_epochs = resolve_max_epochs(params, len(data.cells))
     history = ScviHistory()
-
-    model.train()
-    bar = tqdm(range(n_epochs), desc="Training scVI", disable=not verbose)
-    for epoch in bar:
-        kl_w = kl_weight(epoch, params.n_epochs_kl_warmup)
-        totals = torch.zeros(3, device=dev)
-        n_seen = 0
-        for x, b in _batches(
-            data,
-            dev,
-            batch_size=params.batch_size,
-            shuffle=True,
-            seed=seed + epoch,
-        ):
-            if x.shape[0] < MIN_TRAIN_BATCH:
-                continue
-            out = model(x, b, kl_w)
-            optimiser.zero_grad(set_to_none=True)
-            out["loss"].backward()
-            optimiser.step()
-            n = x.shape[0]
-            # Accumulate on device: a `.item()` per step would sync every batch.
-            totals += torch.stack(
-                (
-                    out["loss"].detach() * n,
-                    out["reconstruction"].detach().sum(),
-                    out["kl"].detach().sum(),
-                )
-            )
-            n_seen += n
-        loss, recon, kl = (totals / max(n_seen, 1)).tolist()
-        history.loss.append(loss)
-        history.reconstruction.append(recon)
-        history.kl.append(kl)
-        history.kl_weight.append(kl_w)
-        bar.set_postfix_str(f"loss={loss:.2f}")
-        if verbose > 1:
-            logger.info("epoch %d/%d: loss %.2f", epoch + 1, n_epochs, loss)
-
-    return model.eval(), str(dev), history
+    fit_model(
+        model,
+        lambda epoch: _batches(
+            data, dev, batch_size=params.batch_size, shuffle=True, seed=seed + epoch
+        ),
+        history,
+        params=params,
+        n_epochs=resolve_max_epochs(params, len(data.cells)),
+        model_name="scVI",
+        verbose=verbose,
+    )
+    return model, str(dev), history
 
 
 @beartype
@@ -538,6 +586,22 @@ def to_state(model: Vae) -> dict[str, np.ndarray]:
 
 
 @beartype
+def load_weights(model: Vae, state: dict[str, np.ndarray]) -> None:
+    """Copy `to_state` output into a model of the same layout.
+
+    Args:
+        model: The model, changed in place.
+        state: The weights.
+    """
+    # momentum is fixed, so BatchNorm never reads the batch counter left out
+    counters = {
+        k: v for k, v in model.state_dict().items() if k.endswith("num_batches_tracked")
+    }
+    weights = {k: torch.from_numpy(v.copy()) for k, v in state.items()}
+    model.load_state_dict(weights | counters, strict=True)
+
+
+@beartype
 def from_state(
     state: dict[str, np.ndarray],
     n_input: int,
@@ -559,10 +623,5 @@ def from_state(
     """
     dev = resolve_device(device)
     model = Vae(n_input, n_batch, params)
-    # momentum is fixed, so BatchNorm never reads the batch counter left out
-    counters = {
-        k: v for k, v in model.state_dict().items() if k.endswith("num_batches_tracked")
-    }
-    weights = {k: torch.from_numpy(v.copy()) for k, v in state.items()}
-    model.load_state_dict(weights | counters, strict=True)
+    load_weights(model, state)
     return model.to(dev).eval(), str(dev)

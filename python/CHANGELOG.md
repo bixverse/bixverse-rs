@@ -28,7 +28,10 @@ counts exceed `memory_gb`.
 - `hvg_file=` in `bv.nn.scvi` writes the counts of the modelled genes to a small file
   and trains off that in a full shuffle. Later runs on the same cells and genes use
   it again.
-- `bv.pipeline.step_scvi`.
+- `bv.nn.scanvi` trains scANVI on partly labelled cells, optionally from a trained
+  scVI, and writes the predicted labels to obs. `bv.nn.scanvi_predict` labels another
+  experiment, `bv.nn.save_scanvi` and `bv.nn.load_scanvi` keep the model.
+- `bv.pipeline.step_scvi` and `bv.pipeline.step_scanvi`.
 - `bv.CellLoader` takes `shuffle_block=` to shuffle blocks of neighbouring cells, for
   stores larger than memory.
 
