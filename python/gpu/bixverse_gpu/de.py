@@ -55,7 +55,8 @@ def nebula(
         genes_to_use: 0-based gene indices or ids. `None` fits every gene.
         cells_to_use: 0-based cell indices or ids to fit. `None` takes the kept
             cells.
-        offset: Strictly positive scaling per cell. `None` uses the library
+        offset: Strictly positive scaling per cell, not to be combined with
+            `nebula_params.norm_method`. `None` uses the library
             sizes.
         nebula_params: The parameters. `None` uses the defaults.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the

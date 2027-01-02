@@ -1,5 +1,14 @@
 # News
 
+## [Unreleased]
+
+### Added
+
+- `NebulaScParams::norm_method` (`norm_method` in the R list) scales each cell's
+  library size by its subject's TMM or TMMwsp factor, from the pseudobulk of the
+  fitted cells. The default, none, is unchanged. `NebulaScParams` gains a public
+  field, so struct literals need it.
+
 ## 0.16.1
 
 Fixes to the R parameter parsing in bixverse-r. The other crates do not change.

@@ -29,7 +29,7 @@ use bixverse_rs::single_cell::sc_analysis::{
     hotspot::{HotSpotGraphParams, HotSpotParams},
     meld::{MeldParams, parse_lap_type, parse_meld_filter},
     milo::{MiloDeParams, MiloRParams},
-    nebula::{NebulaScParams, parse_nebula_method},
+    nebula::{NebulaScParams, parse_nebula_method, parse_nebula_norm_method},
     nichenet::ligand_regulatory_potential::LigandTargetParams,
     regulon_binarise::BinariseParams,
     scenic::{
@@ -3894,6 +3894,12 @@ impl FromRList for NebulaScParams {
         let params: HashMap<&str, Robj> = r_list_to_map(r_list)?;
         let defaults = Self::default();
 
+        let norm_method = match params.get("norm_method").and_then(|v| v.as_str()) {
+            Some(s) => parse_nebula_norm_method(s)
+                .ok_or_else(|| Error::Other(format!("Invalid normalisation method: {}", s)))?,
+            None => defaults.norm_method,
+        };
+
         Ok(Self {
             nebula: NebulaParams::from_r_map(&params)?,
             gene_batch_size: r_list_count(&params, "gene_batch_size")?
@@ -3902,6 +3908,7 @@ impl FromRList for NebulaScParams {
                 .get("shrink_dispersion")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(defaults.shrink_dispersion),
+            norm_method,
             tested: ScTested::from_r_map(&params)?,
         })
     }
@@ -4938,6 +4945,19 @@ mod tests {
                 params.fast_cluster_params.community.n_iterations,
                 FastClusterParams::default().community.n_iterations
             );
+        }
+    }
+
+    #[test]
+    fn test_nebula_norm_method_from_r_list() {
+        test! {
+            let params = NebulaScParams::from_r_list(list!(coef = 0, norm_method = "TMMwsp"))?;
+            assert_eq!(params.norm_method, parse_nebula_norm_method("tmmwsp").unwrap());
+            assert_eq!(
+                NebulaScParams::from_r_list(list!(coef = 0))?.norm_method,
+                NebulaScParams::default().norm_method
+            );
+            assert!(NebulaScParams::from_r_list(list!(coef = 0, norm_method = "RLE")).is_err());
         }
     }
 }

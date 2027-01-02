@@ -18,6 +18,7 @@ use bixverse_rs::prelude::*;
 use bixverse_rs::single_cell::sc_analysis::nebula::{NebulaScParams, NebulaScRes, run_nebula};
 use bixverse_rs::single_cell::sc_data::store::in_memory::InMemoryCounts;
 
+use edge_rs::core::normalisation::{NormMethod, calc_norm_factors};
 use edge_rs::sc::nebula::{NebulaFit, nebula};
 use edge_rs::sc::test::ScTested;
 
@@ -466,6 +467,127 @@ fn test_in_memory_either_orientation() {
 
     assert_eq!(csc.gene_idx, csr.gene_idx);
     assert_eq!(csc.coefficients, csr.coefficients);
+
+    let counts = InMemoryCounts::from_sparse(&f.matrix, None).expect("reader failed");
+    run_nebula(
+        &counts.genes(),
+        &counts.cells(),
+        &cells,
+        &genes,
+        &f.subject_ids,
+        &f.design,
+        N_COEF,
+        None,
+        &NebulaScParams {
+            norm_method: NormMethod::Tmm,
+            ..params()
+        },
+        0,
+    )
+    .expect("run_nebula with TMM failed");
+}
+
+/// The normalised default offset is the library size times the subject's
+/// factor, the factor taken on the pseudobulk of the fitted cells over every
+/// gene, not only the fitted ones.
+#[test]
+fn test_norm_method_matches_a_hand_built_offset() {
+    let f = build(SEED);
+    let in_memory = InMemoryCounts::from_sparse(&f.matrix, None).expect("reader failed");
+    let reader = in_memory.genes();
+    let genes: Vec<usize> = (1..N_GENES).step_by(2).collect();
+    let mut cells: Vec<usize> = (0..N_CELLS).filter(|c| c % 7 != 0).collect();
+    cells.shuffle(&mut StdRng::seed_from_u64(SHUFFLE_SEED));
+    let design: Vec<f64> = cells
+        .iter()
+        .flat_map(|&c| f.design[c * N_COEF..(c + 1) * N_COEF].to_vec())
+        .collect();
+
+    let library: Vec<f64> = (0..N_CELLS)
+        .map(|c| (0..N_GENES).map(|g| f.dense[g * N_CELLS + c]).sum())
+        .collect();
+    let mut bulk = vec![0.0_f64; N_GENES * N_SUBJECTS];
+    let mut lib_bulk = vec![0.0_f64; N_SUBJECTS];
+    for &c in &cells {
+        lib_bulk[f.subject_ids[c]] += library[c];
+        for g in 0..N_GENES {
+            bulk[g * N_SUBJECTS + f.subject_ids[c]] += f.dense[g * N_CELLS + c];
+        }
+    }
+
+    let fit = |offset: Option<&[f64]>, norm_method: NormMethod| {
+        run_nebula(
+            &reader,
+            &reader,
+            &cells,
+            &genes,
+            &f.subject_ids,
+            &design,
+            N_COEF,
+            offset,
+            &NebulaScParams {
+                norm_method,
+                ..params()
+            },
+            0,
+        )
+        .expect("run_nebula failed")
+    };
+    let plain = fit(None, NormMethod::None);
+
+    for method in [NormMethod::Tmm, NormMethod::TmmwSp] {
+        let factors = calc_norm_factors(
+            &bulk,
+            N_GENES,
+            N_SUBJECTS,
+            Some(&lib_bulk),
+            method,
+            None,
+            None,
+        )
+        .expect("normalisation failed");
+        let offset: Vec<f64> = cells
+            .iter()
+            .map(|&c| library[c] * factors[f.subject_ids[c]])
+            .collect();
+
+        let got = fit(None, method);
+        let want = fit(Some(&offset), NormMethod::None);
+
+        assert_eq!(got.gene_idx, want.gene_idx);
+        assert_eq!(got.coefficients, want.coefficients);
+        assert_eq!(got.se, want.se);
+        assert_eq!(got.cell_overdispersion, want.cell_overdispersion);
+        assert_ne!(got.coefficients, plain.coefficients);
+    }
+}
+
+/// An explicit offset leaves nothing for the normalisation to scale.
+#[test]
+fn test_norm_method_with_an_offset_is_an_error() {
+    let f = build(SEED);
+    let in_memory = InMemoryCounts::from_sparse(&f.matrix, None).expect("reader failed");
+    let reader = in_memory.genes();
+    let cells: Vec<usize> = (0..N_CELLS).collect();
+
+    assert!(matches!(
+        run_nebula(
+            &reader,
+            &reader,
+            &cells,
+            &[1],
+            &f.subject_ids,
+            &f.design,
+            N_COEF,
+            Some(&f.offset),
+            &NebulaScParams {
+                norm_method: NormMethod::Tmm,
+                ..params()
+            },
+            0,
+        ),
+        Err(ScErrors::Core(CoreErrors::InvalidArgument(_)))
+    ));
 }
 
 /// The shrinkage runs once over the whole sweep, so it cannot depend on the

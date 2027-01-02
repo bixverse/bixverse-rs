@@ -3,6 +3,14 @@
 Versions here track the Python package, not the `bixverse-rs` crate. A wheel
 reports the crate it vendored as `bixverse.__core_version__`.
 
+## [Unreleased]
+
+### Added
+
+- `NebulaParams(norm_method=...)` (and the GPU wheel's `NebulaGpuParams`) scales
+  each cell's library size by its donor's `"TMM"` or `"TMMwsp"` factor, from the
+  pseudobulk of the fitted cells. The default, `"none"`, is unchanged.
+
 ## 0.7.0
 
 Builds against the `bixverse-rs` workspace at 0.16.0 (ann-search-rs 0.15.1,

@@ -325,6 +325,7 @@ def nebula(
             assumes that most genes do not change, or change evenly up and down,
             and uses only the genes seen in every subject and level, at least 10.
             A global shift in expression would be removed with it.
+            `"adjusted"` cannot be combined with `nebula_params.norm_method`.
         nebula_params: The parameters. `None` uses the defaults.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.

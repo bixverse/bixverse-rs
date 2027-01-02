@@ -126,6 +126,9 @@ res.se
 - `cells_to_use` (cell ids) restricts the fit without building a subset.
 - `NebulaParams(min_subjects=n)` requires a gene to pass `cpc` in `n` donors
   (default 0, off). Below about 30 cells per subject LN downgrades to HL.
+- `NebulaParams(norm_method="TMM")` (or `"TMMwsp"`, default `"none"`) scales
+  each cell's library size by its donor's factor, from the raw pseudobulk of the
+  fitted cells over every gene. It cannot be combined with `offset`.
 - No NEBULA on `MetaCells`.
 
 **Formula rules** (`nebula`, `test_nhoods`): additive main effects only.

@@ -22,6 +22,7 @@
 //! labels as a run encoding. The caller does not: this module sorts
 //! `cells_to_keep` and permutes the design and offsets to match.
 
+use edge_rs::core::normalisation::{NormMethod, calc_norm_factors, parse_norm_method};
 use edge_rs::errors::EdgeErrors;
 use edge_rs::prelude::{CompressedSparse, SparseFormat};
 use edge_rs::sc::nebula::{NebulaFit, NebulaMethod, NebulaParams, nebula_sparse};
@@ -31,6 +32,7 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::time::Instant;
 
+use crate::mc_generation::cell_aggregation_utils::{PseudoBulk, get_pseudo_bulked_counts_dense};
 use crate::prelude::*;
 
 ////////////
@@ -84,6 +86,39 @@ pub fn de_nebula_method<'de, D: Deserializer<'de>>(d: D) -> Result<NebulaMethod,
         .ok_or_else(|| D::Error::custom(format!("nebula_method must be 'ln' or 'hl', got '{s}'")))
 }
 
+/// Parses the normalisation of NEBULA's default offset.
+///
+/// ### Params
+///
+/// * `s` - `"none"`, `"TMM"` or `"TMMwsp"`, any case
+///
+/// ### Returns
+///
+/// The [NormMethod], or `None` for anything else.
+pub fn parse_nebula_norm_method(s: &str) -> Option<NormMethod> {
+    parse_norm_method(s)
+        .filter(|m| matches!(m, NormMethod::None | NormMethod::Tmm | NormMethod::TmmwSp))
+}
+
+/// Deserialise the offset normalisation, checked through
+/// [parse_nebula_norm_method]
+///
+/// ### Params
+///
+/// * `d` - The deserialiser, holding `"none"`, `"TMM"` or `"TMMwsp"`
+///
+/// ### Returns
+///
+/// The [NormMethod], or an error naming the unrecognised value.
+pub fn de_nebula_norm_method<'de, D: Deserializer<'de>>(d: D) -> Result<NormMethod, D::Error> {
+    let s = String::deserialize(d)?;
+    parse_nebula_norm_method(&s).ok_or_else(|| {
+        D::Error::custom(format!(
+            "norm_method must be 'none', 'TMM' or 'TMMwsp', got '{s}'"
+        ))
+    })
+}
+
 ////////////
 // Params //
 ////////////
@@ -102,6 +137,11 @@ pub struct NebulaScParams {
     /// Shrink the cell-level overdispersions towards an empirical Bayes prior
     /// once the sweep is done.
     pub shrink_dispersion: bool,
+    /// Scale each cell's default offset, its library size, by its subject's
+    /// normalisation factor, computed on the raw pseudobulk of the fitted
+    /// cells over every gene in the store. Cannot be combined with an explicit
+    /// offset.
+    pub norm_method: NormMethod,
     /// Which coefficient or contrast the Wald test reports.
     pub tested: ScTested,
 }
@@ -120,6 +160,7 @@ impl Default for NebulaScParams {
             nebula: NebulaParams::default(),
             gene_batch_size: GENE_BATCH_SIZE,
             shrink_dispersion: true,
+            norm_method: NormMethod::None,
             tested: ScTested::Coef(0),
         }
     }
@@ -159,6 +200,9 @@ pub struct NebulaScParamsSpec {
     pub gene_batch_size: usize,
     /// Empirical Bayes shrinkage of the cell-level overdispersions
     pub shrink_dispersion: bool,
+    /// Normalisation of the default offset, `"none"`, `"TMM"` or `"TMMwsp"`
+    #[serde(deserialize_with = "de_nebula_norm_method")]
+    pub norm_method: NormMethod,
     /// 0-based coefficient the Wald test reports
     pub coef: Option<usize>,
     /// One weight per coefficient; wins over `coef`, as in the R conversion
@@ -188,6 +232,7 @@ impl Default for NebulaScParamsSpec {
             eps: d.nebula.eps,
             gene_batch_size: d.gene_batch_size,
             shrink_dispersion: d.shrink_dispersion,
+            norm_method: d.norm_method,
             coef: None,
             contrast: None,
         }
@@ -231,6 +276,7 @@ impl TryFrom<NebulaScParamsSpec> for NebulaScParams {
             },
             gene_batch_size: s.gene_batch_size,
             shrink_dispersion: s.shrink_dispersion,
+            norm_method: s.norm_method,
             tested,
         })
     }
@@ -308,6 +354,66 @@ fn subject_order(cells_to_keep: &[usize], subject_ids: &[usize]) -> Vec<usize> {
     order
 }
 
+/// Multiply each cell's offset by its subject's normalisation factor.
+///
+/// The factors come from the raw pseudobulk of these cells over every gene in
+/// the store. The library sizes handed to the method are the per-subject sums
+/// of the offsets being scaled, which may cover genes the store dropped.
+///
+/// ### Params
+///
+/// * `reader` - Cell-major store
+/// * `cells` - Global cell indices, subject-contiguous
+/// * `subject_run` - Subject label per entry of `cells`
+/// * `offsets` - Library size per entry of `cells`, scaled in place
+/// * `method` - The normalisation
+///
+/// ### Returns
+///
+/// Nothing, or the error from the store or the normalisation.
+fn scale_by_subject_factors<S: SingleCellReading>(
+    reader: &S,
+    cells: &[usize],
+    subject_run: &[usize],
+    offsets: &mut [f64],
+    method: NormMethod,
+) -> Result<(), ScErrors> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut lib_sizes: Vec<f64> = Vec::new();
+    let mut start = 0;
+    for run in subject_run.chunk_by(|a, b| a == b) {
+        let end = start + run.len();
+        groups.push(cells[start..end].to_vec());
+        lib_sizes.push(offsets[start..end].iter().sum());
+        start = end;
+    }
+
+    // subjects x genes, relaid as the gene-major slice edge-rs takes
+    let bulk = get_pseudo_bulked_counts_dense(reader, &groups, PseudoBulk::Raw, 0)?;
+    let (n_subjects, n_genes) = (bulk.nrows(), bulk.ncols());
+    let counts: Vec<f64> = (0..n_genes * n_subjects)
+        .map(|i| bulk[(i % n_subjects, i / n_subjects)])
+        .collect();
+    let factors = calc_norm_factors(
+        &counts,
+        n_genes,
+        n_subjects,
+        Some(&lib_sizes),
+        method,
+        None,
+        None,
+    )?;
+
+    let mut remaining = offsets.iter_mut();
+    for (group, factor) in groups.iter().zip(factors) {
+        remaining
+            .by_ref()
+            .take(group.len())
+            .for_each(|o| *o *= factor);
+    }
+    Ok(())
+}
+
 /// Read a gene batch as NEBULA's gene-major `CompressedSparse`.
 ///
 /// The fused CSC over `(cells, genes)` and a CSR over `(genes, cells)` are the
@@ -362,7 +468,8 @@ fn genes_to_csr<S: SingleCellReading>(
 ///   aligned to `cells_to_keep` and including an intercept
 /// * `n_coef` - Number of design columns
 /// * `offset` - Strictly positive scaling factor per selected cell, aligned to
-///   `cells_to_keep`, or `None` to use the library sizes
+///   `cells_to_keep`, or `None` to use the library sizes, scaled as
+///   `params.norm_method` says
 /// * `params` - See [NebulaScParams]
 /// * `verbose` - `0` silent, `1` normal, `2` detailed
 ///
@@ -491,6 +598,14 @@ where
         }
         .into());
     }
+    if offset.is_some() && params.norm_method != NormMethod::None {
+        return Err(CoreErrors::InvalidArgument(
+            "`norm_method` scales the default offset, so it needs to be 'none' \
+             when `offset` is given."
+                .to_string(),
+        )
+        .into());
+    }
     if let Some(&cell) = cells_to_keep.iter().find(|&&c| c >= header.total_cells) {
         return Err(ScDataErrors::ChunkIndexNotFound(cell).into());
     }
@@ -511,11 +626,23 @@ where
 
     let offsets: Vec<f64> = match offset {
         Some(o) => order.iter().map(|&i| o[i]).collect(),
-        None => cell_reader
-            .read_cell_library_sizes(&ordered_cells)?
-            .iter()
-            .map(|&v| v as f64)
-            .collect(),
+        None => {
+            let mut sizes: Vec<f64> = cell_reader
+                .read_cell_library_sizes(&ordered_cells)?
+                .iter()
+                .map(|&v| v as f64)
+                .collect();
+            if params.norm_method != NormMethod::None {
+                scale_by_subject_factors(
+                    cell_reader,
+                    &ordered_cells,
+                    &subject_run,
+                    &mut sizes,
+                    params.norm_method,
+                )?;
+            }
+            sizes
+        }
     };
 
     // `filter_selected_cells` walks this in order, so the local cell indices it

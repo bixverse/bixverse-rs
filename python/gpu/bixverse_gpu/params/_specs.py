@@ -116,6 +116,10 @@ class NebulaGpuParams:
             NEBULA is gene-independent.
         shrink_dispersion: Shrink the cell-level overdispersions towards an
             empirical Bayes prior once the sweep is done.
+        norm_method: Scale each cell's default offset, its library size, by its
+            subject's `"TMM"` or `"TMMwsp"` factor, computed on the raw pseudobulk
+            of the fitted cells over every gene in the store. Cannot be combined
+            with an explicit `offset`.
     """
 
     nebula_method: Literal["ln", "hl"] = "ln"
@@ -131,6 +135,7 @@ class NebulaGpuParams:
     eps: float = 1e-06
     gene_batch_size: int = 1000
     shrink_dispersion: bool = True
+    norm_method: Literal["TMM", "TMMwsp", "none"] = "none"
 
     def __post_init__(self) -> None:
         check_range("min_sigma", self.min_sigma, 0, None, True, True)

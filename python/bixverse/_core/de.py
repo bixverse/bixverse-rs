@@ -1165,7 +1165,9 @@ def nebula(
         cells_to_use: 0-based cell indices or ids to fit. `None` takes the kept
             cells; cells that are not kept warn and drop.
         offset: Strictly positive scaling per cell, aligned to the cells that
-            survive the design. `None` uses the library sizes.
+            survive the design. `None` uses the library sizes, scaled per subject
+            when `nebula_params.norm_method` asks for it; the two cannot be
+            combined.
         nebula_params: The parameters. `None` uses the defaults.
         verbose: `0` (`False`) silent, `1` (`True`) progress, `2` extra detail where the
             method has it.
